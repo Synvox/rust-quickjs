@@ -84,6 +84,10 @@ pub struct Context {
     pub strict: bool,
     /// filename of the running script (for error stacks).
     pub filename: Rc<str>,
+    /// instantiated modules by resolved path (namespace objects).
+    pub module_cache: std::collections::HashMap<Rc<str>, JSValue>,
+    /// stack of modules currently being instantiated (cycle detection).
+    pub module_stack: Vec<Rc<str>>,
 }
 
 /// Enqueued microtask (Promise reaction, etc.).
@@ -109,6 +113,8 @@ impl Context {
             stack_limit: 8192,
             strict: false,
             filename: Rc::from("<eval>"),
+            module_cache: std::collections::HashMap::new(),
+            module_stack: Vec::new(),
         };
         cx.realm = crate::builtins::create_realm(&mut cx);
         cx
@@ -342,6 +348,44 @@ impl Context {
             self.define(f, dk, Prop::data(data, PropFlags::DEFAULT));
         }
         JSValue::Object(f)
+    }
+
+    /// The `home` slot (unused for natives; reused for namespace sources).
+    pub fn fn_home(&self, func: JSObject) -> Option<JSObject> {
+        match self.heap.get(func) {
+            Some(ObjectData::Function { func: fd, .. }) => fd.home,
+            _ => None,
+        }
+    }
+
+    /// Native fn with `home` set (star-namespace source).
+    pub fn new_native_fn_with_home(&mut self, name: &str, length: usize, call: NativeFn, data: JSValue, home: JSObject) -> JSValue {
+        let v = self.new_native_fn(name, length, call, data);
+        if let JSValue::Object(o) = v {
+            if let Some(ObjectData::Function { func, .. }) = self.heap.get_mut(o) {
+                func.home = Some(home);
+            }
+        }
+        v
+    }
+
+    /// The captured environment of any function (JS or native).
+    pub fn fn_env(&self, func: JSObject) -> Option<Rc<crate::runtime::Environment>> {
+        match self.heap.get(func) {
+            Some(ObjectData::Function { func: fd, .. }) => fd.env.clone(),
+            _ => None,
+        }
+    }
+
+    /// Native fn with an explicit captured env (module namespace getters).
+    pub fn new_native_fn_in_env(&mut self, name: &str, length: usize, call: NativeFn, data: JSValue, env: Option<Rc<crate::runtime::Environment>>) -> JSValue {
+        let v = self.new_native_fn(name, length, call, data);
+        if let JSValue::Object(o) = v {
+            if let Some(ObjectData::Function { func, .. }) = self.heap.get_mut(o) {
+                func.env = env;
+            }
+        }
+        v
     }
 
     /// Read the hidden `$data` of a native fn (identity magic).

@@ -1,10 +1,10 @@
 //! Interpreter runtime: environments, preferred-type hint, control-flow signals,
 //! and the tree-walking evaluator entry points.
 
-use crate::ast::{AssignTarget, Expr, Program, Stmt, VarKind};
+use crate::ast::{AssignTarget, ExportDecl, Expr, Program, Stmt, VarKind};
 use crate::context::Context;
 use crate::error::{JsError, JsResult};
-use crate::object::{FnBody, JSObject};
+use crate::object::{FnBody, JSObject, PropFlags, PropKey};
 use crate::value::{Atom, JSValue};
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -212,8 +212,231 @@ impl ExecCtx {
 pub fn eval_script(cx: &mut Context, src: &str, filename: &str) -> JsResult<JSValue> {
     cx.filename = Rc::from(filename);
     let program = crate::parser::parse_script(cx, src)?;
+    if !program.imports.is_empty() || !program.exports.is_empty() {
+        eval_module(cx, &program, filename)?;
+        return Ok(JSValue::Undefined); // module completion value is undefined
+    }
     eval_program(cx, &program)
 }
+
+// ————————————————————————— module linking —————————————————————————
+
+/// Namespace getter: reads the live module binding named by `$data` ("" ⇒
+/// "default") from the env bound on this native function.
+fn ns_getter(cx: &mut Context, _this: JSValue, _args: &[JSValue], f: JSObject) -> JsResult<JSValue> {
+    let d = cx.fn_data(f);
+    let name: Rc<str> = match &d {
+        JSValue::Str(s) => s.clone(),
+        _ => Rc::from(""),
+    };
+    let env = cx.fn_env(f).ok_or_else(|| JsError::type_err("detached namespace"))?;
+    if name.is_empty() {
+        return env.get(cx, &Atom::from("default"));
+    }
+    env.get(cx, &Atom::from(&*name))
+}
+
+/// star-export getter: `$data` = exported name, `home` = source namespace.
+fn ns_star_getter(cx: &mut Context, _this: JSValue, _args: &[JSValue], f: JSObject) -> JsResult<JSValue> {
+    let d = cx.fn_data(f);
+    let name: Rc<str> = match &d {
+        JSValue::Str(s) => s.clone(),
+        _ => Rc::from(""),
+    };
+    let home = cx.fn_home(f).ok_or_else(|| JsError::type_err("detached star namespace"))?;
+    cx.get(JSValue::Object(home), JSValue::Str(name))
+}
+
+/// Module namespace object: getter accessors over the live module env
+/// (cycles: bindings are live, visible once initialized).
+fn make_namespace(cx: &mut Context, program: &Program, env: &Rc<Environment>) -> JSValue {
+    let ns = cx.new_plain();
+    let o = ns.as_object().unwrap();
+    cx.define_value(o, PropKey::Atom(Atom::from("$ns")), JSValue::Bool(true), PropFlags::HIDDEN);
+    let mut declared: Vec<(Atom, Atom)> = Vec::new(); // (local, exported)
+    let mut star_source: Option<Rc<str>> = None;
+    let mut has_default = false;
+    for ex in &program.exports {
+        match ex {
+            ExportDecl::Named { names } => declared.extend(names.iter().cloned()),
+            ExportDecl::Var { decls, .. } => {
+                for dd in decls {
+                    for a in bind_names(&dd.target) {
+                        declared.push((a.clone(), a.clone()));
+                    }
+                }
+            }
+            ExportDecl::Func(f) => {
+                if let Some(n) = &f.name {
+                    declared.push((n.clone(), n.clone()));
+                    if n.as_str() == "default" {
+                        has_default = true;
+                    }
+                }
+            }
+            ExportDecl::Class(c) => {
+                if let Some(n) = &c.name {
+                    declared.push((n.clone(), n.clone()));
+                    if n.as_str() == "default" {
+                        has_default = true;
+                    }
+                }
+            }
+            ExportDecl::DefaultExpr(_) => has_default = true,
+            ExportDecl::DefaultFunc(_) | ExportDecl::DefaultClass(_) => has_default = true,
+            ExportDecl::All { source } => star_source = Some(source.clone()),
+        }
+    }
+    for (local, exported) in &declared {
+        let data = if exported.as_str() == "default" || local.as_str() == "default" {
+            JSValue::Str(Rc::from(""))
+        } else {
+            JSValue::Str(local.0.clone())
+        };
+        let g = cx.new_native_fn_in_env("get", 0, ns_getter, data, Some(env.clone()));
+        let k = PropKey::Atom(cx.intern(exported.as_str()));
+        cx.define_accessor(o, k, g, JSValue::Undefined, PropFlags { writable: false, enumerable: true, configurable: false });
+    }
+    if has_default && !declared.iter().any(|(_, e)| e.as_str() == "default") {
+        let g = cx.new_native_fn_in_env("get", 0, ns_getter, JSValue::Str(Rc::from("")), Some(env.clone()));
+        let k = PropKey::Atom(cx.intern("default"));
+        cx.define_accessor(o, k, g, JSValue::Undefined, PropFlags { writable: false, enumerable: true, configurable: false });
+    }
+    if let Some(src) = star_source {
+        let fname = cx.filename.clone();
+        let path = resolve_module_path(cx, &fname, &src);
+        let src_ns = match load_module(cx, &path) {
+            Ok(v) => v,
+            Err(e) => {
+                eprintln!("warning: export * from \"{}\": {}", src, e);
+                return ns;
+            }
+        };
+        if let Some(so) = src_ns.as_object() {
+            let keys = cx.own_keys(so);
+            for k in keys {
+                if let JSValue::Str(s) = &k {
+                    if &**s == "$ns" {
+                        continue;
+                    }
+                    let ki = PropKey::Atom(cx.intern(s));
+                    let exists = cx.heap.own_prop(o, &ki).is_some();
+                    if exists {
+                        continue;
+                    }
+                    let g = cx.new_native_fn_with_home("get", 0, ns_star_getter, JSValue::Str(s.clone()), src_ns.as_object().unwrap());
+                    let kk = PropKey::Atom(cx.intern(s));
+                    cx.define_accessor(o, kk, g, JSValue::Undefined, PropFlags { writable: false, enumerable: true, configurable: false });
+                }
+            }
+        }
+    }
+    ns
+}
+
+/// Resolve a module specifier relative to `from` (file path).
+pub fn resolve_module_path(_cx: &Context, from: &str, spec: &str) -> Rc<str> {
+    if spec.starts_with("./") || spec.starts_with("../") {
+        // base = directory of `from` (empty => cwd-relative, no leading token)
+        let dir = from.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
+        let absolute = from.starts_with('/');
+        let mut segs: Vec<&str> = dir.split('/').filter(|s| !s.is_empty() && *s != ".").collect();
+        for part in spec.split('/') {
+            match part {
+                "." | "" => {}
+                ".." => {
+                    segs.pop();
+                }
+                p => segs.push(p),
+            }
+        }
+        if absolute {
+            Rc::from(format!("/{}", segs.join("/")).as_str())
+        } else {
+            Rc::from(segs.join("/").as_str())
+        }
+    } else {
+        Rc::from(spec)
+    }
+}
+
+/// Instantiate + evaluate a module program (imports first, depth-first),
+/// returning its live namespace object. Cached by path.
+pub fn eval_module(cx: &mut Context, program: &Program, filename: &str) -> JsResult<JSValue> {
+    if let Some(ns) = cx.module_cache.get(filename) {
+        return Ok(ns.clone());
+    }
+    if cx.module_stack.iter().any(|f| &**f == filename) {
+        // dependency cycle: namespace now, live bindings after instantiation
+        let env = Environment::new(None, true);
+        hoist_var_scope(cx, &program.stmts, &env);
+        return Ok(make_namespace(cx, program, &env));
+    }
+    let prev_file = cx.filename.clone();
+    let prev_strict = cx.strict;
+    cx.filename = Rc::from(filename);
+    cx.strict = true;
+    cx.module_stack.push(Rc::from(filename));
+    let body = (|cx: &mut Context| -> JsResult<JSValue> {
+        let env = Environment::new(None, true);
+        hoist_var_scope(cx, &program.stmts, &env);
+        for imp in &program.imports {
+            let path = resolve_module_path(cx, filename, &imp.source);
+            let ns = load_module(cx, &path)?;
+            if let Some(dl) = &imp.default_local {
+                let v = cx.get(ns.clone(), JSValue::from("default"))?;
+                env.define(dl, VarSlot { value: v, kind: SlotKind::Const, initialized: true });
+            }
+            if let Some(nl) = &imp.namespace_local {
+                env.define(nl, VarSlot { value: ns.clone(), kind: SlotKind::Const, initialized: true });
+            }
+            for (imported, local) in &imp.named {
+                let v = cx.get(ns.clone(), JSValue::Str(imported.0.clone()))?;
+                env.define(local, VarSlot { value: v, kind: SlotKind::Const, initialized: true });
+            }
+        }
+        let ns = make_namespace(cx, program, &env);
+        let mut ec = ExecCtx::new(env.clone(), JSValue::Object(cx.realm().global));
+        ec.in_strict = true;
+        for st in &program.stmts {
+            match eval_stmt(cx, &mut ec, st) {
+                Ok(_) => {}
+                Err(JsError::Flow(Flow::Throw(v))) => return Err(JsError::Throw(crate::error::Thrown(v))),
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(ns)
+    })(cx);
+    cx.module_stack.pop();
+    cx.strict = prev_strict;
+    cx.filename = prev_file;
+    let ns = body?;
+    cx.module_cache.insert(Rc::from(filename), ns.clone());
+    Ok(ns)
+}
+
+/// Load, instantiate, and evaluate the module at `path`; cached namespace.
+pub fn load_module(cx: &mut Context, path: &str) -> JsResult<JSValue> {
+    if let Some(ns) = cx.module_cache.get(path) {
+        return Ok(ns.clone());
+    }
+    if cx.module_stack.iter().any(|f| &**f == path) {
+        // cycle through a bare load: read source, parse, return live namespace
+        let src = std::fs::read_to_string(path)
+            .map_err(|e| JsError::type_err(format!("cannot open module {}: {}", path, e)))?;
+        let prog = crate::parser::parse_script(cx, &src)?;
+        let env = Environment::new(None, true);
+        hoist_var_scope(cx, &prog.stmts, &env);
+        let ns = make_namespace(cx, &prog, &env);
+        cx.module_cache.insert(Rc::from(path), ns.clone());
+        return Ok(ns);
+    }
+    let src = std::fs::read_to_string(path)
+        .map_err(|e| JsError::type_err(format!("cannot open module {}: {}", path, e)))?;
+    let prog = crate::parser::parse_script(cx, &src)?;
+    eval_module(cx, &prog, path)
+}
+
 
 /// Run an already-parsed program in the global environment.
 pub fn eval_program(cx: &mut Context, program: &Program) -> JsResult<JSValue> {

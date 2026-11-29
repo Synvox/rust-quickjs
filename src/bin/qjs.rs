@@ -7,10 +7,12 @@ fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut cx = Context::new();
     let mut files: Vec<String> = Vec::new();
+    let mut had_eval = false;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
             "-e" => {
+                had_eval = true;
                 i += 1;
                 let src = args.get(i).cloned().unwrap_or_default();
                 if let Err(e) = run(&mut cx, &src, "<cmd>") {
@@ -27,6 +29,9 @@ fn main() {
         i += 1;
     }
     if files.is_empty() {
+        if had_eval {
+            return;
+        }
         // REPL
         let mut line = String::new();
         loop {
