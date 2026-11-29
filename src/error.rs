@@ -63,7 +63,7 @@ impl JsError {
             | JsError::Range(m)
             | JsError::Reference(m)
             | JsError::Syntax(m, _) => JSValue::Str(std::rc::Rc::from(m.as_str())),
-            JsError::StackOverflow => JSValue::Str(std::rc::Rc::from("stack overflow")),
+            JsError::StackOverflow => JSValue::Str(std::rc::Rc::from("Maximum call stack size exceeded")),
             JsError::OutOfMemory => JSValue::Str(std::rc::Rc::from("out of memory")),
             JsError::Flow(_) => JSValue::Undefined,
         }
@@ -76,7 +76,7 @@ impl JsError {
             JsError::Range(m) => Some(("RangeError", m.clone())),
             JsError::Reference(m) => Some(("ReferenceError", m.clone())),
             JsError::Syntax(m, _) => Some(("SyntaxError", m.clone())),
-            JsError::StackOverflow => Some(("InternalError", "stack overflow".to_string())),
+            JsError::StackOverflow => Some(("RangeError", "Maximum call stack size exceeded".to_string())),
             JsError::OutOfMemory => Some(("InternalError", "out of memory".to_string())),
             _ => None,
         }
@@ -90,9 +90,15 @@ impl fmt::Display for JsError {
             JsError::Type(m) => write!(f, "TypeError: {m}"),
             JsError::Range(m) => write!(f, "RangeError: {m}"),
             JsError::Reference(m) => write!(f, "ReferenceError: {m}"),
-            JsError::StackOverflow => write!(f, "InternalError: stack overflow"),
+            JsError::StackOverflow => write!(f, "RangeError: Maximum call stack size exceeded"),
             JsError::OutOfMemory => write!(f, "InternalError: out of memory"),
-            JsError::Throw(t) => write!(f, "Uncaught {:?}", t.0),
+            JsError::Throw(t) => match &t.0 {
+                JSValue::Str(s) => write!(f, "Uncaught {s}"),
+                v => {
+                    let s = format!("{:?}", v);
+                    write!(f, "Uncaught {s}")
+                }
+            },
             JsError::Flow(flow) => write!(f, "uncontrolled flow: {flow:?}"),
         }
     }

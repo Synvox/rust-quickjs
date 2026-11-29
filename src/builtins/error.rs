@@ -81,7 +81,7 @@ fn def(cx: &mut Context, o: JSObject, key: &str, val: JSValue, flags: PropFlags)
 /// `parent` is `Function.prototype` for `%Error` itself, the `Error` ctor for
 /// subclasses (native-engine inheritance shape).
 fn make_ctor(cx: &mut Context, name: &'static str, length: usize, proto: JSObject, parent: JSObject, fn_proto: JSObject) -> JSValue {
-    let ctor_v = cx.new_native_ctor(name, length, error_construct, JSValue::Undefined, Some((ObjKind::Error, name)));
+    let ctor_v = cx.new_native_ctor(name, length, error_construct, JSValue::from("error-ctor"), Some((ObjKind::Error, name)));
     let ctor = ctor_v.as_object().unwrap();
     // relink off the skeleton: %Error -> Function.prototype, subclasses -> Error ctor
     if let Some(ObjectData::Function { proto: cp, .. }) = cx.heap.get_mut(ctor) {

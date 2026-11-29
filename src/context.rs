@@ -739,6 +739,24 @@ impl Context {
         }
     }
 
+    /// quickjs-style rendering of a thrown value ("Error: msg" for errors).
+    pub fn format_uncaught(&mut self, v: &JSValue) -> String {
+        if let JSValue::Object(o) = v {
+            if let Some(ObjectData::Error { err, .. }) = self.heap.get(*o) {
+                let kind = err.kind;
+                let msg = match self.heap.own_prop(*o, &PropKey::Atom(Atom::from("message"))) {
+                    Some(Prop::Data { value: JSValue::Str(s), .. }) => s.to_string(),
+                    _ => String::new(),
+                };
+                return if msg.is_empty() { kind.to_string() } else { format!("{kind}: {msg}") };
+            }
+        }
+        match v {
+            JSValue::Str(s) => format!("Uncaught {s}"),
+            other => self.to_string(other.clone()).map(|s| s.to_string()).unwrap_or_else(|_| "Uncaught".to_string()),
+        }
+    }
+
     pub fn to_string_value(&mut self, v: JSValue) -> JsResult<JSValue> {
         Ok(JSValue::Str(self.to_string(v)?))
     }
@@ -846,6 +864,13 @@ impl Context {
 
     pub fn call_obj(&mut self, func: JSObject, this: JSValue, args: &[JSValue]) -> JsResult<JSValue> {
         if self.call_depth >= self.stack_limit {
+            if std::env::var_os("QJS_DEBUG").is_some() {
+                let nm = match self.heap.get(func) {
+                    Some(ObjectData::Function { func: fd, .. }) => fd.name.as_ref().map(|a| a.as_str().to_string()).unwrap_or_default(),
+                    _ => "?".to_string(),
+                };
+                eprintln!("CALLOF depth={} func={} this={}", self.call_depth, nm, self.typeof_value(this));
+            }
             return Err(JsError::StackOverflow);
         }
         enum D {
@@ -857,7 +882,12 @@ impl Context {
             Some(ObjectData::Function { func: fd, .. }) => match &fd.flavor {
                 FnFlavor::Native { call, .. } => D::Native(*call),
                 FnFlavor::NativeCtor { .. } => {
-                    // Calling a constructor as a plain function throws.
+                    // Native error constructors are callable without `new`
+                    // (return a new instance); other class ctors throw.
+                    let callable = !self.fn_data(func).is_undefined();
+                    if callable {
+                        return self.construct(JSValue::Object(func), args, None);
+                    }
                     let n = fd.name.as_ref().map(|a| a.as_str().to_string()).unwrap_or_default();
                     return Err(JsError::type_err(format!("Class constructor {n} cannot be invoked without 'new'")));
                 }

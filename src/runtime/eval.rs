@@ -724,7 +724,15 @@ pub fn eval_expr_link(cx: &mut Context, ec: &mut ExecCtx, e: &Expr) -> JsResult<
         Expr::Template { parts, exprs, tag, .. } => eval_template(cx, ec, parts, exprs, tag.as_deref()),
         Expr::RegExp { pattern, flags, loc } => compile_regexp(cx, pattern, flags, *loc),
         Expr::Arrow(def, _) => Ok(new_arrow(cx, ec, def)),
-        Expr::Function(def, _) => Ok(make_function(cx, def, ec.env.clone())),
+        Expr::Function(def, _) => {
+            // named function expressions bind their own name for the body
+            let inner = Environment::new(Some(ec.env.clone()), false);
+            let f = make_function(cx, def, inner.clone());
+            if let Some(n) = &def.name {
+                inner.define(n, VarSlot { value: f.clone(), kind: SlotKind::Const, initialized: true });
+            }
+            Ok(f)
+        }
         Expr::Class(c, _) => eval_class(cx, ec, c),
         Expr::Yield { .. } | Expr::Await(..) => Err(JsError::type_err("generators/async unsupported")),
         Expr::ImportCall(spec, _) => eval_import_call(cx, ec, spec),

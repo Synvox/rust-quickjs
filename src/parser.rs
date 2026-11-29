@@ -18,10 +18,42 @@ use std::rc::Rc;
 
 const MAX_DEPTH: u32 = 250;
 
+/// Directive prologue scan: does the token stream at `p` begin with
+/// ("use strict";)* ?
+fn prologue_strict_here(t: &[Token], p: usize) -> bool {
+    let mut q = p;
+    loop {
+        match &t[q].kind {
+            TokenKind::Str(s) if &**s == "use strict" => return true,
+            TokenKind::Str(_) => {
+                q += 1;
+                if matches!(t[q].kind, TokenKind::Semi) {
+                    q += 1;
+                } else if !t[q].lf {
+                    return false;
+                }
+            }
+            _ => return false,
+        }
+    }
+}
+
+/// Decrement for [`Parser::enter`]; one per entered parse scope.
+struct DepthGuard(Rc<std::cell::Cell<u32>>);
+
+impl Drop for DepthGuard {
+    fn drop(&mut self) {
+        let d = self.0.get();
+        self.0.set(d.saturating_sub(1));
+    }
+}
+
 /// Parse a whole script (sloppy unless a `"use strict"` prologue appears).
 pub fn parse_script(cx: &mut Context, src: &str) -> JsResult<Program> {
     let toks = tokenize(src)?;
+    let cx_strict = cx.strict;
     let mut p = Parser::new(cx, toks);
+    p.strict = cx_strict || p.prologue_strict_here();
     let mut stmts: Vec<Stmt> = Vec::new();
     let mut imports: Vec<ImportDecl> = Vec::new();
     let mut exports: Vec<ExportDecl> = Vec::new();
@@ -61,7 +93,7 @@ struct Parser<'a> {
     t: Vec<Token>,
     p: usize,
     strict: bool,
-    depth: u32,
+    depth: Rc<std::cell::Cell<u32>>,
     /// `in` is not a relational operator inside a for-head initializer
     no_in: bool,
     has_with: bool,
@@ -72,7 +104,7 @@ impl<'a> Parser<'a> {
         if t.is_empty() {
             t.push(Token { kind: TokenKind::EOF, loc: Loc::UNKNOWN, lf: false });
         }
-        Parser { cx, t, p: 0, strict: false, depth: 0, no_in: false, has_with: false }
+        Parser { cx, t, p: 0, strict: false, depth: Rc::new(std::cell::Cell::new(0)), no_in: false, has_with: false }
     }
 
     // ——— token primitives ———
@@ -178,12 +210,15 @@ impl<'a> Parser<'a> {
         }
         Err(self.syn("missing semicolon"))
     }
-    fn enter(&mut self) -> JsResult<()> {
-        self.depth += 1;
-        if self.depth > MAX_DEPTH {
+    /// Increment the recursion depth; the returned guard decrements on drop
+    /// (including early `?` exits), so the counter tracks live recursion only.
+    fn enter(&mut self) -> JsResult<DepthGuard> {
+        let d = self.depth.get() + 1;
+        if d > MAX_DEPTH {
             return Err(JsError::StackOverflow);
         }
-        Ok(())
+        self.depth.set(d);
+        Ok(DepthGuard(Rc::clone(&self.depth)))
     }
     fn intern(&mut self, s: &str) -> Atom {
         self.cx.intern(s)
@@ -242,7 +277,7 @@ impl<'a> Parser<'a> {
     // ————————————————————— statements —————————————————————
 
     fn parse_statement(&mut self) -> JsResult<Stmt> {
-        self.enter()?;
+        let _d = self.enter()?;
         let tk = self.cur().clone();
         let loc = tk.loc;
         match tk.kind {
@@ -333,13 +368,15 @@ impl<'a> Parser<'a> {
     fn expr_stmt(&mut self) -> JsResult<Stmt> {
         let loc = self.loc();
         let e = self.expression()?;
-        if let Expr::Str(s, _) = &e {
-            if &**s == "use strict" {
-                self.strict = true;
-            }
-        }
         self.semi()?;
         Ok(Stmt::Expr { expr: e, loc })
+    }
+
+    /// True when the token stream at `self.p` opens with directive prologue
+    /// containing "use strict" (checked at script start; affects only the
+    /// script's own scope).
+    fn prologue_strict_here(&self) -> bool {
+        prologue_strict_here(&self.t, self.p)
     }
 
     fn block_body(&mut self) -> JsResult<Block> {
@@ -421,7 +458,7 @@ impl<'a> Parser<'a> {
     }
 
     fn bind_target(&mut self) -> JsResult<AssignTarget> {
-        self.enter()?;
+        let _d = self.enter()?;
         let loc = self.loc();
         match self.cur().kind {
             TokenKind::LBracket => Ok(AssignTarget::Pattern(self.array_pattern()?, loc)),
@@ -837,7 +874,7 @@ impl<'a> Parser<'a> {
     // ————————————————————— expressions —————————————————————
 
     fn expression(&mut self) -> JsResult<Expr> {
-        self.enter()?;
+        let _d = self.enter()?;
         let first = self.assign()?;
         if !self.at(TokenKind::Comma) {
             return Ok(first);
@@ -851,7 +888,7 @@ impl<'a> Parser<'a> {
     }
 
     fn assign(&mut self) -> JsResult<Expr> {
-        self.enter()?;
+        let _d = self.enter()?;
         // arrow functions (incl. async arrows) first
         if let Some(arrow) = self.try_arrow()? {
             return Ok(arrow);
@@ -955,7 +992,7 @@ impl<'a> Parser<'a> {
 
     fn finish_arrow(&mut self, params: Vec<FormalParam>, is_async: bool, loc: Loc) -> JsResult<Expr> {
         let saved_no_in = std::mem::replace(&mut self.no_in, false);
-        let saved_depth = std::mem::replace(&mut self.depth, 1);
+        let saved_depth = self.depth.replace(1);
         let saved_strict = self.strict;
         let (body, is_expr_body) = if self.at(TokenKind::LBrace) {
             (self.block_body()?, false)
@@ -968,7 +1005,7 @@ impl<'a> Parser<'a> {
         let strict = saved_strict || prologue_strict(&body);
         self.strict = saved_strict;
         self.no_in = saved_no_in;
-        self.depth = saved_depth;
+        self.depth.set(saved_depth);
         check_arrow_params(&params, strict, loc)?;
         let scope = scope_of(&params, &body.stmts, strict, false);
         Ok(Expr::Arrow(
@@ -989,7 +1026,7 @@ impl<'a> Parser<'a> {
     }
 
     fn conditional(&mut self) -> JsResult<Expr> {
-        self.enter()?;
+        let _d = self.enter()?;
         let cond = self.nullish()?;
         if !self.eat(TokenKind::QuestionMark) {
             return Ok(cond);
@@ -1178,7 +1215,7 @@ impl<'a> Parser<'a> {
     }
 
     fn unary(&mut self) -> JsResult<Expr> {
-        self.enter()?;
+        let _d = self.enter()?;
         let tk = self.cur().clone();
         match tk.kind {
             TokenKind::Not => {
@@ -1249,7 +1286,7 @@ impl<'a> Parser<'a> {
     }
 
     fn postfix(&mut self) -> JsResult<Expr> {
-        self.enter()?;
+        let _d = self.enter()?;
         let lhs = self.call_member()?;
         let tk = self.cur();
         if (tk.kind == TokenKind::Inc || tk.kind == TokenKind::Dec) && !tk.lf {
@@ -1262,14 +1299,14 @@ impl<'a> Parser<'a> {
     }
 
     fn call_member(&mut self) -> JsResult<Expr> {
-        self.enter()?;
+        let _d = self.enter()?;
         let mut e = if self.at_kw(Keyword::New) {
             self.new_expr()?
         } else {
             self.primary()?
         };
         loop {
-            self.enter()?;
+            let _d = self.enter()?;
             let tk = self.cur().clone();
             match tk.kind {
                 TokenKind::Dot => {
@@ -1355,7 +1392,7 @@ impl<'a> Parser<'a> {
     }
 
     fn new_expr(&mut self) -> JsResult<Expr> {
-        self.enter()?;
+        let _d = self.enter()?;
         let loc = self.expect_kw(Keyword::New)?;
         if self.at(TokenKind::Dot) {
             if let TokenKind::Ident(a) = &self.ahead(1).kind {
@@ -1399,7 +1436,7 @@ impl<'a> Parser<'a> {
     }
 
     fn primary(&mut self) -> JsResult<Expr> {
-        self.enter()?;
+        let _d = self.enter()?;
         let tk = self.cur().clone();
         match tk.kind {
             TokenKind::Number(n) => {
@@ -1573,7 +1610,7 @@ impl<'a> Parser<'a> {
     }
 
     fn prop_key(&mut self) -> JsResult<PropKey> {
-        self.enter()?;
+        let _d = self.enter()?;
         let tk = self.cur().clone();
         match tk.kind {
             TokenKind::LBracket => {
@@ -1649,7 +1686,7 @@ impl<'a> Parser<'a> {
     /// `name_ctx`: Some(true)=declaration (name required), Some(false)=export
     /// default (name optional), None=expression.
     fn function(&mut self, is_async: Option<bool>, _force: bool) -> JsResult<FunctionDef> {
-        self.enter()?;
+        let _d = self.enter()?;
         let is_async = is_async.unwrap_or(false);
         let loc = self.expect_kw(Keyword::Function)?;
         let is_gen = self.eat(TokenKind::Bin(BinOpTok::Mul));
@@ -1661,8 +1698,13 @@ impl<'a> Parser<'a> {
             _ => None,
         };
         let params = self.formals()?;
+        let saved_strict = self.strict;
+        if prologue_strict_here(&self.t, self.p) {
+            self.strict = true;
+        }
         let body = self.block_body()?;
-        let strict = self.strict || prologue_strict(&body);
+        let strict = self.strict;
+        self.strict = saved_strict;
         if strict {
             if let Some(n) = &name {
                 if is_strict_reserved(n.as_str()) {
@@ -1677,7 +1719,7 @@ impl<'a> Parser<'a> {
 
     /// body of an object/class method: `(params) { ... }`
     fn method_body(&mut self, is_async: bool, is_gen: bool) -> JsResult<FunctionDef> {
-        self.enter()?;
+        let _d = self.enter()?;
         let loc = self.loc();
         let params = self.formals()?;
         let body = self.block_body()?;
@@ -1713,7 +1755,7 @@ impl<'a> Parser<'a> {
     }
 
     fn class(&mut self) -> JsResult<ClassDecl> {
-        self.enter()?;
+        let _d = self.enter()?;
         let loc = self.expect_kw(Keyword::Class)?;
         let name = match self.ident() {
             Some((a, _)) => {
@@ -1744,7 +1786,7 @@ impl<'a> Parser<'a> {
 
     /// extends expression: no class-body / argument lookahead traps.
     fn lhs_no_class_body(&mut self) -> JsResult<Expr> {
-        self.enter()?;
+        let _d = self.enter()?;
         let mut e = if self.at_kw(Keyword::New) { self.new_expr()? } else { self.primary()? };
         loop {
             let tk = self.cur().clone();
@@ -1784,7 +1826,7 @@ impl<'a> Parser<'a> {
     }
 
     fn class_element(&mut self) -> JsResult<ClassElement> {
-        self.enter()?;
+        let _d = self.enter()?;
         let loc = self.loc();
         let mut is_static = false;
         let mut is_gen = false;
