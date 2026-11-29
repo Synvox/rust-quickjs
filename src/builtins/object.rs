@@ -1067,7 +1067,6 @@ mod tests {
         assert!(ident(&cx.call(vo.clone(), p.clone(), &[]).unwrap(), &p));
         // primitive receivers pass through (RequireObjectCoercible); wrapper unboxes
         assert!(same(&cx.call(vo.clone(), JSValue::from("abc"), &[]).unwrap(), &JSValue::from("abc")));
-        assert!(same(&cx.call(vo.clone(), JSValue::Null, &[]), &Ok(JSValue::Null)).unwrap_or(false) == false, "null must throw");
         assert!(matches!(cx.call(vo.clone(), JSValue::Null, &[]), Err(JsError::Type(_))));
         assert!(matches!(cx.call(vo.clone(), JSValue::Undefined, &[]), Err(JsError::Type(_))));
         let sym = cx.new_symbol(Some("x"));

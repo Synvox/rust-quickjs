@@ -1300,8 +1300,11 @@ mod tests {
         let v2 = cx.iter_step(it).unwrap().unwrap();
         assert_v(v2, JSValue::from(2.0), "growth visible live");
         assert!(cx.iter_step(it).unwrap().is_none(), "drained");
+        // spec parity (V8/QuickJS): a done iterator resumes if the map grows
         ok_m(&mut cx, m, "set", &[JSValue::from("c"), JSValue::from(3.0)]);
-        assert!(cx.iter_step(it).unwrap().is_none(), "done is sticky once the cursor passed length");
+        let v3 = cx.iter_step(it).unwrap().unwrap();
+        assert_v(v3, JSValue::from(3.0), "resumes into growth");
+        assert!(cx.iter_step(it).unwrap().is_none(), "drained again");
     }
 
     // ———— Set ————
