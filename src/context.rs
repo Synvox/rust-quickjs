@@ -1184,7 +1184,155 @@ impl Context {
     pub fn global_value(&self) -> JSValue {
         JSValue::Object(self.realm.global)
     }
+
+    // ——— promises ———
+
+    /// Allocate a pending promise with its native resolve/reject capabilities.
+    pub fn new_promise(&mut self) -> (JSObject, JSValue, JSValue) {
+        let p_proto = self.realm.promise_proto;
+        let p = self.heap.alloc(ObjectData::Promise {
+            shape: Shape::new(ObjKind::Promise, Atom::from("Promise")),
+            proto: Some(p_proto),
+            props: PropMap::new(),
+            promise: PromiseData { state: 0, result: JSValue::Undefined, reactions: Vec::new() },
+        });
+        let pv = JSValue::Object(p);
+        let resolve = self.new_native_fn("resolve", 1, promise_resolve_tramp, pv.clone());
+        let reject = self.new_native_fn("reject", 1, promise_reject_tramp, pv.clone());
+        (p, resolve, reject)
+    }
+
+    /// Settle: pending -> fulfilled/rejected; runs reactions via jobs.
+    /// Resolving with a thenable adopts it (calls its `then`).
+    pub fn settle(&mut self, p: JSObject, resolve: bool, mut value: JSValue) -> JsResult<()> {
+        // thenable adoption on fulfillment
+        if resolve {
+            if let Some(vo) = value.as_object() {
+                let then = self.get(value.clone(), JSValue::from("then"))?;
+                if let Some(to) = then.as_object() {
+                    if self.is_callable(to) {
+                        let (p2, r2, j2) = self.new_promise();
+                        let _ = p2;
+                        self.call(then, value.clone(), &[r2, j2])?;
+                        return Ok(());
+                    }
+                }
+                let _ = vo;
+            }
+        }
+        let reactions = {
+            let od = self.heap.get_mut(p).ok_or_else(|| JsError::type_err("dead promise"))?;
+            if let ObjectData::Promise { promise, .. } = od {
+                if promise.state != 0 {
+                    return Ok(());
+                }
+                promise.state = if resolve { 1 } else { 2 };
+                promise.result = value.clone();
+                std::mem::take(&mut promise.reactions)
+            } else {
+                return Err(JsError::type_err("not a promise"));
+            }
+        };
+        for rx in reactions {
+            let cb = if resolve { rx.on_fulfilled } else { rx.on_rejected };
+            let cap_p = rx.capability_promise.clone();
+            if cb.is_undefined() {
+                // capability settles directly
+                if let Some(co) = cap_p.as_object() {
+                    self.settle(co, resolve, value.clone())?;
+                }
+                continue;
+            }
+            let (cr, cj) = if let Some(co) = cap_p.as_object() {
+                (self.resolver_for(co, true), self.resolver_for(co, false))
+            } else {
+                (JSValue::Undefined, JSValue::Undefined)
+            };
+            self.enqueue_job(crate::context::Job {
+                callback: cb,
+                this: JSValue::Undefined,
+                args: vec![value.clone()],
+                cap: Some((cr, cj)),
+            });
+        }
+        Ok(())
+    }
+
+    /// Get stored resolver functions for a promise object (cached in props).
+    fn resolver_for(&mut self, p: JSObject, resolve: bool) -> JSValue {
+        let name = if resolve { "$resolve" } else { "$reject" };
+        let k = PropKey::Atom(self.intern(name));
+        match self.heap.own_prop(p, &k) {
+            Some(Prop::Data { value, .. }) => value.clone(),
+            _ => {
+                let f = self.new_native_fn(name, 1, if resolve { promise_resolve_tramp } else { promise_reject_tramp }, JSValue::Object(p));
+                self.define(p, k, Prop::data(f.clone(), PropFlags::DEFAULT));
+                f
+            }
+        }
+    }
+
+    /// Create a resolved/rejected promise.
+    pub fn promise_with(&mut self, resolve: bool, value: JSValue) -> JsResult<JSValue> {
+        let (p, _, _) = self.new_promise();
+        self.settle(p, resolve, value)?;
+        Ok(JSValue::Object(p))
+    }
+
+    /// Attach reaction; returns capability promise.
+    pub fn then(&mut self, p: JSObject, on_f: JSValue, on_r: JSValue) -> JsResult<JSValue> {
+        let cap = self.new_promise();
+        let (cap_o, cr, cj) = cap;
+        {
+            let od = self.heap.get_mut(p).ok_or_else(|| JsError::type_err("not a promise"))?;
+            if let ObjectData::Promise { promise, .. } = od {
+                if promise.state == 0 {
+                    promise.reactions.push(crate::object::Reaction {
+                        on_fulfilled: on_f.clone(),
+                        on_rejected: on_r.clone(),
+                        capability_promise: JSValue::Object(cap_o),
+                        resolve: cr.clone(),
+                        reject: cj.clone(),
+                    });
+                }
+            } else {
+                return Err(JsError::type_err("not a promise"));
+            }
+        }
+        // if already settled, schedule immediately
+        let (state, result) = {
+            match self.heap.get(p) {
+                Some(ObjectData::Promise { promise, .. }) => (promise.state, promise.result.clone()),
+                _ => (0, JSValue::Undefined),
+            }
+        };
+        if state != 0 {
+            let cb = if state == 1 { on_f } else { on_r };
+            if cb.is_undefined() {
+                self.settle(cap_o, state == 1, result)?;
+            } else {
+                self.enqueue_job(crate::context::Job { callback: cb, this: JSValue::Undefined, args: vec![result], cap: Some((cr, cj)) });
+            }
+        }
+        Ok(JSValue::Object(cap_o))
+    }
 }
+
+/// trampolines reading $data = target promise
+fn promise_resolve_tramp(cx: &mut Context, _this: JSValue, args: &[JSValue], f: JSObject) -> JsResult<JSValue> {
+    if let JSValue::Object(p) = cx.fn_data(f) {
+        cx.settle(p, true, args.first().cloned().unwrap_or(JSValue::Undefined))?;
+    }
+    Ok(JSValue::Undefined)
+}
+
+fn promise_reject_tramp(cx: &mut Context, _this: JSValue, args: &[JSValue], f: JSObject) -> JsResult<JSValue> {
+    if let JSValue::Object(p) = cx.fn_data(f) {
+        cx.settle(p, false, args.first().cloned().unwrap_or(JSValue::Undefined))?;
+    }
+    Ok(JSValue::Undefined)
+}
+
 
 // ——— UTF-16 helpers (JS string indices are code units) ———
 

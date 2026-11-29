@@ -288,7 +288,7 @@ mod tests {
     #[test]
     fn nan_semantics() {
         assert!(JSValue::NAN.same_value(&JSValue::NAN));
-        assert!(JSValue::number(0.0).same_value(&JSValue::number(-0.0)) == false);
-        assert!(JSValue::number(0.0) == JSValue::number(-0.0));
+        assert!(!JSValue::number(0.0).same_value(&JSValue::number(-0.0)));
+        assert!(JSValue::number(0.0).same_value_zero(&JSValue::number(-0.0)));
     }
 }

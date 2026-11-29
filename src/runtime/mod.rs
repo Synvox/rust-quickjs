@@ -375,9 +375,7 @@ fn env_this_placeholder() -> JSValue {
 
 /// Entry for `Context::call_obj` on JS functions.
 pub fn eval_function(cx: &mut Context, func: JSObject, this: JSValue, args: &[JSValue], env: Option<Rc<Environment>>, body: &Rc<FnBody>) -> JsResult<JSValue> {
-    let _ = (func, this, args, env, body);
-    // full invocation lands with the evaluator agent
-    Ok(JSValue::Undefined)
+    crate::runtime::eval::eval_function(cx, func, this, args, env, body)
 }
 
 /// Evaluate one statement (delegates to runtime::eval).
@@ -389,6 +387,8 @@ pub fn eval_stmt(cx: &mut Context, ec: &mut ExecCtx, st: &Stmt) -> JsResult<JSVa
 pub fn eval_expr(cx: &mut Context, ec: &mut ExecCtx, e: &Expr) -> JsResult<JSValue> {
     crate::runtime::eval::eval_expr(cx, ec, e)
 }
+
+pub mod eval;
 
 impl From<Flow> for JsError {
     fn from(f: Flow) -> JsError {
