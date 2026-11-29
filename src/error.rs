@@ -1,0 +1,111 @@
+//! Errors: thrown JS values, control-flow signals, engine result type.
+
+use crate::runtime::Flow;
+use crate::value::JSValue;
+use std::fmt;
+
+/// A thrown JS value (`throw <anything>`).
+#[derive(Clone, Debug)]
+pub struct Thrown(pub JSValue);
+
+/// Engine error. JS-level throws are `Throw`; builtins may raise typed
+/// variants which the CLI/eval boundary converts to real Error objects.
+#[derive(Debug, Clone)]
+pub enum JsError {
+    /// control-flow signal internal to the evaluator
+    Flow(Flow),
+    /// `throw v`
+    Throw(Thrown),
+    /// raised as `new TypeError(msg)` at the boundary
+    Type(String),
+    Range(String),
+    Reference(String),
+    Syntax(String, crate::ast::Loc),
+    /// stack-overflow guard
+    StackOverflow,
+    OutOfMemory,
+}
+
+pub type JsResult<T> = Result<T, JsError>;
+
+impl JsError {
+    #[inline]
+    pub fn type_err(msg: impl Into<String>) -> JsError {
+        JsError::Type(msg.into())
+    }
+
+    #[inline]
+    pub fn range_err(msg: impl Into<String>) -> JsError {
+        JsError::Range(msg.into())
+    }
+
+    #[inline]
+    pub fn reference_err(msg: impl Into<String>) -> JsError {
+        JsError::Reference(msg.into())
+    }
+
+    #[inline]
+    pub fn syntax(msg: impl Into<String>, loc: crate::ast::Loc) -> JsError {
+        JsError::Syntax(msg.into(), loc)
+    }
+
+    #[inline]
+    pub fn throw(v: JSValue) -> JsError {
+        JsError::Throw(Thrown(v))
+    }
+
+    /// The value an uncaught error surfaces (typed kinds become strings here;
+    /// `Context`-aware upgrade to error objects happens at `eval_program`).
+    pub fn thrown_value(&self) -> JSValue {
+        match self {
+            JsError::Throw(t) => t.0.clone(),
+            JsError::Type(m)
+            | JsError::Range(m)
+            | JsError::Reference(m)
+            | JsError::Syntax(m, _)
+            | JsError::StackOverflow
+            | JsError::OutOfMemory => JSValue::Str(std::rc::Rc::from(m.as_str())),
+            JsError::Flow(_) => JSValue::Undefined,
+        }
+    }
+
+    /// (kind, message) for CLI formatting / error-object upgrade.
+    pub fn kind_message(&self) -> Option<(&'static str, String)> {
+        match self {
+            JsError::Type(m) => Some(("TypeError", m.clone())),
+            JsError::Range(m) => Some(("RangeError", m.clone())),
+            JsError::Reference(m) => Some(("ReferenceError", m.clone())),
+            JsError::Syntax(m, _) => Some(("SyntaxError", m.clone())),
+            JsError::StackOverflow => Some(("InternalError", "stack overflow".to_string())),
+            JsError::OutOfMemory => Some(("InternalError", "out of memory".to_string())),
+            _ => None,
+        }
+    }
+}
+
+impl fmt::Display for JsError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            JsError::Syntax(m, loc) => write!(f, "SyntaxError: {m} ({}:{})", loc.line, loc.col),
+            JsError::Type(m) => write!(f, "TypeError: {m}"),
+            JsError::Range(m) => write!(f, "RangeError: {m}"),
+            JsError::Reference(m) => write!(f, "ReferenceError: {m}"),
+            JsError::StackOverflow => write!(f, "InternalError: stack overflow"),
+            JsError::OutOfMemory => write!(f, "InternalError: out of memory"),
+            JsError::Throw(t) => write!(f, "Uncaught {:?}", t.0),
+            JsError::Flow(flow) => write!(f, "uncontrolled flow: {flow:?}"),
+        }
+    }
+}
+
+impl From<Thrown> for JsError {
+    fn from(t: Thrown) -> Self {
+        JsError::Throw(t)
+    }
+}
+
+impl From<JSValue> for JsError {
+    fn from(v: JSValue) -> Self {
+        JsError::Throw(Thrown(v))
+    }
+}

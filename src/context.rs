@@ -1,0 +1,1255 @@
+//! Engine spine: `Context` owns the heap, interned atoms, Symbol registry,
+//! realm, microtask queue, and the ES object/call/conversion algorithms.
+//! Every other layer touches JS only through these methods (mirrors quickjs.c).
+
+use crate::error::{JsError, JsResult};
+use crate::object::*;
+use crate::runtime::Environment;
+use crate::value::{Atom, JSValue};
+use std::rc::Rc;
+
+/// native fn signature: (`this`, args, the-function-object).
+pub type NativeFn = fn(&mut Context, JSValue, &[JSValue], JSObject) -> JsResult<JSValue>;
+/// native constructor: (this-new-object, args, the-function-object).
+pub type NativeCtor = fn(&mut Context, JSObject, &[JSValue], JSObject) -> JsResult<JSValue>;
+
+/// Well-known symbols, pre-created one per realm.
+#[derive(Clone, Debug)]
+pub struct WellKnown {
+    pub iterator: JSValue,
+    pub async_iterator: JSValue,
+    pub has_instance: JSValue,
+    pub to_primitive: JSValue,
+    pub to_string_tag: JSValue,
+    pub species: JSValue,
+    pub unscopables: JSValue,
+    pub match_: JSValue,
+    pub match_all: JSValue,
+    pub replace: JSValue,
+    pub search: JSValue,
+    pub split: JSValue,
+    pub is_concat_spreadable: JSValue,
+    pub async_dispose: JSValue,
+    pub dispose: JSValue,
+}
+
+/// One realm: intrinsic registry + global object.
+#[derive(Debug)]
+pub struct Realm {
+    pub global: JSObject,
+    pub object_proto: JSObject,
+    pub function_proto: JSObject,
+    pub array_proto: JSObject,
+    pub string_proto: JSObject,
+    pub number_proto: JSObject,
+    pub boolean_proto: JSObject,
+    pub symbol_proto: JSObject,
+    pub error_protos: std::collections::HashMap<&'static str, JSObject>,
+    pub date_proto: JSObject,
+    pub regexp_proto: JSObject,
+    pub map_proto: JSObject,
+    pub set_proto: JSObject,
+    pub weak_map_proto: JSObject,
+    pub weak_set_proto: JSObject,
+    pub promise_proto: JSObject,
+    pub array_buffer_proto: JSObject,
+    pub data_view_proto: JSObject,
+    pub typed_array_proto: JSObject,
+    pub iterator_proto: JSObject,
+    pub generator_proto: JSObject,
+    pub async_generator_proto: JSObject,
+    pub wks: WellKnown,
+    /// constructors + namespaces by name (Object, Array, Math, JSON, ...).
+    pub ctors: std::collections::HashMap<&'static str, JSObject>,
+}
+
+impl Realm {
+    pub fn err_proto(&self, kind: &str) -> JSObject {
+        self.error_protos.get(kind).copied().unwrap_or(self.error_protos["Error"])
+    }
+}
+
+/// The engine state for one thread.
+pub struct Context {
+    pub heap: Heap,
+    /// dedupe table for atoms.
+    atoms: std::collections::HashSet<Atom>,
+    /// Symbol.for registry.
+    symbol_registry: std::collections::HashMap<String, JSValue>,
+    pub(crate) realm: Realm,
+    jobs: std::collections::VecDeque<Job>,
+    pub(crate) call_depth: u32,
+    pub stack_limit: u32,
+    /// script-level strict (modules set true).
+    pub strict: bool,
+    /// filename of the running script (for error stacks).
+    pub filename: Rc<str>,
+}
+
+/// Enqueued microtask (Promise reaction, etc.).
+#[derive(Clone, Debug)]
+pub struct Job {
+    pub callback: JSValue,
+    pub this: JSValue,
+    pub args: Vec<JSValue>,
+    /// resolve/reject of the capability that produced this job, for chaining.
+    pub cap: Option<(JSValue, JSValue)>,
+}
+
+impl Context {
+    /// Build a context: allocate the realm intrinsics, then install builtins.
+    pub fn new() -> Context {
+        let mut cx = Context {
+            heap: Heap::default(),
+            atoms: std::collections::HashSet::new(),
+            symbol_registry: std::collections::HashMap::new(),
+            realm: RealmSkeleton::zeroed(),
+            jobs: std::collections::VecDeque::new(),
+            call_depth: 0,
+            stack_limit: 8192,
+            strict: false,
+            filename: Rc::from("<eval>"),
+        };
+        cx.realm = crate::builtins::create_realm(&mut cx);
+        cx
+    }
+
+    #[inline]
+    pub fn realm(&self) -> &Realm {
+        &self.realm
+    }
+
+    // ——— atoms ———
+
+    pub fn intern(&mut self, s: &str) -> Atom {
+        if let Some(a) = self.atoms.get(s) {
+            return a.clone();
+        }
+        let a: Atom = Atom::from(s);
+        self.atoms.insert(a.clone());
+        a
+    }
+
+    pub fn intern_rc(&mut self, rc: Rc<str>) -> Atom {
+        if let Some(a) = self.atoms.get(&*rc) {
+            return a.clone();
+        }
+        let a = Atom(rc);
+        self.atoms.insert(a.clone());
+        a
+    }
+
+    // ——— symbols ———
+
+    pub fn new_symbol(&mut self, desc: Option<&str>) -> JSValue {
+        JSValue::Symbol(self.heap.alloc(ObjectData::SymbolObj {
+            desc: desc.map(Rc::from),
+            proto: self.realm.symbol_proto,
+        }))
+    }
+
+    pub fn symbol_for(&mut self, key: &str) -> JSValue {
+        if let Some(s) = self.symbol_registry.get(key) {
+            return s.clone();
+        }
+        let s = self.new_symbol(Some(key));
+        self.symbol_registry.insert(key.to_string(), s.clone());
+        s
+    }
+
+    pub fn symbol_key_for(&self, sym: JSValue) -> Option<&str> {
+        // reverse registry lookup
+        for (k, v) in self.symbol_registry.iter() {
+            if let (Some(a), Some(b)) = (v.as_symbol(), sym.as_symbol()) {
+                if a == b {
+                    return Some(k.as_str());
+                }
+            }
+        }
+        None
+    }
+
+    pub fn symbol_desc(&self, sym: JSValue) -> Option<&str> {
+        match sym.as_symbol().and_then(|o| self.heap.get(o)) {
+            Some(ObjectData::SymbolObj { desc, .. }) => desc.as_deref(),
+            _ => None,
+        }
+    }
+
+    // ——— construction sugar ———
+
+    pub fn new_object(&mut self, proto: Option<JSObject>) -> JSValue {
+        JSValue::Object(self.heap.alloc(ObjectData::Ordinary {
+            shape: Shape::new(ObjKind::Ordinary, Atom::from("Object")),
+            proto,
+            props: PropMap::new(),
+        }))
+    }
+
+    pub fn new_plain(&mut self) -> JSValue {
+        let p = self.realm.object_proto;
+        self.new_object(Some(p))
+    }
+
+    pub fn new_array(&mut self) -> JSValue {
+        self.new_array_of(Vec::new())
+    }
+
+    pub fn new_array_of(&mut self, elems: Vec<JSValue>) -> JSValue {
+        let proto = self.realm.array_proto;
+        let len = elems.len() as u32;
+        JSValue::Object(self.heap.alloc(ObjectData::Array {
+            shape: Shape::new(ObjKind::Array, Atom::from("Array")),
+            proto: Some(proto),
+            props: PropMap::new(),
+            data: ArrayData { elems, length: len },
+        }))
+    }
+
+    pub fn new_error(&mut self, kind: &str, msg: &str) -> JSValue {
+        let proto = self.realm.err_proto(kind);
+        let kind_s: &'static str = match kind {
+            "TypeError" => "TypeError",
+            "RangeError" => "RangeError",
+            "ReferenceError" => "ReferenceError",
+            "SyntaxError" => "SyntaxError",
+            "EvalError" => "EvalError",
+            "URIError" => "URIError",
+            "AggregateError" => "AggregateError",
+            _ => "Error",
+        };
+        let o = self.heap.alloc(ObjectData::Error {
+            shape: Shape::new(ObjKind::Error, Atom::from(kind_s)),
+            proto: Some(proto),
+            props: PropMap::new(),
+            err: ErrorData { kind: kind_s },
+        });
+        if !msg.is_empty() {
+            let k = PropKey::Atom(self.intern("message"));
+            self.define(o, k, Prop::data(JSValue::from(Rc::<str>::from(msg)), PropFlags { writable: true, enumerable: false, configurable: true }));
+        }
+        JSValue::Object(o)
+    }
+
+    /// Allocate an ordinary proto object with a given proto+class (realm builder).
+    pub fn alloc_proto(&mut self, kind: ObjKind, class: &str, proto: Option<JSObject>) -> JSObject {
+        self.heap.alloc(ObjectData::Ordinary {
+            shape: Shape::new(kind, Atom::from(class)),
+            proto,
+            props: PropMap::new(),
+        })
+    }
+
+    pub fn new_function_js(&mut self, body: crate::object::FnBody, env: Option<Rc<Environment>>, name: Option<Atom>) -> JSValue {
+        let length = body.params.iter().filter(|p| !p.rest && p.default.is_none()).count();
+        let proto_obj = self.new_plain();
+        let po = proto_obj.as_object().unwrap();
+        let fproto = self.realm.function_proto;
+        let func = self.heap.alloc(ObjectData::Function {
+            shape: Shape::new(ObjKind::Function, Atom::from("Function")),
+            proto: Some(fproto),
+            props: PropMap::new(),
+            func: FnData {
+                flavor: FnFlavor::Js(Rc::new(body)),
+                env,
+                proto_obj: Some(po),
+                home: None,
+                length,
+                name,
+                class_ctor: false,
+                fields: Rc::new(Vec::new()),
+            },
+        });
+        if !body.is_arrow && !body.is_generator {
+            let ctor_key = PropKey::Atom(self.intern("constructor"));
+            self.define(po, ctor_key, Prop::data(JSValue::Object(func), PropFlags::HIDDEN_CONSTRUCTOR_FOR_PROTO));
+            let proto_key = PropKey::Atom(self.intern("prototype"));
+            self.define(func, proto_key, Prop::data(proto_obj, PropFlags { writable: true, enumerable: false, configurable: false }));
+        }
+        let name_key = PropKey::Atom(self.intern("name"));
+        self.define(func, name_key, Prop::data(JSValue::from(name.map(|a| a.0.clone()).unwrap_or_else(|| Rc::from(""))), PropFlags { writable: false, enumerable: false, configurable: true }));
+        let len_key = PropKey::Atom(self.intern("length"));
+        self.define(func, len_key, Prop::data(JSValue::int(length as i32), PropFlags { writable: false, enumerable: false, configurable: true }));
+        JSValue::Object(func)
+    }
+
+    /// Native function; `data` is stashed (trampolines read it via `fn_data`).
+    pub fn new_native_fn(&mut self, name: &str, length: usize, call: NativeFn, data: JSValue) -> JSValue {
+        let name_a = self.intern(name);
+        let fproto = self.realm.function_proto;
+        let f = self.heap.alloc(ObjectData::Function {
+            shape: Shape::new(ObjKind::Function, Atom::from("Function")),
+            proto: Some(fproto),
+            props: PropMap::new(),
+            func: FnData {
+                flavor: FnFlavor::Native { call, name: name_a.clone(), length },
+                env: None,
+                proto_obj: None,
+                home: None,
+                length,
+                name: Some(name_a.clone()),
+                class_ctor: false,
+                fields: Rc::new(Vec::new()),
+            },
+        });
+        let nk = PropKey::Atom(self.intern("name"));
+        self.define(f, nk, Prop::data(JSValue::Str(name_a.0.clone()), PropFlags { writable: false, enumerable: false, configurable: true }));
+        let lk = PropKey::Atom(self.intern("length"));
+        self.define(f, lk, Prop::data(JSValue::int(length as i32), PropFlags { writable: false, enumerable: false, configurable: true }));
+        if !data.is_undefined() {
+            let dk = PropKey::Atom(self.intern("$data"));
+            self.define(f, dk, Prop::data(data, PropFlags::DEFAULT));
+        }
+        JSValue::Object(f)
+    }
+
+    /// Native constructor + its `.prototype` (class-shaped) + proto.constructor.
+    pub fn new_native_ctor(&mut self, name: &str, length: usize, construct: NativeCtor, data: JSValue, proto_kind: Option<(ObjKind, &str)>) -> JSValue {
+        let name_a = self.intern(name);
+        let (pk, pc) = proto_kind.unwrap_or((ObjKind::Ordinary, name));
+        let fproto = self.realm.function_proto;
+        let f = self.heap.alloc(ObjectData::Function {
+            shape: Shape::new(ObjKind::Function, Atom::from("Function")),
+            proto: Some(fproto),
+            props: PropMap::new(),
+            func: FnData {
+                flavor: FnFlavor::NativeCtor { construct, name: name_a.clone(), length },
+                env: None,
+                proto_obj: None,
+                home: None,
+                length,
+                name: Some(name_a.clone()),
+                class_ctor: false,
+                fields: Rc::new(Vec::new()),
+            },
+        });
+        let po = self.alloc_proto(pk, pc, Some(self.realm.object_proto));
+        let proto_key = PropKey::Atom(self.intern("prototype"));
+        self.define(f, proto_key, Prop::data(JSValue::Object(po), PropFlags { writable: true, enumerable: false, configurable: false }));
+        let ctor_key = PropKey::Atom(self.intern("constructor"));
+        self.define(po, ctor_key, Prop::data(JSValue::Object(f), PropFlags::HIDDEN_CONSTRUCTOR_FOR_PROTO));
+        let nk = PropKey::Atom(self.intern("name"));
+        self.define(f, nk, Prop::data(JSValue::Str(name_a.0.clone()), PropFlags { writable: false, enumerable: false, configurable: true }));
+        let lk = PropKey::Atom(self.intern("length"));
+        self.define(f, lk, Prop::data(JSValue::int(length as i32), PropFlags { writable: false, enumerable: false, configurable: true }));
+        if !data.is_undefined() {
+            let dk = PropKey::Atom(self.intern("$data"));
+            self.define(f, dk, Prop::data(data, PropFlags::DEFAULT));
+        }
+        JSValue::Object(f)
+    }
+
+    /// Read the hidden `$data` of a native fn (identity magic).
+    pub fn fn_data(&self, func: JSObject) -> JSValue {
+        let k = PropKey::Atom(Atom::from("$data"));
+        match self.heap.own_prop(func, k) {
+            Some(Prop::Data { value, .. }) => value.clone(),
+            _ => JSValue::Undefined,
+        }
+    }
+
+    /// The native flavor's `name` atom for native fns (for diagnostics).
+    pub fn fn_native_name(&self, func: JSObject) -> Option<&str> {
+        match self.heap.get(func) {
+            Some(ObjectData::Function { func: fd, .. }) => match &fd.flavor {
+                FnFlavor::Native { name, .. } | FnFlavor::NativeCtor { name, .. } => Some(name.as_str()),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    // ——— property algorithms ———
+
+    pub fn find_own(&self, start: JSObject, k: PropKey) -> Option<(JSObject, Prop)> {
+        let mut cur = Some(start);
+        while let Some(o) = cur {
+            if let Some(p) = self.heap.own_prop(o, k) {
+                return Some((o, p.clone()));
+            }
+            cur = self.heap.proto_of(o).flatten();
+        }
+        None
+    }
+
+    /// `v[key]` — OrdinaryGet incl. dense arrays, typed arrays, string exotics, getters.
+    pub fn get(&mut self, v: JSValue, key: JSValue) -> JsResult<JSValue> {
+        match v {
+            JSValue::Undefined => Err(JsError::type_err("Cannot read properties of undefined")),
+            JSValue::Null => Err(JsError::type_err("Cannot read properties of null")),
+            JSValue::Object(o) => self.get_obj(o, key),
+            prim => {
+                let proto = match prim {
+                    JSValue::Str(_) => Some(self.realm.string_proto),
+                    JSValue::Number(_) => Some(self.realm.number_proto),
+                    JSValue::Bool(_) => Some(self.realm.boolean_proto),
+                    _ => None,
+                };
+                let proto = match proto {
+                    Some(p) => p,
+                    None => return Ok(JSValue::Undefined),
+                };
+                let k = self.to_property_key(key)?;
+                if let JSValue::Str(ref s) = prim {
+                    if let PropKey::Index(i) = k {
+                        return match utf16_char_at(s, i as usize) {
+                            Some(c) => Ok(JSValue::from(Rc::<str>::from(c.to_string().as_str()))),
+                            None => Ok(JSValue::Undefined),
+                        };
+                    }
+                    if let PropKey::Atom(ref a) = k {
+                        if a.as_str() == "length" {
+                            return Ok(JSValue::uint(utf16_len(s) as u32));
+                        }
+                    }
+                }
+                match self.find_own(proto, k) {
+                    None => Ok(JSValue::Undefined),
+                    Some((_, Prop::Data { value, .. })) => Ok(value),
+                    Some((_, Prop::Accessor { get, .. })) => {
+                        if get.is_undefined() {
+                            Ok(JSValue::Undefined)
+                        } else {
+                            self.call(get, prim, &[])
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn get_obj(&mut self, o: JSObject, key: JSValue) -> JsResult<JSValue> {
+        let k = self.to_property_key(key)?;
+        if let Some(ObjectData::Array { data, .. }) = self.heap.get(o) {
+            if let PropKey::Index(i) = k {
+                return Ok(data.elems.get(i as usize).cloned().unwrap_or(JSValue::Undefined));
+            }
+            if let PropKey::Atom(ref a) = k {
+                if a.as_str() == "length" {
+                    return Ok(JSValue::uint(data.length));
+                }
+            }
+        }
+        if let Some(ObjectData::TypedArray { view, .. }) = self.heap.get(o) {
+            if let PropKey::Index(i) = k {
+                return self.ta_get(o, i);
+            }
+            if let PropKey::Atom(ref a) = k {
+                if a.as_str() == "length" {
+                    return Ok(JSValue::uint(view.length as u32));
+                }
+            }
+        }
+        match self.find_own(o, k) {
+            None => Ok(JSValue::Undefined),
+            Some((_rec, Prop::Data { value, .. })) => Ok(value),
+            Some((_, Prop::Accessor { get, .. })) => {
+                if get.is_undefined() {
+                    Ok(JSValue::Undefined)
+                } else {
+                    self.call(get, JSValue::Object(o), &[])
+                }
+            }
+        }
+    }
+
+    /// `key in v`.
+    pub fn has(&mut self, v: JSValue, key: JSValue) -> JsResult<bool> {
+        let o = match v {
+            JSValue::Object(o) => o,
+            JSValue::Str(ref s) => {
+                let k = self.to_property_key(key)?;
+                if let PropKey::Index(i) = k {
+                    return Ok((i as usize) < utf16_len(s));
+                }
+                return Ok(self.find_own(self.realm.string_proto, k).is_some());
+            }
+            _ => return Err(JsError::type_err("Cannot use 'in' operator")),
+        };
+        let k = self.to_property_key(key)?;
+        if let Some(ObjectData::Array { data, .. }) = self.heap.get(o) {
+            if let PropKey::Index(i) = k {
+                return Ok((i as usize) < data.elems.len() && (i as usize) < data.length as usize || matches!(data.elems.get(i as usize), Some(x) if !x.is_undefined()));
+            }
+        }
+        Ok(self.find_own(o, k).is_some())
+    }
+
+    /// OrdinarySet incl. dense arrays, length, strict rules.
+    pub fn set(&mut self, v: JSValue, key: JSValue, value: JSValue, strict: bool) -> JsResult<()> {
+        match v {
+            JSValue::Undefined => Err(JsError::type_err("Cannot set properties of undefined")),
+            JSValue::Null => Err(JsError::type_err("Cannot set properties of null")),
+            JSValue::Object(o) => self.set_obj(o, key, value, strict),
+            _ => Ok(()), // primitive receiver: no-op (strict on primitives is a syntax error)
+        }
+    }
+
+    pub fn set_obj(&mut self, o: JSObject, key: JSValue, value: JSValue, strict: bool) -> JsResult<()> {
+        let k = self.to_property_key(key)?;
+        let is_array = matches!(self.heap.get(o), Some(ObjectData::Array { .. }));
+        if is_array {
+            match k {
+                PropKey::Index(i) => {
+                    if let Some(ObjectData::Array { data, .. }) = self.heap.get_mut(o) {
+                        let i = i as usize;
+                        if i < data.elems.len() {
+                            data.elems[i] = value;
+                            return Ok(());
+                        }
+                        while data.elems.len() < i {
+                            data.elems.push(JSValue::Undefined);
+                        }
+                        data.elems.push(value);
+                        if (i as u32) >= data.length {
+                            data.length = i as u32 + 1;
+                        }
+                        return Ok(());
+                    }
+                }
+                PropKey::Atom(ref a) if a.as_str() == "length" => return self.set_array_length(o, value, strict),
+                _ => {}
+            }
+        }
+        let own = self.heap.own_prop(o, k).cloned();
+        if let Some(Prop::Data { flags, .. }) = &own {
+            if !flags.writable {
+                return if strict { Err(JsError::type_err("Cannot assign to read only property")) } else { Ok(()) };
+            }
+            self.define(o, k, Prop::data(value, flags));
+            return Ok(());
+        }
+        if let Some(Prop::Accessor { set, .. }) = &own {
+            if set.is_undefined() {
+                return if strict { Err(JsError::type_err("Cannot set property with no setter")) } else { Ok(()) };
+            }
+            self.call(set, JSValue::Object(o), &[value])?;
+            return Ok(());
+        }
+        if let Some((_po, pp)) = self.proto_excluding(o, k) {
+            match pp {
+                Prop::Accessor { set, .. } => {
+                    if set.is_undefined() {
+                        return if strict { Err(JsError::type_err("Cannot set property with no setter")) } else { Ok(()) };
+                    }
+                    self.call(set, JSValue::Object(o), &[value])?;
+                    return Ok(());
+                }
+                Prop::Data { flags, .. } => {
+                    if !flags.writable {
+                        return if strict { Err(JsError::type_err("Cannot assign to read only property")) } else { Ok(()) };
+                    }
+                }
+            }
+        }
+        let sealed = shape_of(self.heap.get(o).ok_or_else(|| JsError::type_err("non-extensible"))?).map_or(false, |s| s.sealed || s.frozen);
+        if sealed {
+            return if strict { Err(JsError::type_err("Cannot add property, object is not extensible")) } else { Ok(()) };
+        }
+        self.define(o, k, Prop::data(value, PropFlags::DEFAULT));
+        Ok(())
+    }
+
+    fn set_array_length(&mut self, o: JSObject, v: JSValue, strict: bool) -> JsResult<()> {
+        let n = self.to_number(v)?;
+        let t = crate::number::to_integer(n);
+        if !n.is_finite() || t < 0.0 || t > 4294967295.0 || n.trunc() != t {
+            return Err(JsError::range_err("Invalid array length"));
+        }
+        let target = t as u32;
+        if let Some(ObjectData::Array { data, .. }) = self.heap.get_mut(o) {
+            if target < data.length {
+                data.elems.truncate(target as usize);
+            }
+            data.length = target;
+            let _ = strict;
+            Ok(())
+        } else {
+            Ok(())
+        }
+    }
+
+    fn proto_excluding(&self, o: JSObject, k: PropKey) -> Option<(JSObject, Prop)> {
+        let mut cur = self.heap.proto_of(o).flatten();
+        while let Some(po) = cur {
+            if let Some(p) = self.heap.own_prop(po, k) {
+                return Some((po, p.clone()));
+            }
+            cur = self.heap.proto_of(po).flatten();
+        }
+        None
+    }
+
+    /// DefineOwnProperty (unconditional set of a slot with flags).
+    pub fn define(&mut self, o: JSObject, k: PropKey, p: Prop) {
+        if let Some(od) = self.heap.get_mut(o) {
+            own_set_any(od, k, p);
+        }
+    }
+
+    pub fn define_value(&mut self, o: JSObject, k: PropKey, value: JSValue, flags: PropFlags) {
+        self.define(o, k, Prop::data(value, flags));
+    }
+
+    pub fn define_accessor(&mut self, o: JSObject, k: PropKey, get: JSValue, set: JSValue, flags: PropFlags) {
+        self.define(o, k, Prop::accessor(get, set, flags));
+    }
+
+    pub fn delete(&mut self, o: JSObject, key: JSValue, strict: bool) -> JsResult<bool> {
+        let k = self.to_property_key(key)?;
+        let props = match self.heap.get_mut(o) {
+            Some(od) => match od {
+                ObjectData::Ordinary { props, .. }
+                | ObjectData::Array { props, .. }
+                | ObjectData::Function { props, .. }
+                | ObjectData::Error { props, .. }
+                | ObjectData::Wrapper { props, .. }
+                | ObjectData::Date { props, .. }
+                | ObjectData::RegExp { props, .. }
+                | ObjectData::Map { props, .. }
+                | ObjectData::Set { props, .. }
+                | ObjectData::Weak { props, .. }
+                | ObjectData::ArrayBuffer { props, .. }
+                | ObjectData::TypedArray { props, .. }
+                | ObjectData::DataView { props, .. }
+                | ObjectData::Promise { props, .. } => props,
+                _ => return Ok(true),
+            },
+            None => return Ok(true),
+        };
+        if let Some(p) = props.get(k) {
+            if !p.flags().configurable {
+                return if strict { Err(JsError::type_err("Cannot delete property")) } else { Ok(false) };
+            }
+        }
+        Ok(props.remove(k).is_some())
+    }
+
+    // ——— conversions ———
+
+    pub fn to_primitive(&mut self, v: JSValue, hint: crate::runtime::PreferredType) -> JsResult<JSValue> {
+        if !v.is_object() {
+            return Ok(v);
+        }
+        let wks_tp = self.realm.wks.to_primitive.clone();
+        if let Some(mo) = self.get(v.clone(), wks_tp)?.as_object() {
+            if self.is_callable(mo) {
+                let r = self.call(JSValue::Object(mo), v.clone(), &[JSValue::from(hint.as_str())])?;
+                if !r.is_object() {
+                    return Ok(r);
+                }
+                return Err(JsError::type_err("@@toPrimitive must return a primitive value"));
+            }
+        }
+        let order: [&str; 2] = match hint {
+            crate::runtime::PreferredType::String => ["toString", "valueOf"],
+            _ => ["valueOf", "toString"],
+        };
+        for name in order {
+            let m = self.get(v.clone(), JSValue::from(name))?;
+            if let Some(mo) = m.as_object() {
+                if self.is_callable(mo) {
+                    let r = self.call(m, v.clone(), &[])?;
+                    if !r.is_object() {
+                        return Ok(r);
+                    }
+                }
+            }
+        }
+        Err(JsError::type_err("Cannot convert object to primitive value"))
+    }
+
+    pub fn to_number(&mut self, v: JSValue) -> JsResult<f64> {
+        match v {
+            JSValue::Undefined => Ok(f64::NAN),
+            JSValue::Null => Ok(0.0),
+            JSValue::Bool(b) => Ok(if b { 1.0 } else { 0.0 }),
+            JSValue::Number(n) => Ok(n),
+            JSValue::Str(ref s) => Ok(crate::number::parse(s).unwrap_or(f64::NAN)),
+            JSValue::Symbol(_) => Err(JsError::type_err("Cannot convert a Symbol value to a number")),
+            JSValue::Object(_) => {
+                let p = self.to_primitive(v, crate::runtime::PreferredType::Number)?;
+                self.to_number(p)
+            }
+        }
+    }
+
+    pub fn to_string(&mut self, v: JSValue) -> JsResult<Rc<str>> {
+        match v {
+            JSValue::Undefined => Ok(Rc::from("undefined")),
+            JSValue::Null => Ok(Rc::from("null")),
+            JSValue::Bool(b) => Ok(Rc::from(if b { "true" } else { "false" })),
+            JSValue::Number(n) => Ok(Rc::from(crate::number::to_js_string(n).as_str())),
+            JSValue::Str(s) => Ok(s.clone()),
+            JSValue::Symbol(_) => Err(JsError::type_err("Cannot convert a Symbol value to a string")),
+            JSValue::Object(_) => {
+                let p = self.to_primitive(v, crate::runtime::PreferredType::String)?;
+                self.to_string(p)
+            }
+        }
+    }
+
+    pub fn to_string_value(&mut self, v: JSValue) -> JsResult<JSValue> {
+        Ok(JSValue::Str(self.to_string(v)?))
+    }
+
+    pub fn to_object(&mut self, v: JSValue) -> JsResult<JSObject> {
+        match v {
+            JSValue::Undefined | JSValue::Null => Err(JsError::type_err("Cannot convert undefined or null to object")),
+            JSValue::Object(o) => Ok(o),
+            prim => {
+                let (proto, kind, cls): (Option<JSObject>, ObjKind, &str) = match prim {
+                    JSValue::Str(_) => (Some(self.realm.string_proto), ObjKind::String, "String"),
+                    JSValue::Number(_) => (Some(self.realm.number_proto), ObjKind::Number, "Number"),
+                    JSValue::Bool(_) => (Some(self.realm.boolean_proto), ObjKind::Boolean, "Boolean"),
+                    _ => (Some(self.realm.object_proto), ObjKind::Ordinary, "Object"),
+                };
+                Ok(self.heap.alloc(ObjectData::Wrapper {
+                    shape: Shape::new(kind, Atom::from(cls)),
+                    proto,
+                    props: PropMap::new(),
+                    prim,
+                }))
+            }
+        }
+    }
+
+    pub fn to_property_key(&mut self, v: JSValue) -> JsResult<PropKey> {
+        match v {
+            JSValue::Symbol(s) => Ok(PropKey::Symbol(s)),
+            _ => {
+                let p = self.to_primitive(v, crate::runtime::PreferredType::String)?;
+                match p {
+                    JSValue::Str(s) => {
+                        if let Some(i) = canonical_index(&s) {
+                            Ok(PropKey::Index(i))
+                        } else {
+                            Ok(PropKey::Atom(self.intern_rc(s)))
+                        }
+                    }
+                    _ => Err(JsError::type_err("invalid property key")),
+                }
+            }
+        }
+    }
+
+    #[inline]
+    pub fn to_boolean(v: JSValue) -> bool {
+        match v {
+            JSValue::Undefined | JSValue::Null => false,
+            JSValue::Bool(b) => b,
+            JSValue::Number(n) => n != 0.0,
+            JSValue::Str(ref s) => !s.is_empty(),
+            _ => true,
+        }
+    }
+
+    pub fn to_index(&mut self, v: JSValue) -> JsResult<u32> {
+        let n = self.to_number(v)?;
+        let t = crate::number::to_integer(n);
+        if !(0.0..=4294967295.0).contains(&t) || t != n {
+            return Err(JsError::range_err("Invalid index"));
+        }
+        Ok(t as u32)
+    }
+
+    pub fn to_len(&mut self, v: JSValue) -> JsResult<usize> {
+        let n = self.to_number(v)?;
+        if n.is_nan() || n <= 0.0 {
+            return Ok(0);
+        }
+        let t = crate::number::to_integer(n);
+        if t > 4503599627370495.0 {
+            return Err(JsError::range_err("Invalid length"));
+        }
+        Ok(t as usize)
+    }
+
+    // ——— call / construct ———
+
+    #[inline]
+    pub fn is_callable(&self, o: JSObject) -> bool {
+        matches!(self.heap.get(o), Some(ObjectData::Function { .. }))
+    }
+
+    pub fn is_ctor(&self, o: JSObject) -> bool {
+        match self.heap.get(o) {
+            Some(ObjectData::Function { func: fd, .. }) => match &fd.flavor {
+                FnFlavor::Js(b) => !b.is_arrow && !b.is_async && !b.is_generator,
+                FnFlavor::NativeCtor { .. } => true,
+                FnFlavor::Native { .. } | FnFlavor::Bound { .. } => false,
+            },
+            _ => false,
+        }
+    }
+
+    pub fn call(&mut self, func: JSValue, this: JSValue, args: &[JSValue]) -> JsResult<JSValue> {
+        let o = match func {
+            JSValue::Object(o) if self.is_callable(o) => o,
+            _ => {
+                let t = self.typeof_value(func);
+                return Err(JsError::type_err(format!("{t} is not a function")));
+            }
+        };
+        self.call_obj(o, this, args)
+    }
+
+    pub fn call_obj(&mut self, func: JSObject, this: JSValue, args: &[JSValue]) -> JsResult<JSValue> {
+        if self.call_depth >= self.stack_limit {
+            return Err(JsError::StackOverflow);
+        }
+        enum D {
+            Native(NativeFn),
+            Js(Rc<crate::object::FnBody>, Option<Rc<Environment>>),
+            Recurse(JSObject, JSValue, Vec<JSValue>),
+        }
+        let d = match self.heap.get(func) {
+            Some(ObjectData::Function { func: fd, .. }) => match &fd.flavor {
+                FnFlavor::Native { call, .. } => D::Native(*call),
+                FnFlavor::NativeCtor { .. } => {
+                    // Calling a constructor as a plain function throws.
+                    let n = fd.name.as_ref().map(|a| a.as_str().to_string()).unwrap_or_default();
+                    return Err(JsError::type_err(format!("Class constructor {n} cannot be invoked without 'new'")));
+                }
+                FnFlavor::Js(b) => D::Js(b.clone(), fd.env.clone()),
+                FnFlavor::Bound { target, this: bt, args: ba } => {
+                    let mut full = ba.clone();
+                    full.extend_from_slice(args);
+                    D::Recurse(*target, bt.clone(), full)
+                }
+            },
+            _ => return Err(JsError::type_err("not a function")),
+        };
+        match d {
+            D::Native(f) => f(self, this, args, func),
+            D::Js(body, env) => {
+                self.call_depth += 1;
+                let r = crate::runtime::eval_function(self, func, this, args, env, &body);
+                self.call_depth -= 1;
+                r
+            }
+            D::Recurse(t, bt, full) => self.call_obj(t, bt, &full),
+        }
+    }
+
+    /// OrdinaryConstruct honoring new.target.
+    pub fn construct(&mut self, func: JSValue, args: &[JSValue], new_target: Option<JSValue>) -> JsResult<JSValue> {
+        let o = match func {
+            JSValue::Object(o) if self.is_callable(o) => o,
+            _ => return Err(JsError::type_err("not a constructor")),
+        };
+        let nt = new_target.unwrap_or_else(|| func.clone());
+        if self.call_depth >= self.stack_limit {
+            return Err(JsError::StackOverflow);
+        }
+        let is_native_ctor = matches!(self.heap.get(o), Some(ObjectData::Function { func: FnData { flavor: FnFlavor::NativeCtor { .. }, .. } }));
+        if is_native_ctor {
+            let proto = match self.get(nt.clone(), JSValue::from("prototype"))? {
+                JSValue::Object(p) => p,
+                _ => self.realm.object_proto,
+            };
+            let inst = self.new_object(Some(proto));
+            self.call_depth += 1;
+            let r = match self.heap.get(o) {
+                Some(ObjectData::Function { func: FnData { flavor: FnFlavor::NativeCtor { construct, .. }, .. } }) => {
+                    let c = *construct;
+                    c(self, inst.as_object().unwrap(), args, o)
+                }
+                _ => Err(JsError::type_err("not a constructor")),
+            };
+            self.call_depth -= 1;
+            match r {
+                Ok(v) if v.is_object() => Ok(v),
+                Ok(_) => Ok(inst),
+                Err(e) => Err(e),
+            }
+        } else {
+            let proto = match self.get(nt.clone(), JSValue::from("prototype"))? {
+                JSValue::Object(p) => p,
+                _ => self.realm.object_proto,
+            };
+            let this_arg = self.new_object(Some(proto));
+            let r = self.call_obj(o, this_arg.clone(), args);
+            match r {
+                Ok(ret) if ret.is_object() => Ok(ret),
+                Ok(_) => Ok(this_arg),
+                Err(e) => Err(e),
+            }
+        }
+    }
+
+    // ——— jobs ———
+
+    pub fn enqueue_job(&mut self, job: Job) {
+        self.jobs.push_back(job);
+    }
+
+    /// Drain the microtask queue; jobs may enqueue more jobs.
+    pub fn run_jobs(&mut self) -> JsResult<()> {
+        while let Some(job) = self.jobs.pop_front() {
+            let r = self.call(job.callback, job.this, &job.args);
+            match (r, job.cap) {
+                (Ok(v), Some((resolve, _))) => {
+                    let _ = self.call(resolve, JSValue::Undefined, &[v]);
+                }
+                (Ok(_), None) => {}
+                (Err(e), Some((_, reject))) => {
+                    let _ = self.call(reject, JSValue::Undefined, &[e.thrown_value()]);
+                }
+                (Err(e), None) => return Err(e),
+            }
+        }
+        Ok(())
+    }
+
+    pub fn has_jobs(&self) -> bool {
+        !self.jobs.is_empty()
+    }
+
+    // ——— iterators ———
+
+    pub fn get_iterator(&mut self, v: JSValue) -> JsResult<JSObject> {
+        let m = self.get(v.clone(), self.realm.wks.iterator.clone())?;
+        if m.is_undefined() {
+            return Err(JsError::type_err("value is not iterable"));
+        }
+        let it = self.call(m, v, &[])?;
+        self.to_object(it)
+    }
+
+    pub fn iter_step(&mut self, it: JSObject) -> JsResult<Option<JSValue>> {
+        let next = self.get(JSValue::Object(it), JSValue::from("next"))?;
+        let step = self.call(next, JSValue::Object(it), &[])?;
+        let so = self.to_object(step)?;
+        let done = Self::to_boolean(self.get(JSValue::Object(so), JSValue::from("done"))?);
+        if done {
+            Ok(None)
+        } else {
+            Ok(Some(self.get(JSValue::Object(so), JSValue::from("value"))?))
+        }
+    }
+
+    // ——— typeof / instanceof ———
+
+    pub fn typeof_value(&self, v: JSValue) -> &'static str {
+        match v {
+            JSValue::Undefined => "undefined",
+            JSValue::Null => "object",
+            JSValue::Bool(_) => "boolean",
+            JSValue::Number(_) => "number",
+            JSValue::Str(_) => "string",
+            JSValue::Symbol(_) => "symbol",
+            JSValue::Object(o) => {
+                if self.is_callable(o) {
+                    "function"
+                } else {
+                    "object"
+                }
+            }
+        }
+    }
+
+    pub fn instance_of(&mut self, lhs: JSValue, rhs: JSValue) -> JsResult<bool> {
+        let ro = rhs.as_object().ok_or_else(|| JsError::type_err("Right-hand side of 'instanceof' is not an object"))?;
+        let hi = self.get(rhs.clone(), self.realm.wks.has_instance.clone())?;
+        if let Some(ho) = hi.as_object() {
+            if self.is_callable(ho) {
+                let r = self.call(hi, rhs.clone(), &[lhs])?;
+                return Ok(Self::to_boolean(r));
+            }
+        }
+        if !self.is_callable(ro) {
+            return Err(JsError::type_err("Right-hand side of 'instanceof' is not callable"));
+        }
+        let lo = match lhs {
+            JSValue::Object(o) => o,
+            _ => return Ok(false),
+        };
+        let proto = match self.get(rhs, JSValue::from("prototype"))? {
+            JSValue::Object(p) => p,
+            _ => return Ok(false),
+        };
+        let mut cur = self.heap.proto_of(lo).flatten();
+        while let Some(c) = cur {
+            if c == proto {
+                return Ok(true);
+            }
+            cur = self.heap.proto_of(c).flatten();
+        }
+        Ok(false)
+    }
+
+    // ——— typed array element access ———
+
+    pub fn ta_get(&mut self, o: JSObject, i: u32) -> JsResult<JSValue> {
+        let (buffer, byte_offset, len, elem) = match self.heap.get(o) {
+            Some(ObjectData::TypedArray { view, .. }) => (view.buffer, view.byte_offset, view.length, view.elem),
+            _ => return Ok(JSValue::Undefined),
+        };
+        if i as usize >= len {
+            return Ok(JSValue::Undefined);
+        }
+        let bytes: Vec<u8> = match self.heap.get(buffer) {
+            Some(ObjectData::ArrayBuffer { data, .. }) => data.bytes.clone(),
+            _ => return Ok(JSValue::Undefined),
+        };
+        let es = elem.size();
+        let off = byte_offset + i as usize * es;
+        if off + es > bytes.len() {
+            return Ok(JSValue::Undefined);
+        }
+        Ok(read_typed(elem, &bytes[off..off + es]))
+    }
+
+    pub fn ta_set(&mut self, o: JSObject, i: u32, v: JSValue) -> JsResult<()> {
+        let n = self.to_number(v)?;
+        let (buffer, byte_offset, len, elem) = match self.heap.get(o) {
+            Some(ObjectData::TypedArray { view, .. }) => (view.buffer, view.byte_offset, view.length, view.elem),
+            _ => return Ok(()),
+        };
+        if i as usize >= len {
+            return Ok(());
+        }
+        let es = elem.size();
+        let off = byte_offset + i as usize * es;
+        if let Some(ObjectData::ArrayBuffer { data, .. }) = self.heap.get_mut(buffer) {
+            if off + es <= data.bytes.len() {
+                write_typed(elem, &mut data.bytes[off..off + es], n);
+            }
+        }
+        Ok(())
+    }
+
+    // ——— array helper ———
+
+    pub fn array_len(&self, o: JSObject) -> u32 {
+        match self.heap.get(o) {
+            Some(ObjectData::Array { data, .. }) => data.length,
+            _ => 0,
+        }
+    }
+
+    /// Snapshot of array elements (dense; holes read as undefined).
+    pub fn array_elems(&self, o: JSObject) -> Vec<JSValue> {
+        match self.heap.get(o) {
+            Some(ObjectData::Array { data, .. }) => data.elems.clone(),
+            _ => Vec::new(),
+        }
+    }
+
+    /// Throw with a fresh error object (kind e.g. "TypeError").
+    pub fn throw_err(&mut self, kind: &str, msg: &str) -> JsError {
+        JsError::Throw(crate::error::Thrown(self.new_error(kind, msg)))
+    }
+}
+
+// ——— UTF-16 helpers (JS string indices are code units) ———
+
+#[inline]
+pub fn utf16_len(s: &str) -> usize {
+    s.chars().map(|c| if c as u32 > 0xFFFF { 2 } else { 1 }).sum()
+}
+
+pub fn utf16_char_at(s: &str, i: usize) -> Option<char> {
+    let mut pos = 0usize;
+    for c in s.chars() {
+        if c as u32 > 0xFFFF {
+            if pos == i || pos + 1 == i {
+                return Some(c);
+            }
+            pos += 2;
+        } else {
+            if pos == i {
+                return Some(c);
+            }
+            pos += 1;
+        }
+    }
+    None
+}
+
+// ——— arena patch helpers ———
+
+pub fn own_set_any(data: &mut ObjectData, k: PropKey, p: Prop) {
+    match data {
+        ObjectData::Ordinary { props, .. }
+        | ObjectData::Array { props, .. }
+        | ObjectData::Function { props, .. }
+        | ObjectData::Error { props, .. }
+        | ObjectData::Wrapper { props, .. }
+        | ObjectData::Date { props, .. }
+        | ObjectData::RegExp { props, .. }
+        | ObjectData::Map { props, .. }
+        | ObjectData::Set { props, .. }
+        | ObjectData::Weak { props, .. }
+        | ObjectData::ArrayBuffer { props, .. }
+        | ObjectData::TypedArray { props, .. }
+        | ObjectData::DataView { props, .. }
+        | ObjectData::Promise { props, .. } => props.set(k, p),
+        ObjectData::SymbolObj { .. } | ObjectData::Proxy { .. } | ObjectData::Dead => {}
+    }
+}
+
+pub fn shape_of(data: &ObjectData) -> Option<&Shape> {
+    match data {
+        ObjectData::Ordinary { shape, .. }
+        | ObjectData::Array { shape, .. }
+        | ObjectData::Function { shape, .. }
+        | ObjectData::Error { shape, .. }
+        | ObjectData::Wrapper { shape, .. }
+        | ObjectData::Date { shape, .. }
+        | ObjectData::RegExp { shape, .. }
+        | ObjectData::Map { shape, .. }
+        | ObjectData::Set { shape, .. }
+        | ObjectData::Weak { shape, .. }
+        | ObjectData::ArrayBuffer { shape, .. }
+        | ObjectData::TypedArray { shape, .. }
+        | ObjectData::DataView { shape, .. }
+        | ObjectData::Promise { shape, .. } => Some(shape),
+        ObjectData::SymbolObj { .. } | ObjectData::Proxy { .. } | ObjectData::Dead => None,
+    }
+}
+
+// ——— typed element codecs ———
+
+pub fn read_typed(elem: ElementType, b: &[u8]) -> JSValue {
+    macro_rules! ld {
+        ($t:ty) => {{
+            let mut a = [0u8; std::mem::size_of::<$t>()];
+            a.copy_from_slice(b);
+            <$t>::from_le_bytes(a)
+        }};
+    }
+    match elem {
+        ElementType::Uint8 => JSValue::number(b[0] as f64),
+        ElementType::Int8 => JSValue::number(b[0] as i8 as f64),
+        ElementType::Uint8Clamped => JSValue::number(b[0] as f64),
+        ElementType::Uint16 => JSValue::number(ld!(u16) as f64),
+        ElementType::Int16 => JSValue::number(ld!(i16) as f64),
+        ElementType::Uint32 => JSValue::number(ld!(u32) as f64),
+        ElementType::Int32 => JSValue::number(ld!(i32) as f64),
+        ElementType::Float32 => JSValue::number(ld!(f32) as f64),
+        ElementType::Float64 => JSValue::number(ld!(f64)),
+    }
+}
+
+pub fn write_typed(elem: ElementType, b: &mut [u8], n: f64) {
+    macro_rules! st {
+        ($t:ty, $v:expr) => {{
+            b.copy_from_slice(&$v.to_le_bytes());
+        }};
+    }
+    match elem {
+        ElementType::Uint8 => b[0] = to_uint_n_wrap(n, 8) as u8,
+        ElementType::Int8 => b[0] = to_uint_n_wrap(n, 8) as u8,
+        ElementType::Uint8Clamped => b[0] = clamp_uint8(n),
+        ElementType::Uint16 => st!(u16, to_uint_n_wrap(n, 16) as u16),
+        ElementType::Int16 => st!(i16, to_int_n_wrap(n, 16) as i16),
+        ElementType::Uint32 => st!(u32, to_uint_n_wrap(n, 32)),
+        ElementType::Int32 => st!(i32, to_uint_n_wrap(n, 32) as i32),
+        ElementType::Float32 => st!(f32, n as f32),
+        ElementType::Float64 => st!(f64, n),
+    }
+}
+
+pub fn to_uint_n_wrap(n: f64, bits: u32) -> u64 {
+    if n.is_nan() || n.is_infinite() {
+        return 0;
+    }
+    let m = 1u64 << bits;
+    let t = n.trunc();
+    ((t.rem_euclid(m as f64)) as u64) % m
+}
+
+fn to_int_n_wrap(n: f64, bits: u32) -> i64 {
+    let u = to_uint_n_wrap(n, bits);
+    let half = 1i64 << (bits - 1);
+    let u = u as i64;
+    if u >= half {
+        u - (1i64 << bits)
+    } else {
+        u
+    }
+}
+
+fn clamp_uint8(n: f64) -> u8 {
+    if n.is_nan() || n <= 0.0 {
+        0
+    } else if n >= 255.0 {
+        255
+    } else {
+        round_ties_even(n) as u8
+    }
+}
+
+pub fn round_ties_even(n: f64) -> f64 {
+    let f = n.floor();
+    let d = n - f;
+    if d > 0.5 {
+        f + 1.0
+    } else if d < 0.5 {
+        f
+    } else if (f as i64) % 2 == 0 {
+        f
+    } else {
+        f + 1.0
+    }
+}
+
+impl Default for Context {
+    fn default() -> Self {
+        Context::new()
+    }
+}
+
+/// realm placeholder: every field points at its own slot until patched
+/// (never observable: `Context::new` replaces the whole Realm in its ctor
+/// before any JS runs).
+struct RealmSkeleton;
+impl RealmSkeleton {
+    fn zeroed() -> Realm {
+        let s = JSObject { idx: u32::MAX, gen: u32::MAX };
+        Realm {
+            global: s,
+            object_proto: s,
+            function_proto: s,
+            array_proto: s,
+            string_proto: s,
+            number_proto: s,
+            boolean_proto: s,
+            symbol_proto: s,
+            error_protos: std::collections::HashMap::new(),
+            date_proto: s,
+            regexp_proto: s,
+            map_proto: s,
+            set_proto: s,
+            weak_map_proto: s,
+            weak_set_proto: s,
+            promise_proto: s,
+            array_buffer_proto: s,
+            data_view_proto: s,
+            typed_array_proto: s,
+            iterator_proto: s,
+            generator_proto: s,
+            async_generator_proto: s,
+            wks: WellKnown {
+                iterator: JSValue::Undefined,
+                async_iterator: JSValue::Undefined,
+                has_instance: JSValue::Undefined,
+                to_primitive: JSValue::Undefined,
+                to_string_tag: JSValue::Undefined,
+                species: JSValue::Undefined,
+                unscopables: JSValue::Undefined,
+                match_: JSValue::Undefined,
+                match_all: JSValue::Undefined,
+                replace: JSValue::Undefined,
+                search: JSValue::Undefined,
+                split: JSValue::Undefined,
+                is_concat_spreadable: JSValue::Undefined,
+                async_dispose: JSValue::Undefined,
+                dispose: JSValue::Undefined,
+            },
+            ctors: std::collections::HashMap::new(),
+        }
+    }
+}

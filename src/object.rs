@@ -1,0 +1,586 @@
+//! Arena-based object heap. `JSObject` is a `Copy` generational handle into the
+//! context arena — avoids RefCell reentrancy panics (JS getters re-enter the
+//! evaluator while the engine holds the arena: with an index, callers copy the
+//! small data they need out *before* calling back into JS).
+//!
+//! Arena NEVER reuses an index without bumping its generation, so stale handles
+//! are detected, not aliased.
+
+use crate::value::{Atom, JSValue};
+use std::collections::HashMap;
+use std::rc::Rc;
+
+/// Copyable object handle: slot index + generation.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub struct JSObject {
+    pub idx: u32,
+    pub gen: u32,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum PropKey {
+    Atom(Atom),
+    /// canonical array index (stored numerically, sorted first in key order)
+    Index(u32),
+    /// symbol identity
+    Symbol(JSObject),
+}
+
+impl PropKey {
+    #[inline]
+    pub fn from_atom(a: Atom) -> PropKey {
+        if let Some(i) = canonical_index(a.as_str()) {
+            PropKey::Index(i)
+        } else {
+            PropKey::Atom(a)
+        }
+    }
+
+    #[inline]
+    pub fn index(i: u32) -> PropKey {
+        PropKey::Index(i)
+    }
+
+    #[inline]
+    pub fn symbol(o: JSObject) -> PropKey {
+        PropKey::Symbol(o)
+    }
+
+    /// Text of this key for error messages / atom fallbacks.
+    pub fn display<'a>(&self, cx: &'a crate::context::Context) -> std::borrow::Cow<'a, str> {
+        match self {
+            PropKey::Atom(a) => a.as_str().into(),
+            PropKey::Index(i) => itoa(*i).into(),
+            PropKey::Symbol(_) => "Symbol()".into(),
+        }
+    }
+}
+
+/// canonical numeric index of a key string (ES ToPropertyKey numeric fast path).
+pub fn canonical_index(s: &str) -> Option<u32> {
+    let b = s.as_bytes();
+    if b.is_empty() || b.len() > 10 {
+        return None;
+    }
+    if b[0] == b'0' {
+        return if b.len() == 1 { Some(0) } else { None };
+    }
+    if !b[0].is_ascii_digit() {
+        return None;
+    }
+    let mut n: u64 = 0;
+    for &c in b {
+        if !c.is_ascii_digit() {
+            return None;
+        }
+        n = n * 10 + (c - b'0') as u64;
+    }
+    if n < 0xFFFF_FFFF {
+        Some(n as u32)
+    } else {
+        None
+    }
+}
+
+fn itoa(n: u32) -> String {
+    n.to_string()
+}
+
+/// Property flags (ES [[Writable]], [[Enumerable]], [[Configurable]]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PropFlags {
+    pub writable: bool,
+    pub enumerable: bool,
+    pub configurable: bool,
+}
+
+impl PropFlags {
+    pub const DEFAULT: PropFlags = PropFlags { writable: true, enumerable: true, configurable: true };
+    pub const READ_ONLY: PropFlags = PropFlags { writable: false, enumerable: false, configurable: false };
+    pub const HIDDEN: PropFlags = PropFlags { writable: true, enumerable: false, configurable: true };
+    pub const ACCESSOR: PropFlags = PropFlags { writable: false, enumerable: true, configurable: true };
+    /// builtins' `constructor` on prototypes: writable, hidden, configurable.
+    pub const HIDDEN_CONSTRUCTOR_FOR_PROTO: PropFlags = PropFlags { writable: true, enumerable: false, configurable: true };
+}
+
+/// A property slot.
+#[derive(Clone, Debug)]
+pub enum Prop {
+    Data { value: JSValue, flags: PropFlags },
+    Accessor { get: JSValue, set: JSValue, flags: PropFlags },
+}
+
+impl Prop {
+    #[inline]
+    pub fn data(value: JSValue, flags: PropFlags) -> Prop {
+        Prop::Data { value, flags }
+    }
+
+    #[inline]
+    pub fn accessor(get: JSValue, set: JSValue, flags: PropFlags) -> Prop {
+        Prop::Accessor { get, set, flags }
+    }
+
+    #[inline]
+    pub fn flags(&self) -> PropFlags {
+        match self {
+            Prop::Data { flags, .. } | Prop::Accessor { flags, .. } => *flags,
+        }
+    }
+}
+
+/// Insertion-ordered property map.
+#[derive(Clone, Default, Debug)]
+pub struct PropMap {
+    entries: Vec<(PropKey, Prop)>,
+    index: HashMap<PropSlot, usize>,
+}
+
+/// Hashable key mirror (indices only).
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum PropSlot {
+    Atom(u64),
+    Index(u32),
+    Symbol(u64),
+}
+
+#[inline]
+fn slot_of(k: &PropKey) -> PropSlot {
+    match k {
+        PropKey::Atom(a) => PropSlot::Atom(atom_tag(a)),
+        PropKey::Index(i) => PropSlot::Index(*i),
+        PropKey::Symbol(o) => PropSlot::Symbol((o.idx as u64) << 32 | o.gen as u64),
+    }
+}
+
+fn atom_tag(a: &Atom) -> u64 {
+    Rc::as_ptr(&a.0) as *const () as u64 >> 4
+}
+
+impl PropMap {
+    pub fn new() -> PropMap {
+        PropMap::default()
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    #[inline]
+    pub fn has(&self, k: PropKey) -> bool {
+        self.index.contains_key(&slot_of(&k))
+    }
+
+    pub fn get(&self, k: PropKey) -> Option<&Prop> {
+        self.index.get(&slot_of(&k)).map(|&i| &self.entries[i].1)
+    }
+
+    pub fn set(&mut self, k: PropKey, p: Prop) {
+        match self.index.get(&slot_of(&k)).copied() {
+            Some(i) => self.entries[i].1 = p,
+            None => {
+                self.entries.push((k, p));
+                self.index.insert(slot_of(&k), self.entries.len() - 1);
+            }
+        }
+    }
+
+    pub fn remove(&mut self, k: PropKey) -> Option<Prop> {
+        let i = self.index.remove(&slot_of(&k))?;
+        let (_, p) = self.entries.remove(i);
+        for idx in self.index.values_mut() {
+            if *idx > i {
+                *idx -= 1;
+            }
+        }
+        Some(p)
+    }
+
+    /// ES own-property order: integer indices ascending, then strings, then symbols
+    /// per insertion order.
+    pub fn ordered_keys(&self) -> Vec<PropKey> {
+        let mut ints: Vec<(u32, usize)> = Vec::new();
+        let mut strs: Vec<usize> = Vec::new();
+        let mut syms: Vec<usize> = Vec::new();
+        for (i, (k, _)) in self.entries.iter().enumerate() {
+            match k {
+                PropKey::Index(n) => ints.push((*n, i)),
+                PropKey::Atom(_) => strs.push(i),
+                PropKey::Symbol(_) => syms.push(i),
+            }
+        }
+        ints.sort_unstable_by_key(|(n, _)| *n);
+        let mut out = Vec::with_capacity(self.entries.len());
+        out.extend(ints.into_iter().map(|(_, i)| self.entries[i].0));
+        out.extend(strs.into_iter().map(|i| self.entries[i].0));
+        out.extend(syms.into_iter().map(|i| self.entries[i].0));
+        out
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = (PropKey, &Prop)> {
+        self.entries.iter().map(|(k, p)| (*k, p))
+    }
+}
+
+// ——— object data shapes ———
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ObjKind {
+    Ordinary,
+    Global,
+    Array,
+    Function,
+    Error,
+    Boolean,
+    Number,
+    String,
+    Symbol,
+    Date,
+    RegExp,
+    Map,
+    Set,
+    WeakMap,
+    WeakSet,
+    ArrayBuffer,
+    TypedArray,
+    DataView,
+    Promise,
+    Proxy,
+    Namespace,
+    Arguments,
+}
+
+/// Compiled JS function body (AST-walked).
+#[derive(Clone, Debug)]
+pub struct FnBody {
+    pub params: Vec<crate::ast::FormalParam>,
+    pub body: crate::ast::Block,
+    pub is_arrow: bool,
+    pub is_async: bool,
+    pub is_generator: bool,
+    pub is_expr_body: bool,
+    pub scope: Rc<crate::ast::FunctionScope>,
+}
+
+/// Function payload flavors.
+#[derive(Clone)]
+pub enum FnFlavor {
+    Js(Rc<FnBody>),
+    Native {
+        call: crate::context::NativeFn,
+        name: Atom,
+        length: usize,
+    },
+    /// native constructor; `construct` creates and returns the new object.
+    NativeCtor {
+        construct: crate::context::NativeCtor,
+        name: Atom,
+        length: usize,
+    },
+    Bound { target: JSObject, this: JSValue, args: Vec<JSValue> },
+}
+
+impl std::fmt::Debug for FnFlavor {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            FnFlavor::Js(_) => write!(f, "Js"),
+            FnFlavor::Native { name, .. } => write!(f, "Native({})", name.as_str()),
+            FnFlavor::NativeCtor { name, .. } => write!(f, "NativeCtor({})", name.as_str()),
+            FnFlavor::Bound { .. } => write!(f, "Bound"),
+        }
+    }
+}
+
+/// A JS function object payload.
+#[derive(Clone, Debug)]
+pub struct FnData {
+    pub flavor: FnFlavor,
+    pub env: Option<Rc<crate::runtime::Environment>>,
+    pub proto_obj: Option<JSObject>,
+    pub home: Option<JSObject>,
+    pub length: usize,
+    pub name: Option<Atom>,
+    pub class_ctor: bool,
+    pub fields: Rc<Vec<crate::ast::ClassField>>,
+}
+
+/// Array payload: dense fast path.
+#[derive(Clone, Debug)]
+pub struct ArrayData {
+    pub elems: Vec<JSValue>,
+    pub length: u32,
+}
+
+/// ArrayBuffer payload.
+#[derive(Clone, Debug)]
+pub struct BufferData {
+    pub bytes: Vec<u8>,
+    pub detached: bool,
+}
+
+/// TypedArray view.
+#[derive(Clone, Debug)]
+pub struct View {
+    pub buffer: JSObject,
+    pub byte_offset: usize,
+    /// element length
+    pub length: usize,
+    pub elem: ElementType,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ElementType {
+    Uint8,
+    Int8,
+    Uint8Clamped,
+    Uint16,
+    Int16,
+    Uint32,
+    Int32,
+    Float32,
+    Float64,
+}
+
+impl ElementType {
+    pub fn size(self) -> usize {
+        match self {
+            ElementType::Uint8 | ElementType::Int8 | ElementType::Uint8Clamped => 1,
+            ElementType::Uint16 | ElementType::Int16 => 2,
+            ElementType::Uint32 | ElementType::Int32 | ElementType::Float32 => 4,
+            ElementType::BigInt64 | ElementType::BigUint64 => 8,
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            ElementType::Uint8 => "Uint8Array",
+            ElementType::Int8 => "Int8Array",
+            ElementType::Uint8Clamped => "Uint8ClampedArray",
+            ElementType::Uint16 => "Uint16Array",
+            ElementType::Int16 => "Int16Array",
+            ElementType::Uint32 => "Uint32Array",
+            ElementType::Int32 => "Int32Array",
+            ElementType::Float32 => "Float32Array",
+            ElementType::Float64 => "Float64Array",
+        }
+    }
+}
+
+/// Promise payload.
+#[derive(Clone, Debug)]
+pub struct PromiseData {
+    /// 0 pending, 1 fulfilled, 2 rejected
+    pub state: u8,
+    pub result: JSValue,
+    pub reactions: Vec<Reaction>,
+}
+
+#[derive(Clone, Debug)]
+pub struct Reaction {
+    pub on_fulfilled: JSValue,
+    pub on_rejected: JSValue,
+    pub capability_promise: JSValue,
+    pub resolve: JSValue,
+    pub reject: JSValue,
+}
+
+/// Error payload.
+#[derive(Clone, Debug)]
+pub struct ErrorData {
+    pub kind: &'static str,
+}
+
+/// Proxy payload.
+#[derive(Clone, Debug)]
+pub struct ProxyData {
+    pub target: JSObject,
+    pub handler: JSObject,
+}
+
+/// The payload of every heap object.
+#[derive(Clone, Debug)]
+pub enum ObjectData {
+    Ordinary { shape: Shape, proto: Option<JSObject>, props: PropMap },
+    Array { shape: Shape, proto: Option<JSObject>, props: PropMap, data: ArrayData },
+    Function { shape: Shape, proto: Option<JSObject>, props: PropMap, func: FnData },
+    Error { shape: Shape, proto: Option<JSObject>, props: PropMap, err: ErrorData },
+    /// wrapper object around a primitive (new String/Number/Boolean/Symbol)
+    Wrapper { shape: Shape, proto: Option<JSObject>, props: PropMap, prim: JSValue },
+    SymbolObj { desc: Option<Rc<str>>, proto: JSObject },
+    Date { shape: Shape, proto: Option<JSObject>, props: PropMap, time: f64 },
+    RegExp { shape: Shape, proto: Option<JSObject>, props: PropMap, source: Rc<str>, flags: Rc<str>, re: Option<Rc<crate::regexp::RegExpData>> },
+    Map { shape: Shape, proto: Option<JSObject>, props: PropMap, entries: Vec<(JSValue, JSValue)> },
+    Set { shape: Shape, proto: Option<JSObject>, props: PropMap, entries: Vec<JSValue> },
+    Weak { shape: Shape, proto: Option<JSObject>, props: PropMap },
+    ArrayBuffer { shape: Shape, proto: Option<JSObject>, props: PropMap, data: BufferData },
+    TypedArray { shape: Shape, proto: Option<JSObject>, props: PropMap, view: View },
+    DataView { shape: Shape, proto: Option<JSObject>, props: PropMap, view: View },
+    Promise { shape: Shape, proto: Option<JSObject>, props: PropMap, promise: PromiseData },
+    Proxy { shape: Shape, target: JSObject, handler: JSObject },
+    /// tombstone of a freed slot
+    Dead,
+}
+
+/// Identity + sealing of an object.
+#[derive(Clone, Debug)]
+pub struct Shape {
+    pub kind: ObjKind,
+    pub class: Atom,
+    pub sealed: bool,
+    pub frozen: bool,
+}
+
+impl Shape {
+    pub fn new(kind: ObjKind, class: Atom) -> Shape {
+        Shape { kind, class, sealed: false, frozen: false }
+    }
+}
+
+/// The heap: slots + generations.
+#[derive(Debug, Default)]
+pub struct Heap {
+    slots: Vec<ObjectData>,
+    gens: Vec<u32>,
+    free: Vec<u32>,
+}
+
+impl Heap {
+    pub fn alloc(&mut self, data: ObjectData) -> JSObject {
+        match self.free.pop() {
+            Some(i) => {
+                self.gens[i as usize] += 1;
+                self.slots[i as usize] = data;
+                JSObject { idx: i, gen: self.gens[i as usize] }
+            }
+            None => {
+                self.slots.push(data);
+                self.gens.push(0);
+                JSObject { idx: (self.slots.len() - 1) as u32, gen: 0 }
+            }
+        }
+    }
+
+    #[inline]
+    pub fn get(&self, o: JSObject) -> Option<&ObjectData> {
+        if (o.idx as usize) < self.slots.len() && self.gens[o.idx as usize] == o.gen {
+            Some(&self.slots[o.idx as usize])
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    pub fn get_mut(&mut self, o: JSObject) -> Option<&mut ObjectData> {
+        if (o.idx as usize) < self.slots.len() && self.gens[o.idx as usize] == o.gen {
+            Some(&mut self.slots[o.idx as usize])
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    pub fn is_live(&self, o: JSObject) -> bool {
+        matches!(self.get(o), Some(ObjectData::Dead) | Some(_)) && !matches!(self.get(o), Some(ObjectData::Dead))
+    }
+
+    pub fn free(&mut self, o: JSObject) {
+        if let Some(s) = self.get_mut(o) {
+            *s = ObjectData::Dead;
+            self.gens[o.idx as usize] += 1;
+            self.free.push(o.idx);
+        }
+    }
+
+    /// Proto accessor shared by all kinds.
+    pub fn proto_of(&self, o: JSObject) -> Option<Option<JSObject>> {
+        match self.get(o)? {
+            ObjectData::Ordinary { proto, .. }
+            | ObjectData::Array { proto, .. }
+            | ObjectData::Function { proto, .. }
+            | ObjectData::Error { proto, .. }
+            | ObjectData::Wrapper { proto, .. }
+            | ObjectData::Date { proto, .. }
+            | ObjectData::RegExp { proto, .. }
+            | ObjectData::Map { proto, .. }
+            | ObjectData::Set { proto, .. }
+            | ObjectData::Weak { proto, .. }
+            | ObjectData::ArrayBuffer { proto, .. }
+            | ObjectData::TypedArray { proto, .. }
+            | ObjectData::DataView { proto, .. }
+            | ObjectData::Promise { proto, .. } => Some(*proto),
+            ObjectData::Proxy { target, .. } => Some(self.proto_of(*target)),
+            ObjectData::SymbolObj { .. } | ObjectData::Dead => Some(None),
+        }
+    }
+
+    /// own-prop lookup without walking the chain.
+    pub fn own_prop(&self, o: JSObject, k: PropKey) -> Option<&Prop> {
+        match self.get(o)? {
+            ObjectData::Ordinary { props, .. }
+            | ObjectData::Array { props, .. }
+            | ObjectData::Function { props, .. }
+            | ObjectData::Error { props, .. }
+            | ObjectData::Wrapper { props, .. }
+            | ObjectData::Date { props, .. }
+            | ObjectData::RegExp { props, .. }
+            | ObjectData::Map { props, .. }
+            | ObjectData::Set { props, .. }
+            | ObjectData::Weak { props, .. }
+            | ObjectData::ArrayBuffer { props, .. }
+            | ObjectData::TypedArray { props, .. }
+            | ObjectData::DataView { props, .. }
+            | ObjectData::Promise { props, .. } => props.get(k),
+            ObjectData::Proxy { target, .. } => self.own_prop(*target, k),
+            ObjectData::SymbolObj { .. } | ObjectData::Dead => None,
+        }
+    }
+
+    /// number of live slots (for leak diagnostics).
+    pub fn live_count(&self) -> usize {
+        self.slots.iter().filter(|s| !matches!(s, ObjectData::Dead)).count()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn canonical_index_edge() {
+        assert_eq!(canonical_index("0"), Some(0));
+        assert_eq!(canonical_index("4294967294"), Some(4294967294));
+        assert_eq!(canonical_index("4294967295"), None);
+        assert_eq!(canonical_index("01"), None);
+        assert_eq!(canonical_index("-1"), None);
+        assert_eq!(canonical_index("1.5"), None);
+    }
+
+    #[test]
+    fn prop_order_ints_then_strings() {
+        let mut m = PropMap::new();
+        m.set(PropKey::Atom("b".into()), Prop::data(JSValue::TRUE, PropFlags::DEFAULT));
+        m.set(PropKey::index(7), Prop::data(JSValue::TRUE, PropFlags::DEFAULT));
+        m.set(PropKey::index(2), Prop::data(JSValue::TRUE, PropFlags::DEFAULT));
+        m.set(PropKey::Atom("a".into()), Prop::data(JSValue::TRUE, PropFlags::DEFAULT));
+        let keys = m.ordered_keys();
+        assert_eq!(keys, vec![PropKey::index(2), PropKey::index(7), PropKey::Atom("b".into()), PropKey::Atom("a".into())]);
+    }
+
+    #[test]
+    fn heap_generation_recycles() {
+        let mut h = Heap::default();
+        let a = h.alloc(ObjectData::Dead);
+        h.free(a);
+        let b = h.alloc(ObjectData::Dead);
+        assert_eq!(a.idx, b.idx);
+        assert_ne!(a.gen, b.gen);
+        assert!(h.get(a).is_none());
+        assert!(h.get(b).is_some());
+    }
+}

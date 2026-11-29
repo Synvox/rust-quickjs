@@ -1,0 +1,15 @@
+[package]
+name = "quickjs"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+description = "Pure-Rust JavaScript engine, clean-room port of the QuickJS architecture"
+
+[[bin]]
+name = "qjs"
+path = "src/bin/qjs.rs"
+
+[dependencies]
+
+[profile.release]
+opt-level = 3
