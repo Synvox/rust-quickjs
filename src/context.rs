@@ -1205,15 +1205,16 @@ impl Context {
     /// Settle: pending -> fulfilled/rejected; runs reactions via jobs.
     /// Resolving with a thenable adopts it (calls its `then`).
     pub fn settle(&mut self, p: JSObject, resolve: bool, mut value: JSValue) -> JsResult<()> {
-        // thenable adoption on fulfillment
+        // thenable adoption on fulfillment: forward to p via its own resolvers
         if resolve {
             if let Some(vo) = value.as_object() {
                 let then = self.get(value.clone(), JSValue::from("then"))?;
                 if let Some(to) = then.as_object() {
                     if self.is_callable(to) {
-                        let (p2, r2, j2) = self.new_promise();
-                        let _ = p2;
-                        self.call(then, value.clone(), &[r2, j2])?;
+                        let r = self.resolver_for(p, true);
+                        let j = self.resolver_for(p, false);
+                        // recursion guard: the native resolvers re-enter settle(p)
+                        self.call(then, value.clone(), &[r, j])?;
                         return Ok(());
                     }
                 }
