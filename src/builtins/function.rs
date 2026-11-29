@@ -244,9 +244,9 @@ mod tests {
     #[test]
     fn bind_target_this_args() {
         let mut cx = cx();
-        let collect = native(&mut cx, "collect", |_cx, this, args, _f| {
-            // this=bound receiver, args=[x, y]
-            let _ = this;
+        let collect = native(&mut cx, "collect", |cx, _this, args, _f| {
+            // this=bound receiver; the result echoes the call-time args
+            let _ = _this;
             Ok(cx.new_array_of(args.to_vec()))
         });
         let bind = cx.get(collect.clone(), JSValue::from("bind")).unwrap();

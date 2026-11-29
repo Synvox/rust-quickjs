@@ -744,7 +744,7 @@ impl Context {
         match v {
             JSValue::Undefined | JSValue::Null => false,
             JSValue::Bool(b) => b,
-            JSValue::Number(n) => n != 0.0,
+            JSValue::Number(n) => n != 0.0 && !n.is_nan(),
             JSValue::Str(ref s) => !s.is_empty(),
             _ => true,
         }

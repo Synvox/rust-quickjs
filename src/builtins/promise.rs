@@ -721,7 +721,8 @@ mod tests {
     /// `new Promise(executor)`.
     fn construct(cx: &mut Context, executor: &JSValue) -> JsResult<JSValue> {
         let c = ctor(cx);
-        cx.construct(c, &[executor.clone()], Some(c))
+        let nt = c.clone();
+        cx.construct(c, &[executor.clone()], Some(nt))
     }
 
     /// A pending promise plus its raw resolve/reject: a "gate" to open later.
@@ -798,7 +799,8 @@ mod tests {
 
     /// Element `i` of a raw sink array, stringified.
     fn nth_in(cx: &Context, snk: JSObject, i: usize) -> String {
-        str_of(cx.array_elems(snk).get(i).cloned().unwrap_or(JSValue::Undefined))
+        let e = cx.array_elems(snk);
+        str_of(e.get(i).unwrap_or(&JSValue::Undefined))
     }
 
     fn elem0(cx: &Context, snk: JSObject) -> JSValue {
@@ -972,7 +974,7 @@ mod tests {
 
     #[test]
     fn ctor_is_a_named_function() {
-        let cx = cx();
+        let mut cx = cx();
         let p = ctor(&cx);
         assert_eq!(cx.typeof_value(p.clone()), "function");
         assert_eq!(str_of(&cx.get(p.clone(), txt("name")).unwrap()), "Promise");
@@ -1023,7 +1025,7 @@ mod tests {
 
     #[test]
     fn members_are_non_enumerable() {
-        let cx = cx();
+        let mut cx = cx();
         let keys = cx.own_keys(cx.realm().promise_proto);
         assert!(!keys.iter().any(|k| k.as_str() == Some("then")));
         assert!(!keys.iter().any(|k| k.as_str() == Some("finally")));
@@ -1339,10 +1341,14 @@ mod tests {
         let mut cx = cx();
         let snk = sink(&mut cx);
         let p = stat(&mut cx, "resolve", &[JSValue::Undefined]).unwrap();
-        let a = call_m(&mut cx, &p, "then", &[{ let cb = tag_fn(&mut cx, snk, "p1"); cb }]).unwrap();
-        let b = call_m(&mut cx, &p, "then", &[{ let cb = tag_fn(&mut cx, snk, "p2"); cb }]).unwrap();
-        let _c = call_m(&mut cx, &a, "then", &[{ let cb = tag_fn(&mut cx, snk, "a1"); cb }]).unwrap();
-        let _d = call_m(&mut cx, &b, "then", &[{ let cb = tag_fn(&mut cx, snk, "b1"); cb }]).unwrap();
+        let cb = tag_fn(&mut cx, snk, "p1");
+        let a = call_m(&mut cx, &p, "then", &[cb]).unwrap();
+        let cb = tag_fn(&mut cx, snk, "p2");
+        let b = call_m(&mut cx, &p, "then", &[cb]).unwrap();
+        let cb = tag_fn(&mut cx, snk, "a1");
+        let _c = call_m(&mut cx, &a, "then", &[cb]).unwrap();
+        let cb = tag_fn(&mut cx, snk, "b1");
+        let _d = call_m(&mut cx, &b, "then", &[cb]).unwrap();
         drain(&mut cx);
         assert_eq!(tags(&cx, snk), vec!["p1", "p2", "a1", "b1"]);
     }
@@ -1352,9 +1358,12 @@ mod tests {
         let mut cx = cx();
         let snk = sink(&mut cx);
         let (p, resolve, _) = gate(&mut cx);
-        call_m(&mut cx, &p, "then", &[{ let cb = tag_fn(&mut cx, snk, "first"); cb }]).unwrap();
-        call_m(&mut cx, &p, "then", &[{ let cb = tag_fn(&mut cx, snk, "second"); cb }]).unwrap();
-        call_m(&mut cx, &p, "then", &[{ let cb = tag_fn(&mut cx, snk, "third"); cb }]).unwrap();
+        let cb = tag_fn(&mut cx, snk, "first");
+        call_m(&mut cx, &p, "then", &[cb]).unwrap();
+        let cb = tag_fn(&mut cx, snk, "second");
+        call_m(&mut cx, &p, "then", &[cb]).unwrap();
+        let cb = tag_fn(&mut cx, snk, "third");
+        call_m(&mut cx, &p, "then", &[cb]).unwrap();
         assert_eq!(logged(&cx, snk), 0);
         cx.call(resolve, JSValue::Undefined, &[num(1.0)]).unwrap();
         drain(&mut cx);

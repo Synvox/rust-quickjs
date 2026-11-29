@@ -668,7 +668,7 @@ fn wire_ctor(cx: &mut Context, realm: &mut Realm, name: &'static str, ctor: JSVa
         "WeakMap" => "WeakMap",
         _ => "WeakSet",
     });
-    let tagk = PropKey::symbol(cx.realm().wks.to_string_tag.as_symbol().unwrap());
+    let tagk = PropKey::symbol(realm.wks.to_string_tag.as_symbol().unwrap());
     cx.define_value(proto, tagk, tag, PropFlags { writable: false, enumerable: false, configurable: true });
     crate::builtins::attach_ctor(cx, realm, name, ctor);
 }

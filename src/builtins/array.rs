@@ -1166,7 +1166,7 @@ mod tests {
         let ctor = cx.get(cx.global_value(), JSValue::from("Array")).unwrap();
         let n = cx.construct(ctor.clone(), &[JSValue::from(4.0)], Some(ctor.clone())).unwrap();
         assert_eq!(cx.array_len(n.as_object().unwrap()), 4);
-        assert!(is_array_v(&cx, n));
+        assert!(is_array_v(&cx, &n));
         assert!(matches!(call_s("Array", &[JSValue::from(-1.0)]), Err(JsError::Range(_))));
         assert!(matches!(call_s("Array", &[JSValue::from(1.5)]), Err(JsError::Range(_))));
         assert!(matches!(call_s("Array", &[JSValue::from(f64::INFINITY)]), Err(JsError::Range(_))));
