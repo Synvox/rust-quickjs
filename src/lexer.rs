@@ -1,34 +1,936 @@
-//! Lexer. Real implementation by the lexer/parser workstream; see token.rs
-//! for the token contract.
+//! Lexer: source -> token stream (eager tokenize-ahead).
+//!
+//! ASI: every token carries `lf` (line terminator seen immediately before it).
+//! Regex vs divide: `/` lexes as a regexp only when the previous token makes a
+//! regex legal (punctuation, or keyword other than this/super/null/true/false);
+//! never after ident / number / string / template-tail / `)` / `]` / `++` / `--`.
+//! BigInt: the AST has no BigIntLiteral; `12n` lexes to `Str("12n")` and the
+//! parser emits `Expr::Str("12n")` (Number fallback recoverable by stripping
+//! the trailing `n` and calling `crate::number::parse`; documented in parser).
 
-use crate::error::{JsError, JsResult};
-use crate::token::{Keyword, Token, TokenKind};
 use crate::ast::Loc;
-use crate::value::Atom;
+use crate::error::{JsError, JsResult};
+use crate::token::{BinOpTok, Keyword, Token, TokenKind};
+use std::rc::Rc;
 
 /// Tokenize a full source into tokens (contract used by the parser).
-pub fn tokenize(_src: &str) -> JsResult<Vec<Token>> {
-    // parser workstream replaces this
-    Ok(vec![])
+pub fn tokenize(src: &str) -> JsResult<Vec<Token>> {
+    Lexer { s: src.as_bytes(), i: 0, line: 1, col: 1, lf: false, toks: Vec::new(), start_line: 1, start_col: 1, tmpl_head: true, interp: 0, brace_depth: 0 }.run()
 }
 
 pub fn keyword_of(s: &str) -> Option<Keyword> {
     Keyword::from_ident(s)
 }
 
-#[allow(dead_code)]
-fn _loc() -> Loc {
-    Loc::UNKNOWN
+/// True when a `/` seen after token kind `k` starts a regex literal.
+fn regex_allowed(k: &TokenKind) -> bool {
+    match k {
+        TokenKind::Ident(_)
+        | TokenKind::Number(_)
+        | TokenKind::Str(_)
+        | TokenKind::RegExp(_, _)
+        | TokenKind::Template { tail: true, .. }
+        | TokenKind::PrivateName(_)
+        | TokenKind::RParen
+        | TokenKind::RBracket
+        | TokenKind::Inc
+        | TokenKind::Dec => false,
+        TokenKind::Keyword(kw) => !matches!(
+            kw,
+            Keyword::This | Keyword::Super | Keyword::Null | Keyword::True | Keyword::False
+        ),
+        _ => true,
+    }
 }
 
-#[allow(dead_code)]
-fn _tk() -> TokenKind {
-    TokenKind::EOF
+struct Lexer<'a> {
+    s: &'a [u8],
+    i: usize,
+    line: u32,
+    col: u32,
+    lf: bool,
+    toks: Vec<Token>,
+    start_line: u32,
+    start_col: u32,
+    /// next template chunk starts a literal (head:true)
+    tmpl_head: bool,
+    /// number of open `${ ... }` interpolations (nesting-aware)
+    interp: u32,
+    /// `{` depth of ordinary blocks inside the current interpolation
+    brace_depth: usize,
 }
 
-#[allow(dead_code)]
-fn _at(a: Atom) -> Atom {
-    a
+#[inline]
+fn is_id_start(c: u8) -> bool {
+    c == b'_' || c == b'$' || c.is_ascii_alphabetic()
+}
+#[inline]
+fn is_id_part(c: u8) -> bool {
+    is_id_start(c) || c.is_ascii_digit()
+}
+#[inline]
+fn is_line_terminator(b: u8) -> bool {
+    b == b'\n'
+}
+fn is_space(b: u8) -> bool {
+    matches!(b, b' ' | b'\t' | 0x0b | 0x0c | 0x0d | 0xa0)
 }
 
-pub use crate::token::BinOpTok;
+impl<'a> Lexer<'a> {
+    #[inline]
+    fn ch(&self) -> Option<u8> {
+        self.s.get(self.i).copied()
+    }
+    #[inline]
+    fn at(&self, off: usize) -> Option<u8> {
+        self.s.get(self.i + off).copied()
+    }
+    #[inline]
+    fn bump(&mut self) -> u8 {
+        let b = self.s[self.i];
+        self.i += 1;
+        if b == b'\n' || b == b'\r' {
+            self.line += 1;
+            self.col = 1;
+            self.lf = true;
+        } else {
+            self.col += 1;
+        }
+        b
+    }
+    #[inline]
+    fn mk(&mut self, kind: TokenKind) {
+        self.toks.push(Token {
+            kind,
+            loc: Loc { line: self.start_line, col: self.start_col },
+            lf: self.lf,
+        });
+        self.lf = false;
+    }
+    fn err(&self, m: &str) -> JsError {
+        JsError::syntax(m, Loc { line: self.start_line, col: self.start_col })
+    }
+
+    fn run(mut self) -> JsResult<Vec<Token>> {
+        loop {
+            self.skip_trivia()?;
+            self.start_line = self.line;
+            self.start_col = self.col;
+            let b = match self.ch() {
+                None => break,
+                Some(b) => b,
+            };
+            if is_id_start(b) || b >= 0x80 {
+                self.identifier()?;
+            } else if b.is_ascii_digit() || (b == b'.' && matches!(self.at(1), Some(d) if d.is_ascii_digit())) {
+                self.number()?;
+            } else if b == b'"' || b == b'\'' {
+                self.quoted(b)?;
+            } else if b == b'`' {
+                self.bump();
+                self.template_chunk()?;
+            } else if b == b'/' {
+                if self.toks.last().map_or(true, |t| regex_allowed(&t.kind)) {
+                    self.regex()?;
+                } else if self.at(1) == Some(b'=') {
+                    self.bump();
+                    self.bump();
+                    self.mk(TokenKind::OpAssign(crate::ast::AssignOp::Div));
+                } else {
+                    self.bump();
+                    self.mk(TokenKind::Bin(BinOpTok::Div));
+                }
+            } else {
+                self.punct()?;
+            }
+        }
+        self.start_line = self.line;
+        self.start_col = self.col;
+        self.mk(TokenKind::EOF);
+        Ok(self.toks)
+    }
+
+    fn skip_trivia(&mut self) -> JsResult<()> {
+        loop {
+            match self.ch() {
+                Some(b) if is_space(b) || is_line_terminator(b) => {
+                    self.bump();
+                }
+                Some(b'/') if self.at(1) == Some(b'/') => {
+                    while let Some(c) = self.ch() {
+                        if is_line_terminator(c) {
+                            break;
+                        }
+                        self.bump();
+                    }
+                }
+                Some(b'/') if self.at(1) == Some(b'*') => {
+                    let sl = self.line;
+                    let sc = self.col;
+                    self.bump();
+                    self.bump();
+                    loop {
+                        match self.ch() {
+                            None => return Err(JsError::syntax("unterminated comment", Loc { line: sl, col: sc })),
+                            Some(b'*') if self.at(1) == Some(b'/') => {
+                                self.bump();
+                                self.bump();
+                                break;
+                            }
+                            Some(_) => {
+                                self.bump();
+                            }
+                        }
+                    }
+                }
+                _ => return Ok(()),
+            }
+        }
+    }
+
+    fn identifier(&mut self) -> JsResult<()> {
+        let start = self.i;
+        if self.ch().map_or(false, |b| b < 0x80) {
+            while self.ch().map_or(false, is_id_part) {
+                self.bump();
+            }
+        } else {
+            let len = utf8_len(self.ch().unwrap());
+            for _ in 0..len {
+                self.bump();
+            }
+            while let Some(b) = self.ch() {
+                if b.is_ascii_digit() || is_id_start(b) {
+                    self.bump();
+                } else if b >= 0x80 {
+                    let len = utf8_len(b);
+                    for _ in 0..len {
+                        self.bump();
+                    }
+                } else {
+                    break;
+                }
+            }
+        }
+        let text = std::str::from_utf8(&self.s[start..self.i]).map_err(|_| self.err("invalid utf-8 in identifier"))?;
+        match Keyword::from_ident(text) {
+            Some(kw) => self.mk(TokenKind::Keyword(kw)),
+            None => {
+                let atom = crate::value::Atom(Rc::from(text));
+                self.mk(TokenKind::Ident(atom));
+            }
+        }
+        Ok(())
+    }
+
+    fn number(&mut self) -> JsResult<()> {
+        let start = self.i;
+        if self.ch() == Some(b'0') {
+            match self.at(1).map(|c| c | 0x20) {
+                Some(b'x') => {
+                    self.bump();
+                    self.bump();
+                    self.scan_digits(16)?;
+                }
+                Some(b'o') => {
+                    self.bump();
+                    self.bump();
+                    self.scan_digits(8)?;
+                }
+                Some(b'b') => {
+                    self.bump();
+                    self.bump();
+                    self.scan_digits(2)?;
+                }
+                _ => self.decimal_tail(),
+            }
+        } else {
+            self.decimal_tail();
+        }
+        let bigint = self.ch() == Some(b'n') && self.at(1) != Some(b'_')
+            && !matches!(self.at(1), Some(c) if is_id_start(c));
+        if bigint {
+            self.bump();
+        }
+        let text = std::str::from_utf8(&self.s[start..self.i]).map_err(|_| self.err("invalid utf-8 in number"))?;
+        if bigint {
+            // BigInt: no BigIntLiteral in ast -> Str with trailing 'n'.
+            self.mk(TokenKind::Str(Rc::from(text)));
+        } else {
+            self.mk(TokenKind::Number(parse_radix_literal(text)));
+        }
+        Ok(())
+    }
+
+    fn decimal_tail(&mut self) {
+        while let Some(b) = self.ch() {
+            if b.is_ascii_digit() || b == b'_' {
+                self.bump();
+            } else if b == b'.' {
+                self.bump();
+                while let Some(b2) = self.ch() {
+                    if b2.is_ascii_digit() || b2 == b'_' {
+                        self.bump();
+                    } else {
+                        break;
+                    }
+                }
+            } else {
+                break;
+            }
+        }
+        if matches!(self.ch(), Some(b'e') | Some(b'E')) {
+            // only an exponent if a digit follows (sign allowed)
+            let mut j = self.i + 1;
+            if matches!(self.at(1), Some(b'+') | Some(b'-')) {
+                j += 1;
+            }
+            if matches!(self.s.get(j), Some(d) if d.is_ascii_digit()) {
+                self.bump();
+                if matches!(self.ch(), Some(b'+') | Some(b'-')) {
+                    self.bump();
+                }
+                while let Some(b) = self.ch() {
+                    if b.is_ascii_digit() || b == b'_' {
+                        self.bump();
+                    } else {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    fn scan_digits(&mut self, radix: u32) -> JsResult<()> {
+        let mut any = false;
+        while let Some(b) = self.ch() {
+            if b == b'_' {
+                self.bump();
+            } else if (b'0'..=(b'0' + (radix as u8 - 1))).contains(&b) || (radix == 16 && b.is_ascii_hexdigit()) {
+                any = true;
+                self.bump();
+            } else {
+                break;
+            }
+        }
+        if !any {
+            return Err(self.err("invalid number literal"));
+        }
+        Ok(())
+    }
+
+    fn quoted(&mut self, quote: u8) -> JsResult<()> {
+        self.bump();
+        let mut out: Vec<u16> = Vec::new();
+        loop {
+            let b = match self.ch() {
+                None => return Err(self.err("unterminated string literal")),
+                Some(b) => b,
+            };
+            if b == quote {
+                self.bump();
+                break;
+            }
+            if b == b'\n' {
+                return Err(self.err("unterminated string literal"));
+            }
+            if b == b'\\' {
+                self.bump();
+                self.escape_into(&mut out)?;
+            } else if b < 0x80 {
+                out.push(b as u16);
+                self.bump();
+            } else {
+                let (cp, len) = self.utf8_char()?;
+                for _ in 0..len {
+                    self.bump();
+                }
+                push_cp(&mut out, cp);
+            }
+        }
+        self.mk(TokenKind::Str(Rc::from(String::from_utf16_lossy(&out).as_str())));
+        Ok(())
+    }
+
+    /// pos is just past the backslash.
+    fn escape_into(&mut self, out: &mut Vec<u16>) -> JsResult<()> {
+        let b = match self.ch() {
+            None => return Err(self.err("unterminated escape sequence")),
+            Some(b) => b,
+        };
+        self.bump();
+        match b {
+            b'n' => out.push(b'\n' as u16),
+            b'r' => out.push(b'\r' as u16),
+            b't' => out.push(b'\t' as u16),
+            b'b' => out.push(0x08),
+            b'f' => out.push(0x0c),
+            b'v' => out.push(0x0b),
+            b'x' => {
+                let v = self.hex_digits(2)?;
+                out.push(v as u16);
+            }
+            b'u' => {
+                if self.ch() == Some(b'{') {
+                    self.bump();
+                    let mut v: u32 = 0;
+                    let mut n = 0u32;
+                    while self.ch() != Some(b'}') {
+                        let c = self.bump();
+                        if c >= 0x80 {
+                            return Err(self.err("invalid code point escape"));
+                        }
+                        v = v * 16 + (c as char).to_digit(16).ok_or_else(|| self.err("invalid hex in \\u{}"))?;
+                        n += 1;
+                        if n > 6 || v > 0x10FFFF {
+                            return Err(self.err("invalid code point in \\u{}"));
+                        }
+                    }
+                    if n == 0 {
+                        return Err(self.err("invalid \\u{} escape"));
+                    }
+                    self.bump(); // }
+                    push_cp(out, v);
+                } else {
+                    let v = self.hex_digits(4)?;
+                    push_cp(out, v);
+                }
+            }
+            b'\r' => {
+                if self.ch() == Some(b'\n') {
+                    self.bump();
+                }
+                // line continuation: nothing emitted
+            }
+            b'\n' => {}
+            b'0'..=b'7' => {
+                // legacy octal escape
+                let mut v: u32 = (b - b'0') as u32;
+                while v < 0o400 {
+                    match self.ch() {
+                        Some(d @ b'0'..=b'7') => {
+                            if v > 0o37 {
+                                break;
+                            }
+                            self.bump();
+                            v = v * 8 + (d - b'0') as u32;
+                        }
+                        _ => break,
+                    }
+                }
+                out.push((v & 0xFF) as u16);
+            }
+            c if c >= 0x80 => {
+                // multi-byte line continuation or identity
+                if c == 0xE2 && self.at(1) == Some(0x80) && matches!(self.at(2), Some(0xa8) | Some(0xa9)) {
+                    self.bump();
+                    self.bump();
+                } else {
+                    let (cp, len) = self.utf8_char_at(c)?;
+                    for _ in 0..len {
+                        self.bump();
+                    }
+                    push_cp(out, cp);
+                }
+            }
+            c => out.push(c as u16),
+        }
+        Ok(())
+    }
+
+    fn hex_digits(&mut self, n: usize) -> JsResult<u32> {
+        let mut v: u32 = 0;
+        for _ in 0..n {
+            let c = self.bump();
+            if c >= 0x80 {
+                return Err(self.err("invalid hex escape"));
+            }
+            v = v * 16 + (c as char).to_digit(16).ok_or_else(|| self.err("invalid hex escape"))?;
+        }
+        Ok(v)
+    }
+
+    fn utf8_char(&self) -> JsResult<(u32, usize)> {
+        self.utf8_char_at(self.ch().unwrap_or(0))
+    }
+    fn utf8_char_at(&self, b0: u8) -> JsResult<(u32, usize)> {
+        let len = utf8_len(b0);
+        if self.i + len > self.s.len() {
+            return Err(self.err("invalid utf-8"));
+        }
+        let cp = match len {
+            1 => b0 as u32,
+            2 => ((b0 & 0x1f) as u32) << 6 | (self.at(1).unwrap() & 0x3f) as u32,
+            3 => ((b0 & 0x0f) as u32) << 12 | ((self.at(1).unwrap() & 0x3f) as u32) << 6 | (self.at(2).unwrap() & 0x3f) as u32,
+            _ => ((b0 & 0x07) as u32) << 18 | ((self.at(1).unwrap() & 0x3f) as u32) << 12 | ((self.at(2).unwrap() & 0x3f) as u32) << 6 | (self.at(3).unwrap() & 0x3f) as u32,
+        };
+        Ok((cp, len))
+    }
+
+    /// Reads one template chunk; backtick (open) already consumed. Emits a
+    /// Template token; on `${` switches into interpolation mode.
+    fn template_chunk(&mut self) -> JsResult<()> {
+        let mut raw: Vec<u8> = Vec::new();
+        let mut cooked: Vec<u16> = Vec::new();
+        let mut cooked_ok = true;
+        let mut interp = false;
+        loop {
+            let b = match self.ch() {
+                None => return Err(self.err("unterminated template literal")),
+                Some(b) => b,
+            };
+            if b == b'`' {
+                self.bump();
+                break;
+            }
+            if b == b'$' && self.at(1) == Some(b'{') {
+                self.bump();
+                self.bump();
+                interp = true;
+                break;
+            }
+            if b == b'\\' {
+                raw.push(self.bump());
+                let esc_start = self.i;
+                if self.escape_into(&mut cooked).is_err() {
+                    cooked_ok = false;
+                    let c = self.ch().unwrap_or(0);
+                    let len = if c >= 0x80 { utf8_len(c) } else { 1 };
+                    for _ in 0..len.min(self.s.len() - self.i) {
+                        self.bump();
+                    }
+                }
+                raw.extend_from_slice(&self.s[esc_start..self.i]);
+            } else if b < 0x80 {
+                raw.push(b);
+                cooked.push(b as u16);
+                self.bump();
+            } else {
+                let (cp, len) = self.utf8_char()?;
+                for _ in 0..len {
+                    raw.push(self.bump());
+                }
+                push_cp(&mut cooked, cp);
+            }
+        }
+        let head = self.tmpl_head;
+        let raw_rc: Rc<str> = Rc::from(String::from_utf8_lossy(&raw).as_ref());
+        let cooked_rc: Option<Rc<str>> = if cooked_ok { Some(Rc::from(String::from_utf16_lossy(&cooked).as_str())) } else { None };
+        self.mk(TokenKind::Template { raw: raw_rc, cooked: cooked_rc, head, tail: !interp });
+        if interp {
+            self.tmpl_head = false;
+            self.interp += 1;
+        }
+        Ok(())
+    }
+
+    fn regex(&mut self) -> JsResult<()> {
+        self.bump(); // '/'
+        let mut pat: Vec<u8> = Vec::new();
+        let mut in_class = false;
+        loop {
+            let b = match self.ch() {
+                None | Some(b'\n') => return Err(self.err("unterminated regexp literal")),
+                Some(b) => b,
+            };
+            if b == b'\\' {
+                pat.push(self.bump());
+                self.ch().filter(|c| *c != b'\n').ok_or_else(|| self.err("unterminated regexp literal"))?;
+                pat.push(self.bump());
+                continue;
+            }
+            if b == b'[' {
+                in_class = true;
+            } else if b == b']' {
+                in_class = false;
+            } else if b == b'/' && !in_class {
+                self.bump();
+                break;
+            }
+            pat.push(self.bump());
+        }
+        let mut flags: Vec<u8> = Vec::new();
+        while let Some(b) = self.ch() {
+            if b.is_ascii_alphabetic() {
+                flags.push(self.bump());
+            } else {
+                break;
+            }
+        }
+        self.mk(TokenKind::RegExp(Rc::from(String::from_utf8_lossy(&pat).as_ref()), Rc::from(String::from_utf8_lossy(&flags).as_ref())));
+        Ok(())
+    }
+
+    fn punct(&mut self) -> JsResult<()> {
+        let b0 = self.bump();
+        let k: Option<TokenKind> = match b0 {
+            b'(' => Some(TokenKind::LParen),
+            b')' => Some(TokenKind::RParen),
+            b'{' => {
+                self.brace_depth += 1;
+                Some(TokenKind::LBrace)
+            }
+            b'}' => {
+                if self.interp > 0 && self.brace_depth == 0 {
+                    // closes a `${` interpolation: resume the template
+                    self.interp -= 1;
+                    self.template_chunk()?;
+                    return Ok(());
+                }
+                if self.brace_depth > 0 {
+                    self.brace_depth -= 1;
+                }
+                Some(TokenKind::RBrace)
+            }
+            b'[' => Some(TokenKind::LBracket),
+            b']' => Some(TokenKind::RBracket),
+            b';' => Some(TokenKind::Semi),
+            b',' => Some(TokenKind::Comma),
+            b':' => Some(TokenKind::Colon),
+            b'#' => {
+                let start = self.i;
+                while self.ch().map_or(false, is_id_part) {
+                    self.bump();
+                }
+                if self.i == start {
+                    return Err(self.err("invalid private name"));
+                }
+                let name = std::str::from_utf8(&self.s[start..self.i]).map_err(|_| self.err("invalid utf-8"))?;
+                Some(TokenKind::PrivateName(crate::value::Atom(Rc::from(name))))
+            }
+            b'?' => {
+                if self.ch() == Some(b'.') && !matches!(self.at(1), Some(c) if c.is_ascii_digit()) {
+                    self.bump();
+                    Some(TokenKind::OptionalChain)
+                } else if self.ch() == Some(b'?') {
+                    self.bump();
+                    if self.ch() == Some(b'=') {
+                        self.bump();
+                        Some(TokenKind::OpAssign(crate::ast::AssignOp::Coalesce))
+                    } else {
+                        Some(TokenKind::Coalesce)
+                    }
+                } else {
+                    Some(TokenKind::QuestionMark)
+                }
+            }
+            b'.' => {
+                if self.ch() == Some(b'.') && self.at(1) == Some(b'.') {
+                    self.bump();
+                    self.bump();
+                    Some(TokenKind::Ellipsis)
+                } else {
+                    Some(TokenKind::Dot)
+                }
+            }
+            b'=' => match self.ch() {
+                Some(b'=') => {
+                    self.bump();
+                    if self.ch() == Some(b'=') {
+                        self.bump();
+                        Some(TokenKind::Bin(BinOpTok::Seq))
+                    } else {
+                        Some(TokenKind::Bin(BinOpTok::Eq))
+                    }
+                }
+                Some(b'>') => {
+                    self.bump();
+                    Some(TokenKind::Arrow)
+                }
+                _ => Some(TokenKind::Assign),
+            },
+            b'!' => {
+                if self.ch() == Some(b'=') {
+                    self.bump();
+                    if self.ch() == Some(b'=') {
+                        self.bump();
+                        Some(TokenKind::Bin(BinOpTok::SNe))
+                    } else {
+                        Some(TokenKind::Bin(BinOpTok::Ne))
+                    }
+                } else {
+                    Some(TokenKind::Not)
+                }
+            }
+            b'<' => match self.ch() {
+                Some(b'<') => {
+                    self.bump();
+                    if self.ch() == Some(b'=') {
+                        self.bump();
+                        Some(TokenKind::OpAssign(crate::ast::AssignOp::Shl))
+                    } else {
+                        Some(TokenKind::Bin(BinOpTok::Shl))
+                    }
+                }
+                Some(b'=') => {
+                    self.bump();
+                    Some(TokenKind::Bin(BinOpTok::Le))
+                }
+                _ => Some(TokenKind::Bin(BinOpTok::Lt)),
+            },
+            b'>' => match self.ch() {
+                Some(b'>') => {
+                    self.bump();
+                    match self.ch() {
+                        Some(b'>') => {
+                            self.bump();
+                            if self.ch() == Some(b'=') {
+                                self.bump();
+                                Some(TokenKind::OpAssign(crate::ast::AssignOp::Ushr))
+                            } else {
+                                Some(TokenKind::Bin(BinOpTok::Ushr))
+                            }
+                        }
+                        Some(b'=') => {
+                            self.bump();
+                            Some(TokenKind::OpAssign(crate::ast::AssignOp::Shr))
+                        }
+                        _ => Some(TokenKind::Bin(BinOpTok::Shr)),
+                    }
+                }
+                Some(b'=') => {
+                    self.bump();
+                    Some(TokenKind::Bin(BinOpTok::Ge))
+                }
+                _ => Some(TokenKind::Bin(BinOpTok::Gt)),
+            },
+            b'+' => match self.ch() {
+                Some(b'+') => {
+                    self.bump();
+                    Some(TokenKind::Inc)
+                }
+                Some(b'=') => {
+                    self.bump();
+                    Some(TokenKind::OpAssign(crate::ast::AssignOp::Add))
+                }
+                _ => Some(TokenKind::Bin(BinOpTok::Add)),
+            },
+            b'-' => match self.ch() {
+                Some(b'-') => {
+                    self.bump();
+                    Some(TokenKind::Dec)
+                }
+                Some(b'=') => {
+                    self.bump();
+                    Some(TokenKind::OpAssign(crate::ast::AssignOp::Sub))
+                }
+                _ => Some(TokenKind::Bin(BinOpTok::Sub)),
+            },
+            b'*' => match self.ch() {
+                Some(b'*') => {
+                    self.bump();
+                    if self.ch() == Some(b'=') {
+                        self.bump();
+                        Some(TokenKind::OpAssign(crate::ast::AssignOp::Pow))
+                    } else {
+                        Some(TokenKind::Bin(BinOpTok::Pow))
+                    }
+                }
+                Some(b'=') => {
+                    self.bump();
+                    Some(TokenKind::OpAssign(crate::ast::AssignOp::Mul))
+                }
+                _ => Some(TokenKind::Bin(BinOpTok::Mul)),
+            },
+            b'%' => {
+                if self.ch() == Some(b'=') {
+                    self.bump();
+                    Some(TokenKind::OpAssign(crate::ast::AssignOp::Mod))
+                } else {
+                    Some(TokenKind::Bin(BinOpTok::Mod))
+                }
+            }
+            b'&' => match self.ch() {
+                Some(b'&') => {
+                    self.bump();
+                    if self.ch() == Some(b'=') {
+                        self.bump();
+                        Some(TokenKind::OpAssign(crate::ast::AssignOp::And))
+                    } else {
+                        Some(TokenKind::And)
+                    }
+                }
+                Some(b'=') => {
+                    self.bump();
+                    Some(TokenKind::OpAssign(crate::ast::AssignOp::BitAnd))
+                }
+                _ => Some(TokenKind::Bin(BinOpTok::BitAnd)),
+            },
+            b'|' => match self.ch() {
+                Some(b'|') => {
+                    self.bump();
+                    if self.ch() == Some(b'=') {
+                        self.bump();
+                        Some(TokenKind::OpAssign(crate::ast::AssignOp::Or))
+                    } else {
+                        Some(TokenKind::Or)
+                    }
+                }
+                Some(b'=') => {
+                    self.bump();
+                    Some(TokenKind::OpAssign(crate::ast::AssignOp::BitOr))
+                }
+                _ => Some(TokenKind::Bin(BinOpTok::BitOr)),
+            },
+            b'^' => {
+                if self.ch() == Some(b'=') {
+                    self.bump();
+                    Some(TokenKind::OpAssign(crate::ast::AssignOp::BitXor))
+                } else {
+                    Some(TokenKind::Bin(BinOpTok::BitXor))
+                }
+            }
+            b'~' => Some(TokenKind::Tilde),
+            _ => return Err(self.err("unexpected character")),
+        };
+        if let Some(k) = k {
+            self.mk(k);
+        }
+        Ok(())
+    }
+}
+
+// helpers ---------------------------------------------------------------------
+
+fn utf8_len(b: u8) -> usize {
+    if b < 0x80 {
+        1
+    } else if b >> 5 == 0b110 {
+        2
+    } else if b >> 4 == 0b1110 {
+        3
+    } else {
+        4
+    }
+}
+
+fn push_cp(out: &mut Vec<u16>, cp: u32) {
+    if cp <= 0xFFFF {
+        out.push(cp as u16);
+    } else {
+        let c = cp - 0x10000;
+        out.push((0xD800 + (c >> 10)) as u16);
+        out.push((0xDC00 + (c & 0x3FF)) as u16);
+    }
+}
+
+/// Numeric literal text (as lexed: may contain `_`; no `n`) -> f64.
+pub(crate) fn parse_radix_literal(text: &str) -> f64 {
+    let clean: String = text.chars().filter(|c| *c != '_').collect();
+    let lower = clean.to_ascii_lowercase();
+    if let Some(hex) = lower.strip_prefix("0x") {
+        return fold_radix(hex, 16);
+    }
+    if let Some(oct) = lower.strip_prefix("0o") {
+        return fold_radix(oct, 8);
+    }
+    if let Some(bin) = lower.strip_prefix("0b") {
+        return fold_radix(bin, 2);
+    }
+    // legacy octal (Annex B): 0NNN.., digits <= 7
+    let bytes = lower.as_bytes();
+    if bytes.len() > 1 && bytes[0] == b'0' && bytes[1] != b'.' && bytes[1..].iter().all(|b| b.is_ascii_digit() && *b <= b'7') {
+        return fold_radix(&lower[1..], 8);
+    }
+    lower.parse::<f64>().unwrap_or(f64::NAN)
+}
+
+fn fold_radix(s: &str, radix: u32) -> f64 {
+    let mut v: f64 = 0.0;
+    for c in s.chars() {
+        match c.to_digit(radix) {
+            Some(d) => v = v * radix as f64 + d as f64,
+            None => return f64::NAN,
+        }
+    }
+    v
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn kinds(src: &str) -> Vec<TokenKind> {
+        tokenize(src).unwrap().into_iter().map(|t| t.kind).collect()
+    }
+
+    #[test]
+    fn keywords_idents() {
+        let k = kinds("if (x) y");
+        assert_eq!(k[0], TokenKind::Keyword(Keyword::If));
+        assert!(matches!(k[2], TokenKind::Ident(_)));
+    }
+
+    #[test]
+    fn numbers() {
+        match &kinds("0x10 0b101 0o17 1_000 1.5e3 0777 .5")[..] {
+            [TokenKind::Number(a), TokenKind::Number(b), TokenKind::Number(c), TokenKind::Number(d), TokenKind::Number(e), TokenKind::Number(f), TokenKind::Number(g)] => {
+                assert_eq!(*a, 16.0);
+                assert_eq!(*b, 5.0);
+                assert_eq!(*c, 15.0);
+                assert_eq!(*d, 1000.0);
+                assert_eq!(*e, 1500.0);
+                assert_eq!(*f, 511.0);
+                assert_eq!(*g, 0.5);
+            }
+            other => panic!("{:?}", other),
+        }
+    }
+
+    #[test]
+    fn bigint_is_str_token() {
+        match &kinds("42n 0xFFn")[..] {
+            [TokenKind::Str(a), TokenKind::Str(b)] => {
+                assert_eq!(&**a, "42n");
+                assert_eq!(&**b, "0xFFn");
+            }
+            other => panic!("{:?}", other),
+        }
+    }
+
+    #[test]
+    fn string_escapes() {
+        match &kinds(r#""\x41B\u{1F600}\n""#)[..] {
+            [TokenKind::Str(s)] => assert_eq!(&**s, "AB\u{1F600}\n"),
+            other => panic!("{:?}", other),
+        }
+    }
+
+    #[test]
+    fn regex_vs_divide() {
+        let k = kinds("a / b");
+        assert_eq!(k[1], TokenKind::Bin(BinOpTok::Div));
+        let k2 = kinds("x = /re/g");
+        assert!(matches!(k2[2], TokenKind::RegExp(_, _)));
+        let k3 = kinds("return /a\\/b/");
+        assert!(matches!(&k3[1], TokenKind::RegExp(p, _) if &**p == "a\\/b"));
+    }
+
+    #[test]
+    fn nested_templates() {
+        let k = kinds("`a${`b${c}d`}e`");
+        assert!(matches!(&k[0], TokenKind::Template { raw, head: true, tail: false, .. } if &**raw == "a"));
+        assert!(matches!(&k[1], TokenKind::Template { raw, head: true, tail: false, .. } if &**raw == "b"));
+        let tail = &k[k.len() - 2];
+        assert!(matches!(tail, TokenKind::Template { raw, head: false, tail: true, .. } if &**raw == "e"), "{:?}", tail);
+    }
+
+    #[test]
+    fn asi_lf_flag() {
+        let ts = tokenize("a\nb").unwrap();
+        assert!(!ts[0].lf);
+        assert!(ts[1].lf);
+    }
+
+    #[test]
+    fn punct_longest_match() {
+        let k = kinds(">>> === !== ??= ?. ... =>");
+        assert_eq!(k[0], TokenKind::Bin(BinOpTok::Ushr));
+        assert_eq!(k[1], TokenKind::Bin(BinOpTok::Seq));
+        assert_eq!(k[2], TokenKind::Bin(BinOpTok::SNe));
+        assert_eq!(k[3], TokenKind::OpAssign(crate::ast::AssignOp::Coalesce));
+        assert_eq!(k[4], TokenKind::OptionalChain);
+        assert_eq!(k[5], TokenKind::Ellipsis);
+        assert_eq!(k[6], TokenKind::Arrow);
+    }
+}

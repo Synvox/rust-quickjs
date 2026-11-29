@@ -1,26 +1,2690 @@
-//! Parser: source -> AST. Real implementation by the parser workstream.
+//! Parser: source -> AST (recursive descent, ES2022 surface).
+//!
+//! `parse_script` fills `Program { stmts, scope, strict, imports, exports }`.
+//! ASI is driven by the `lf` flag the lexer stamps on each token.
+//!
+//! BigInt note: `ast::Expr` has no BigIntLiteral variant. The lexer delivers
+//! `12n` as `TokenKind::Str("12n")`; the parser emits `Expr::Str("12n")`.
+//! A Number fallback is recoverable with
+//! `crate::number::parse(&text[..text.len() - 1])`.
 
-use crate::ast::{Block, FunctionScope, Program, Stmt};
+use crate::ast::*;
 use crate::context::Context;
-use crate::error::JsResult;
+use crate::error::{JsError, JsResult};
+use crate::lexer::tokenize;
+use crate::token::{BinOpTok, Keyword, Token, TokenKind};
+use crate::value::Atom;
 use std::rc::Rc;
 
-/// Parse a whole script (sloppy mode) into a Program.
-pub fn parse_script(_cx: &mut Context, _src: &str) -> JsResult<Program> {
-    Ok(Program {
-        stmts: Vec::<Stmt>::new(),
-        scope: Rc::new(FunctionScope { vars: Vec::new(), is_strict: false, has_with: false, param_count: 0 }),
-        strict: false,
-        imports: Vec::new(),
-        exports: Vec::new(),
+const MAX_DEPTH: u32 = 250;
+
+/// Parse a whole script (sloppy unless a `"use strict"` prologue appears).
+pub fn parse_script(cx: &mut Context, src: &str) -> JsResult<Program> {
+    let toks = tokenize(src)?;
+    let mut p = Parser::new(cx, toks);
+    let mut stmts: Vec<Stmt> = Vec::new();
+    let mut imports: Vec<ImportDecl> = Vec::new();
+    let mut exports: Vec<ExportDecl> = Vec::new();
+    while !p.at_eof() {
+        let st = p.parse_statement()?;
+        match &st {
+            Stmt::Import { decl, .. } => imports.push(decl.clone()),
+            Stmt::Export { decl, .. } => exports.push(decl.clone()),
+            _ => {}
+        }
+        stmts.push(st);
+    }
+    let (strict, has_with) = (p.strict, p.has_with);
+    Ok(Program { scope: scope_of(&[], &stmts, strict, has_with), stmts, strict, imports, exports })
+}
+
+/// Parse a single block (used by eval()); `{ ... }` or a bare statement list.
+pub fn parse_block(cx: &mut Context, src: &str) -> JsResult<Block> {
+    let toks = tokenize(src)?;
+    let mut p = Parser::new(cx, toks);
+    let loc = p.loc();
+    if p.at(TokenKind::LBrace) {
+        p.block_body()
+    } else {
+        let mut stmts = Vec::new();
+        while !p.at_eof() {
+            stmts.push(p.parse_statement()?);
+        }
+        Ok(Block { stmts, loc })
+    }
+}
+
+// ————————————————————————————————————————————— parser —————————————————————————————————————————————
+
+struct Parser<'a> {
+    cx: &'a mut Context,
+    t: Vec<Token>,
+    p: usize,
+    strict: bool,
+    depth: u32,
+    /// `in` is not a relational operator inside a for-head initializer
+    no_in: bool,
+    has_with: bool,
+}
+
+impl<'a> Parser<'a> {
+    fn new(cx: &'a mut Context, mut t: Vec<Token>) -> Parser<'a> {
+        if t.is_empty() {
+            t.push(Token { kind: TokenKind::EOF, loc: Loc::UNKNOWN, lf: false });
+        }
+        Parser { cx, t, p: 0, strict: false, depth: 0, no_in: false, has_with: false }
+    }
+
+    // ——— token primitives ———
+
+    #[inline]
+    fn cur(&self) -> &Token {
+        &self.t[self.p.min(self.t.len() - 1)]
+    }
+    #[inline]
+    fn ahead(&self, n: usize) -> &Token {
+        &self.t[(self.p + n).min(self.t.len() - 1)]
+    }
+    #[inline]
+    fn at(&self, k: TokenKind) -> bool {
+        self.cur().kind == k
+    }
+    #[inline]
+    fn at_kw(&self, kw: Keyword) -> bool {
+        self.cur().is_keyword(kw)
+    }
+    /// contextual keyword token with this exact spelling
+    fn at_word(&self, w: &str) -> bool {
+        match &self.cur().kind {
+            TokenKind::Ident(a) => a.as_str() == w,
+            _ => false,
+        }
+    }
+    #[inline]
+    fn at_eof(&self) -> bool {
+        matches!(self.cur().kind, TokenKind::EOF)
+    }
+    #[inline]
+    fn bump(&mut self) -> Token {
+        let tk = self.t[self.p.min(self.t.len() - 1)].clone();
+        if self.p < self.t.len() - 1 {
+            self.p += 1;
+        }
+        tk
+    }
+    #[inline]
+    fn eat(&mut self, k: TokenKind) -> bool {
+        if self.at(k) {
+            self.p += 1;
+            true
+        } else {
+            false
+        }
+    }
+    #[inline]
+    fn eat_kw(&mut self, kw: Keyword) -> bool {
+        if self.at_kw(kw) {
+            self.p += 1;
+            true
+        } else {
+            false
+        }
+    }
+    #[inline]
+    fn eat_word(&mut self, w: &str) -> bool {
+        if self.at_word(w) {
+            self.p += 1;
+            true
+        } else {
+            false
+        }
+    }
+    fn expect(&mut self, k: TokenKind) -> JsResult<Loc> {
+        if self.at(k) {
+            Ok(self.bump().loc)
+        } else {
+            Err(self.syn(&format!("expected `{}`", tok_name(&k))))
+        }
+    }
+    fn expect_kw(&mut self, kw: Keyword) -> JsResult<Loc> {
+        if self.at_kw(kw) {
+            Ok(self.bump().loc)
+        } else {
+            Err(self.syn(&format!("expected `{}`", kw.as_str())))
+        }
+    }
+    fn loc(&self) -> Loc {
+        self.cur().loc
+    }
+    fn syn(&self, m: &str) -> JsError {
+        JsError::syntax(m, self.loc())
+    }
+    fn syn_at(&self, m: &str, loc: Loc) -> JsError {
+        JsError::syntax(m, loc)
+    }
+    /// ASI-accepting semicolon terminator.
+    fn semi(&mut self) -> JsResult<()> {
+        if self.eat(TokenKind::Semi) {
+            return Ok(());
+        }
+        let t = self.cur();
+        if t.lf || matches!(t.kind, TokenKind::EOF | TokenKind::RBrace) {
+            return Ok(());
+        }
+        Err(self.syn("missing semicolon"))
+    }
+    fn enter(&mut self) -> JsResult<()> {
+        self.depth += 1;
+        if self.depth > MAX_DEPTH {
+            return Err(JsError::StackOverflow);
+        }
+        Ok(())
+    }
+    fn intern(&mut self, s: &str) -> Atom {
+        self.cx.intern(s)
+    }
+
+    /// Identifier-ish token -> (Atom, Loc); `None` for reserved words.
+    fn ident(&mut self) -> Option<(Atom, Loc)> {
+        let tk = self.cur();
+        match &tk.kind {
+            TokenKind::Ident(a) => Some((self.cx.intern(a.as_str()), tk.loc)),
+            TokenKind::Keyword(kw) => match contextual(*kw) {
+                Some(s) if !(self.strict && kw.is_strict_reserved()) => Some((self.cx.intern(s), tk.loc)),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+    /// mandatory identifier-ish token
+    fn ident_req(&mut self) -> JsResult<(Atom, Loc)> {
+        match self.ident() {
+            Some(a) => {
+                self.p += 1;
+                Ok(a)
+            }
+            None => Err(self.syn("expected an identifier")),
+        }
+    }
+    /// property name: any keyword or identifier is legal.
+    fn prop_name(&mut self) -> JsResult<(Atom, Loc)> {
+        let tk = self.cur().clone();
+        match &tk.kind {
+            TokenKind::Ident(a) => {
+                self.p += 1;
+                Ok((self.cx.intern(a.as_str()), tk.loc))
+            }
+            TokenKind::Keyword(kw) => {
+                self.p += 1;
+                Ok((self.cx.intern(kw.as_str()), tk.loc))
+            }
+            TokenKind::Number(n) => {
+                self.p += 1;
+                Ok((self.cx.intern(&crate::number::to_js_string(*n)), tk.loc))
+            }
+            TokenKind::Str(s) => {
+                self.p += 1;
+                Ok((self.cx.intern(s), tk.loc))
+            }
+            _ => Err(self.syn("expected a property name")),
+        }
+    }
+
+    // ————————————————————— statements —————————————————————
+
+    fn parse_statement(&mut self) -> JsResult<Stmt> {
+        self.enter()?;
+        let tk = self.cur().clone();
+        let loc = tk.loc;
+        match tk.kind {
+            TokenKind::Semi => {
+                self.p += 1;
+                Ok(Stmt::Empty(loc))
+            }
+            TokenKind::LBrace => Ok(Stmt::Block(self.block_body()?)),
+            TokenKind::Inc | TokenKind::Dec => self.expr_stmt(),
+            TokenKind::Keyword(kw) => match kw {
+                Keyword::Var => self.var_stmt(VarKind::Var),
+                Keyword::Const => self.var_stmt(VarKind::Const),
+                Keyword::Let => {
+                    if self.let_is_decl() {
+                        self.p += 1;
+                        self.var_decls(VarKind::Let, loc)
+                    } else {
+                        self.expr_stmt()
+                    }
+                }
+                Keyword::If => self.if_stmt(),
+                Keyword::While => self.while_stmt(),
+                Keyword::Do => self.do_while_stmt(),
+                Keyword::For => self.for_stmt(),
+                Keyword::Switch => self.switch_stmt(),
+                Keyword::Try => self.try_stmt(),
+                Keyword::Return => self.return_stmt(),
+                Keyword::Throw => self.throw_stmt(),
+                Keyword::Break => self.jump_stmt(false),
+                Keyword::Continue => self.jump_stmt(true),
+                Keyword::Function => {
+                    let mut f = self.function(Some(false), false)?;
+                    if f.name.is_none() {
+                        return Err(self.syn_at("function declaration requires a name", loc));
+                    }
+                    Ok(Stmt::FunctionDef(Rc::new(f)))
+                }
+                Keyword::Async if self.ahead(1).is_keyword(Keyword::Function) && !self.ahead(1).lf => {
+                    self.p += 1;
+                    let mut f = self.function(Some(true), false)?;
+                    if f.name.is_none() {
+                        return Err(self.syn_at("function declaration requires a name", loc));
+                    }
+                    Ok(Stmt::FunctionDef(Rc::new(f)))
+                }
+                Keyword::Class => {
+                    let c = self.class()?;
+                    if c.name.is_none() {
+                        return Err(self.syn_at("class declaration requires a name", loc));
+                    }
+                    Ok(Stmt::ClassDef(Rc::new(c)))
+                }
+                Keyword::Debugger => {
+                    self.p += 1;
+                    self.semi()?;
+                    Ok(Stmt::Debugger(loc))
+                }
+                Keyword::With => {
+                    if self.strict {
+                        return Err(self.syn_at("`with` is forbidden in strict mode", loc));
+                    }
+                    self.has_with = true;
+                    self.p += 1;
+                    self.expect(TokenKind::LParen)?;
+                    let obj = self.expression()?;
+                    self.expect(TokenKind::RParen)?;
+                    let body = self.parse_statement()?;
+                    Ok(Stmt::With { obj: Box::new(obj), body: Box::new(body), loc })
+                }
+                Keyword::Import => self.import_stmt(loc),
+                Keyword::Export => self.export_stmt(loc),
+                _ => self.expr_stmt(),
+            },
+            _ => self.labeled_or_expr_stmt(loc),
+        }
+    }
+
+    fn labeled_or_expr_stmt(&mut self, loc: Loc) -> JsResult<Stmt> {
+        if self.ident().is_some() && self.ahead(1).kind == TokenKind::Colon {
+            let (label, _) = self.ident_req()?;
+            self.expect(TokenKind::Colon)?;
+            let body = self.parse_statement()?;
+            return Ok(Stmt::Labeled { label, body: Box::new(body), loc });
+        }
+        self.expr_stmt()
+    }
+
+    fn expr_stmt(&mut self) -> JsResult<Stmt> {
+        let loc = self.loc();
+        let e = self.expression()?;
+        if let Expr::Str(s, _) = &e {
+            if &**s == "use strict" {
+                self.strict = true;
+            }
+        }
+        self.semi()?;
+        Ok(Stmt::Expr { expr: e, loc })
+    }
+
+    fn block_body(&mut self) -> JsResult<Block> {
+        let loc = self.expect(TokenKind::LBrace)?;
+        let mut stmts = Vec::new();
+        while !self.at_eof() && !self.at(TokenKind::RBrace) {
+            stmts.push(self.parse_statement()?);
+        }
+        self.expect(TokenKind::RBrace)?;
+        Ok(Block { stmts, loc })
+    }
+
+    /// `let` opens a declaration when a declarator follows (not `let = x`,
+    /// not `let.foo`, not `let(...)` as calls/assignments on the binding).
+    fn let_is_decl(&self) -> bool {
+        let n = self.ahead(1);
+        if n.lf {
+            return false;
+        }
+        match &n.kind {
+            TokenKind::Ident(_) | TokenKind::LBracket | TokenKind::LBrace => true,
+            TokenKind::Keyword(kw) => contextual(*kw).is_some(),
+            _ => false,
+        }
+    }
+
+    fn var_stmt(&mut self, kind: VarKind) -> JsResult<Stmt> {
+        let loc = self.bump().loc;
+        self.var_decls(kind, loc)
+    }
+
+    fn var_decls(&mut self, kind: VarKind, loc: Loc) -> JsResult<Stmt> {
+        let decls = self.declarators(kind)?;
+        self.semi()?;
+        Ok(Stmt::Var { decls, kind, loc })
+    }
+
+    fn declarators(&mut self, kind: VarKind) -> JsResult<Vec<VarDeclarator>> {
+        let mut decls = Vec::new();
+        loop {
+            let tloc = self.loc();
+            let target = self.bind_target()?;
+            let init = if self.eat(TokenKind::Assign) { Some(self.assign()?) } else { None };
+            if kind == VarKind::Const && init.is_none() {
+                return Err(self.syn_at("missing initializer in const declaration", tloc));
+            }
+            decls.push(VarDeclarator { target, init });
+            if !self.eat(TokenKind::Comma) {
+                break;
+            }
+        }
+        Ok(decls)
+    }
+
+    fn bind_target(&mut self) -> JsResult<AssignTarget> {
+        self.enter()?;
+        let loc = self.loc();
+        match self.cur().kind {
+            TokenKind::LBracket => Ok(AssignTarget::Pattern(self.array_pattern()?, loc)),
+            TokenKind::LBrace => Ok(AssignTarget::Pattern(self.object_pattern()?, loc)),
+            _ => {
+                let (a, l) = self.ident_req()?;
+                if self.strict && is_strict_reserved(a.as_str()) {
+                    return Err(self.syn_at("invalid identifier in strict mode", l));
+                }
+                Ok(AssignTarget::Ident(a, l))
+            }
+        }
+    }
+
+    fn array_pattern(&mut self) -> JsResult<Pattern> {
+        self.expect(TokenKind::LBracket)?;
+        let mut items: Vec<PatternItem> = Vec::new();
+        let mut rest: Option<Box<Pattern>> = None;
+        loop {
+            if self.at(TokenKind::RBracket) {
+                break;
+            }
+            if self.at(TokenKind::Comma) {
+                items.push(PatternItem::Hole);
+                self.p += 1;
+                continue;
+            }
+            if self.eat(TokenKind::Ellipsis) {
+                let t = self.bind_target()?;
+                rest = Some(Box::new(target_pattern(t)));
+                break;
+            }
+            let t = self.bind_target()?;
+            let p = target_pattern(t);
+            if self.eat(TokenKind::Assign) {
+                items.push(PatternItem::Default { target: p, default: self.assign()? });
+            } else {
+                items.push(PatternItem::Pat(p));
+            }
+            if !self.at(TokenKind::Comma) {
+                break;
+            }
+        }
+        self.expect(TokenKind::RBracket)?;
+        Ok(Pattern::Array { items, rest })
+    }
+
+    fn object_pattern(&mut self) -> JsResult<Pattern> {
+        self.expect(TokenKind::LBrace)?;
+        let mut props: Vec<ObjectPatProp> = Vec::new();
+        let mut rest: Option<Box<Pattern>> = None;
+        loop {
+            if self.at(TokenKind::RBrace) {
+                break;
+            }
+            if self.eat(TokenKind::Comma) {
+                continue;
+            }
+            if self.eat(TokenKind::Ellipsis) {
+                let t = self.bind_target()?;
+                rest = Some(Box::new(target_pattern(t)));
+                break;
+            }
+            let kloc = self.loc();
+            let key = self.prop_key()?;
+            let mut value = None;
+            let mut default = None;
+            if self.eat(TokenKind::Colon) {
+                let t = self.bind_target()?;
+                value = Some(target_expr(&t));
+                if self.eat(TokenKind::Assign) {
+                    default = Some(self.assign()?);
+                }
+            } else if self.eat(TokenKind::Assign) {
+                default = Some(self.assign()?);
+            } else if !matches!(key, PropKey::Ident(_)) {
+                return Err(self.syn_at("shorthand property requires an identifier", kloc));
+            }
+            props.push(ObjectPatProp { key, value, default });
+            if !self.eat(TokenKind::Comma) {
+                break;
+            }
+        }
+        self.expect(TokenKind::RBrace)?;
+        Ok(Pattern::Object { props, rest })
+    }
+
+    fn if_stmt(&mut self) -> JsResult<Stmt> {
+        let loc = self.expect_kw(Keyword::If)?;
+        self.expect(TokenKind::LParen)?;
+        let cond = self.expression()?;
+        self.expect(TokenKind::RParen)?;
+        let then = self.parse_statement()?;
+        let els = if self.eat_kw(Keyword::Else) { Some(Box::new(self.parse_statement()?)) } else { None };
+        Ok(Stmt::If { cond: Box::new(cond), then: Box::new(then), els, loc })
+    }
+
+    fn while_stmt(&mut self) -> JsResult<Stmt> {
+        let loc = self.expect_kw(Keyword::While)?;
+        self.expect(TokenKind::LParen)?;
+        let cond = self.expression()?;
+        self.expect(TokenKind::RParen)?;
+        let body = self.parse_statement()?;
+        Ok(Stmt::While { cond: Box::new(cond), body: Box::new(body), loc })
+    }
+
+    fn do_while_stmt(&mut self) -> JsResult<Stmt> {
+        let loc = self.expect_kw(Keyword::Do)?;
+        let body = self.parse_statement()?;
+        self.expect_kw(Keyword::While)?;
+        self.expect(TokenKind::LParen)?;
+        let cond = self.expression()?;
+        self.expect(TokenKind::RParen)?;
+        self.semi()?;
+        Ok(Stmt::DoWhile { body: Box::new(body), cond: Box::new(cond), loc })
+    }
+
+    fn for_stmt(&mut self) -> JsResult<Stmt> {
+        let loc = self.expect_kw(Keyword::For)?;
+        let is_await = self.eat_kw(Keyword::Await);
+        self.expect(TokenKind::LParen)?;
+        let saved_no_in = self.no_in;
+        self.no_in = true;
+
+        let mut init: Option<ForInit> = None;
+        let mut enumerate: Option<(AssignTarget, Expr)> = None;
+        let mut is_of = false;
+
+        if self.at(TokenKind::Semi) {
+            // empty head
+        } else if self.at_kw(Keyword::Var) || self.at_kw(Keyword::Const) || (self.at_kw(Keyword::Let) && self.let_is_decl()) {
+            let kind = decl_kind(&self.cur().kind);
+            self.p += 1;
+            let decls = self.declarators(kind)?;
+            if self.eat_kw(Keyword::In) {
+                enumerate = Some((head_target(&decls)?, self.expression()?));
+            } else if self.at_word("of") {
+                self.p += 1;
+                is_of = true;
+                enumerate = Some((head_target(&decls)?, self.expression()?));
+            } else {
+                init = Some(ForInit::Var { decls, kind });
+            }
+        } else {
+            let e = self.assign()?;
+            if self.eat_kw(Keyword::In) {
+                enumerate = Some((to_assign_target(e)?, self.expression()?));
+            } else if self.at_word("of") {
+                self.p += 1;
+                is_of = true;
+                enumerate = Some((to_assign_target(e)?, self.expression()?));
+            } else {
+                init = Some(ForInit::Expr(e));
+            }
+        }
+        self.no_in = saved_no_in;
+
+        let (test, update);
+        if enumerate.is_some() {
+            self.expect(TokenKind::RParen)?;
+            test = None;
+            update = None;
+        } else {
+            self.expect(TokenKind::Semi)?;
+            test = if self.at(TokenKind::Semi) { None } else { Some(self.expression()?) };
+            self.expect(TokenKind::Semi)?;
+            update = if self.at(TokenKind::RParen) { None } else { Some(self.expression()?) };
+            self.expect(TokenKind::RParen)?;
+        }
+        let body = self.parse_statement()?;
+        Ok(Stmt::For(Box::new(ForStmt { init, test, update, body: Box::new(body), enumerate, is_of, is_await, loc })))
+    }
+
+    fn switch_stmt(&mut self) -> JsResult<Stmt> {
+        let loc = self.expect_kw(Keyword::Switch)?;
+        self.expect(TokenKind::LParen)?;
+        let disc = self.expression()?;
+        self.expect(TokenKind::RParen)?;
+        self.expect(TokenKind::LBrace)?;
+        let mut cases: Vec<SwitchCase> = Vec::new();
+        while !self.at(TokenKind::RBrace) && !self.at_eof() {
+            let test = if self.eat_kw(Keyword::Case) {
+                Some(self.expression()?)
+            } else {
+                self.expect_kw(Keyword::Default)?;
+                None
+            };
+            self.expect(TokenKind::Colon)?;
+            let mut body = Vec::new();
+            while !self.at(TokenKind::RBrace) && !self.at_kw(Keyword::Case) && !self.at_kw(Keyword::Default) && !self.at_eof() {
+                body.push(self.parse_statement()?);
+            }
+            cases.push(SwitchCase { test, body });
+        }
+        self.expect(TokenKind::RBrace)?;
+        Ok(Stmt::Switch { disc: Box::new(disc), cases, loc })
+    }
+
+    fn try_stmt(&mut self) -> JsResult<Stmt> {
+        let loc = self.expect_kw(Keyword::Try)?;
+        let body = self.block_body()?;
+        let catch = if self.eat_kw(Keyword::Catch) {
+            let target = if self.eat(TokenKind::LParen) {
+                let t = self.bind_target()?;
+                self.expect(TokenKind::RParen)?;
+                Some(t)
+            } else {
+                None
+            };
+            Some(CatchClause { target, body: self.block_body()? })
+        } else {
+            None
+        };
+        let finally = if self.eat_kw(Keyword::Finally) { Some(self.block_body()?) } else { None };
+        if catch.is_none() && finally.is_none() {
+            return Err(self.syn_at("missing catch or finally after try", loc));
+        }
+        Ok(Stmt::Try { body, catch, finally, loc })
+    }
+
+    fn return_stmt(&mut self) -> JsResult<Stmt> {
+        let loc = self.expect_kw(Keyword::Return)?;
+        let arg = if self.at(TokenKind::Semi) || self.at_eof() || self.at(TokenKind::RBrace) || self.cur().lf {
+            None
+        } else {
+            Some(self.expression()?)
+        };
+        self.semi()?;
+        Ok(Stmt::Return { arg, loc })
+    }
+
+    fn throw_stmt(&mut self) -> JsResult<Stmt> {
+        let loc = self.expect_kw(Keyword::Throw)?;
+        if self.cur().lf {
+            return Err(self.syn_at("illegal newline after throw", loc));
+        }
+        let arg = self.expression()?;
+        self.semi()?;
+        Ok(Stmt::Throw { arg: Box::new(arg), loc })
+    }
+
+    fn jump_stmt(&mut self, cont: bool) -> JsResult<Stmt> {
+        let tk = self.bump();
+        let loc = tk.loc;
+        let label = if self.at(TokenKind::Semi) || self.at_eof() || self.at(TokenKind::RBrace) || self.cur().lf {
+            None
+        } else {
+            match self.ident() {
+                Some((a, _)) => {
+                    self.p += 1;
+                    Some(a)
+                }
+                None => None,
+            }
+        };
+        self.semi()?;
+        Ok(if cont { Stmt::Continue { label, loc } } else { Stmt::Break { label, loc } })
+    }
+
+    // ————————————————————— modules —————————————————————
+
+    fn import_stmt(&mut self, loc: Loc) -> JsResult<Stmt> {
+        // dynamic `import(...)` is an expression statement
+        if self.ahead(1).kind == TokenKind::LParen {
+            return self.expr_stmt();
+        }
+        self.expect_kw(Keyword::Import)?;
+        let mut decl = ImportDecl { default_local: None, namespace_local: None, named: Vec::new(), source: Rc::from("") };
+        if self.at(TokenKind::Str(_)) {
+            // bare: import "mod";
+        } else {
+            if let Some((a, _)) = self.ident() {
+                // default import (also covers contextual idents); reject reserved
+                if self.ahead(1).kind == TokenKind::Comma || self.at_word("from") {
+                    decl.default_local = Some(a);
+                    self.p += 1;
+                    self.eat(TokenKind::Comma);
+                }
+            }
+            if self.at(TokenKind::Bin(BinOpTok::Mul)) {
+                // import * as ns from
+                self.p += 1;
+                if !self.eat_word("as") {
+                    return Err(self.syn("expected `as` after `*` in import"));
+                }
+                let (a, _) = self.ident_req()?;
+                decl.namespace_local = Some(a);
+            } else if self.at(TokenKind::LBrace) {
+                self.p += 1;
+                while !self.at(TokenKind::RBrace) && !self.at_eof() {
+                    let imported = self.module_export_name()?;
+                    let local = if self.eat_word("as") {
+                        let (a, _) = self.ident_req()?;
+                        a
+                    } else {
+                        imported.clone()
+                    };
+                    decl.named.push((imported, local));
+                    if !self.eat(TokenKind::Comma) {
+                        break;
+                    }
+                }
+                self.expect(TokenKind::RBrace)?;
+            }
+            if !self.eat_word("from") {
+                return Err(self.syn("expected `from` in import declaration"));
+            }
+        }
+        decl.source = match &self.cur().kind {
+            TokenKind::Str(s) => {
+                let s = s.clone();
+                self.p += 1;
+                s
+            }
+            _ => return Err(self.syn_at("import source must be a string literal", loc)),
+        };
+        self.semi()?;
+        Ok(Stmt::Import { decl, loc })
+    }
+
+    /// `"x"` or identifier-ish export/import name.
+    fn module_export_name(&mut self) -> JsResult<Atom> {
+        match &self.cur().kind {
+            TokenKind::Str(s) => {
+                let s = self.cx.intern(s);
+                self.p += 1;
+                Ok(s)
+            }
+            _ => {
+                let (a, _) = self.ident_req()?;
+                Ok(a)
+            }
+        }
+    }
+
+    fn export_stmt(&mut self, loc: Loc) -> JsResult<Stmt> {
+        self.expect_kw(Keyword::Export)?;
+        let decl;
+        if self.eat_kw(Keyword::Default) {
+            decl = if self.at_kw(Keyword::Function) {
+                ExportDecl::DefaultFunc(Rc::new(self.function(Some(false), false)?))
+            } else if self.at_kw(Keyword::Async) && self.ahead(1).is_keyword(Keyword::Function) && !self.ahead(1).lf {
+                self.p += 1;
+                ExportDecl::DefaultFunc(Rc::new(self.function(Some(true), false)?))
+            } else if self.at_kw(Keyword::Class) {
+                ExportDecl::DefaultClass(Rc::new(self.class()?))
+            } else {
+                ExportDecl::DefaultExpr(self.assign()?)
+            };
+            self.semi()?;
+        } else if self.at(TokenKind::Bin(BinOpTok::Mul)) {
+            self.p += 1;
+            let alias = if self.eat_word("as") { Some(self.module_export_name()?) } else { None };
+            if !self.eat_word("from") {
+                return Err(self.syn("expected `from` in export"));
+            }
+            let source = self.str_specifier()?;
+            let _ = alias;
+            self.semi()?;
+            decl = ExportDecl::All { source };
+        } else if self.at(TokenKind::LBrace) {
+            self.p += 1;
+            let mut names: Vec<(Atom, Atom)> = Vec::new();
+            while !self.at(TokenKind::RBrace) && !self.at_eof() {
+                let local = self.module_export_name()?;
+                let exported = if self.eat_word("as") { self.module_export_name()? } else { local.clone() };
+                names.push((local, exported));
+                if !self.eat(TokenKind::Comma) {
+                    break;
+                }
+            }
+            self.expect(TokenKind::RBrace)?;
+            if self.eat_word("from") {
+                let _ = self.str_specifier()?;
+            }
+            self.semi()?;
+            decl = ExportDecl::Named { names };
+        } else if matches!(self.cur().kind, TokenKind::Keyword(Keyword::Var) | TokenKind::Keyword(Keyword::Const)) || (self.at_kw(Keyword::Let) && self.let_is_decl()) {
+            let kind = decl_kind(&self.cur().kind);
+            self.p += 1;
+            let decls = self.declarators(kind)?;
+            self.semi()?;
+            decl = ExportDecl::Var { decls, kind };
+        } else if self.at_kw(Keyword::Function) {
+            decl = ExportDecl::Func(Rc::new(self.function(Some(false), false)?));
+        } else if self.at_kw(Keyword::Async) && self.ahead(1).is_keyword(Keyword::Function) && !self.ahead(1).lf {
+            self.p += 1;
+            decl = ExportDecl::Func(Rc::new(self.function(Some(true), false)?));
+        } else if self.at_kw(Keyword::Class) {
+            decl = ExportDecl::Class(Rc::new(self.class()?));
+        } else {
+            return Err(self.syn_at("invalid export declaration", loc));
+        }
+        Ok(Stmt::Export { decl, loc })
+    }
+
+    fn str_specifier(&mut self) -> JsResult<Rc<str>> {
+        match &self.cur().kind {
+            TokenKind::Str(s) => {
+                let s = s.clone();
+                self.p += 1;
+                Ok(s)
+            }
+            _ => Err(self.syn("expected a string module specifier")),
+        }
+    }
+
+    // ————————————————————— expressions —————————————————————
+
+    fn expression(&mut self) -> JsResult<Expr> {
+        self.enter()?;
+        let first = self.assign()?;
+        if !self.at(TokenKind::Comma) {
+            return Ok(first);
+        }
+        let loc = first_loc(&first);
+        let mut parts = vec![first];
+        while self.eat(TokenKind::Comma) {
+            parts.push(self.assign()?);
+        }
+        Ok(Expr::Seq(parts, loc))
+    }
+
+    fn assign(&mut self) -> JsResult<Expr> {
+        self.enter()?;
+        // arrow functions (incl. async arrows) first
+        if let Some(arrow) = self.try_arrow()? {
+            return Ok(arrow);
+        }
+        let saved_no_in = self.no_in;
+        let lhs = self.conditional()?;
+        if let Some(op) = assign_op_of(&self.cur().kind) {
+            let loc = self.bump().loc;
+            let target = to_assign_target(lhs)?;
+            let value = self.assign()?;
+            self.no_in = saved_no_in;
+            return Ok(Expr::Assign { target: Box::new(target), op, value: Box::new(value), loc });
+        }
+        Ok(lhs)
+    }
+
+    /// Backtracking arrow-function probe at the current position.
+    fn try_arrow(&mut self) -> JsResult<Option<Expr>> {
+        let loc = self.loc();
+        let mut is_async = false;
+        let mut j = self.p;
+        if self.at_kw(Keyword::Async) {
+            let n = self.ahead(1);
+            if n.lf {
+                return Ok(None);
+            }
+            if n.kind != TokenKind::LParen && !is_ident_kind(&n.kind) {
+                return Ok(None);
+            }
+            is_async = true;
+            j += 1;
+        }
+        let at = &self.t[j.min(self.t.len() - 1)];
+        // single ident: x => ...
+        if is_ident_kind(&at.kind) {
+            let nxt = &self.t[(j + 1).min(self.t.len() - 1)];
+            if nxt.kind == TokenKind::Arrow && !nxt.lf {
+                let name = ident_text(&at.kind).unwrap_or_default();
+                self.p = j + 2;
+                let a = self.intern(&name);
+                let params = vec![FormalParam { pattern: ParamPattern::Ident(a), default: None, rest: false }];
+                return self.finish_arrow(params, is_async, loc).map(Some);
+            }
+            return Ok(None);
+        }
+        if at.kind != TokenKind::LParen {
+            return Ok(None);
+        }
+        // scan to matching `)` then require `=>`
+        let mut depth = 0usize;
+        let mut k = j;
+        loop {
+            match &self.t[k.min(self.t.len() - 1)].kind {
+                TokenKind::LParen => depth += 1,
+                TokenKind::RParen => {
+                    depth -= 1;
+                    if depth == 0 {
+                        break;
+                    }
+                }
+                TokenKind::EOF => return Ok(None),
+                _ => {}
+            }
+            k += 1;
+            if k >= self.t.len() {
+                return Ok(None);
+            }
+        }
+        let arrow = &self.t[(k + 1).min(self.t.len() - 1)];
+        if arrow.kind != TokenKind::Arrow || arrow.lf {
+            return Ok(None);
+        }
+        // commit
+        self.p = j + 1;
+        let params = self.arrow_params()?;
+        self.expect(TokenKind::RParen)?;
+        self.expect(TokenKind::Arrow)?;
+        self.finish_arrow(params, is_async, loc).map(Some)
+    }
+
+    fn arrow_params(&mut self) -> JsResult<Vec<FormalParam>> {
+        let mut params = Vec::new();
+        while !self.at(TokenKind::RParen) && !self.at_eof() {
+            if self.eat(TokenKind::Comma) {
+                continue;
+            }
+            if self.eat(TokenKind::Ellipsis) {
+                let t = self.bind_target()?;
+                params.push(FormalParam { pattern: param_pattern(t), default: None, rest: true });
+                break;
+            }
+            let t = self.bind_target()?;
+            let default = if self.eat(TokenKind::Assign) { Some(self.assign()?) } else { None };
+            params.push(FormalParam { pattern: param_pattern(t), default, rest: false });
+            if !self.at(TokenKind::Comma) {
+                break;
+            }
+        }
+        Ok(params)
+    }
+
+    fn finish_arrow(&mut self, params: Vec<FormalParam>, is_async: bool, loc: Loc) -> JsResult<Expr> {
+        let saved_no_in = std::mem::replace(&mut self.no_in, false);
+        let saved_depth = std::mem::replace(&mut self.depth, 1);
+        let saved_strict = self.strict;
+        let (body, is_expr_body) = if self.at(TokenKind::LBrace) {
+            (self.block_body()?, false)
+        } else {
+            let e = self.assign()?;
+            let b = Block { stmts: vec![Stmt::Return { arg: Some(e), loc: first_loc(&e) }], loc };
+            (b, true)
+        };
+        let strict = saved_strict || prologue_strict(&body);
+        self.strict = saved_strict;
+        self.no_in = saved_no_in;
+        self.depth = saved_depth;
+        check_arrow_params(&params, strict, loc)?;
+        let scope = scope_of(&params, &body.stmts, strict, false);
+        Ok(Expr::Arrow(
+            Rc::new(FunctionDef {
+                name: None,
+                params,
+                body,
+                is_arrow: true,
+                is_async,
+                is_generator: false,
+                is_expr_body,
+                is_strict: strict,
+                scope,
+                loc,
+            }),
+            loc,
+        ))
+    }
+
+    fn conditional(&mut self) -> JsResult<Expr> {
+        self.enter()?;
+        let cond = self.nullish()?;
+        if !self.eat(TokenKind::QuestionMark) {
+            return Ok(cond);
+        }
+        let saved = std::mem::replace(&mut self.no_in, false);
+        let cons = self.assign()?;
+        self.no_in = saved;
+        self.expect(TokenKind::Colon)?;
+        let alt = self.assign()?;
+        Ok(Expr::Cond { cond: Box::new(cond), cons: Box::new(cons), alt: Box::new(alt), loc: first_loc(&cond) })
+    }
+
+    fn nullish(&mut self) -> JsResult<Expr> {
+        let mut lhs = self.or()?;
+        while self.at(TokenKind::Coalesce) {
+            self.p += 1;
+            let rhs = self.or()?;
+            lhs = Expr::Logical { op: LogicalOp::Coalesce, lhs: Box::new(lhs), rhs: Box::new(rhs), loc: first_loc(&lhs) };
+        }
+        Ok(lhs)
+    }
+
+    fn or(&mut self) -> JsResult<Expr> {
+        let mut lhs = self.and()?;
+        while self.at(TokenKind::Or) {
+            self.p += 1;
+            let rhs = self.and()?;
+            lhs = Expr::Logical { op: LogicalOp::Or, lhs: Box::new(lhs), rhs: Box::new(rhs), loc: first_loc(&lhs) };
+        }
+        Ok(lhs)
+    }
+
+    fn and(&mut self) -> JsResult<Expr> {
+        let mut lhs = self.bit_or()?;
+        while self.at(TokenKind::And) {
+            self.p += 1;
+            let rhs = self.bit_or()?;
+            lhs = Expr::Logical { op: LogicalOp::And, lhs: Box::new(lhs), rhs: Box::new(rhs), loc: first_loc(&lhs) };
+        }
+        Ok(lhs)
+    }
+
+    fn bit_or(&mut self) -> JsResult<Expr> {
+        let mut lhs = self.bit_xor()?;
+        while self.at(TokenKind::Bin(BinOpTok::BitOr)) {
+            self.p += 1;
+            let rhs = self.bit_xor()?;
+            lhs = Expr::Binary { op: BinaryOp::BitOr, lhs: Box::new(lhs), rhs: Box::new(rhs), loc: first_loc(&lhs) };
+        }
+        Ok(lhs)
+    }
+
+    fn bit_xor(&mut self) -> JsResult<Expr> {
+        let mut lhs = self.bit_and()?;
+        while self.at(TokenKind::Bin(BinOpTok::BitXor)) {
+            self.p += 1;
+            let rhs = self.bit_and()?;
+            lhs = Expr::Binary { op: BinaryOp::BitXor, lhs: Box::new(lhs), rhs: Box::new(rhs), loc: first_loc(&lhs) };
+        }
+        Ok(lhs)
+    }
+
+    fn bit_and(&mut self) -> JsResult<Expr> {
+        let mut lhs = self.equality()?;
+        while self.at(TokenKind::Bin(BinOpTok::BitAnd)) {
+            self.p += 1;
+            let rhs = self.equality()?;
+            lhs = Expr::Binary { op: BinaryOp::BitAnd, lhs: Box::new(lhs), rhs: Box::new(rhs), loc: first_loc(&lhs) };
+        }
+        Ok(lhs)
+    }
+
+    fn equality(&mut self) -> JsResult<Expr> {
+        let mut lhs = self.relational()?;
+        loop {
+            let op = match self.cur().kind {
+                TokenKind::Bin(BinOpTok::Seq) => BinaryOp::Seq,
+                TokenKind::Bin(BinOpTok::Eq) => BinaryOp::Eq,
+                TokenKind::Bin(BinOpTok::Ne) => BinaryOp::Ne,
+                TokenKind::Bin(BinOpTok::SNe) => BinaryOp::SNe,
+                _ => break,
+            };
+            self.p += 1;
+            let rhs = self.relational()?;
+            lhs = Expr::Binary { op, lhs: Box::new(lhs), rhs: Box::new(rhs), loc: first_loc(&lhs) };
+        }
+        Ok(lhs)
+    }
+
+    fn relational(&mut self) -> JsResult<Expr> {
+        let mut lhs = self.shift()?;
+        loop {
+            let op = match &self.cur().kind {
+                TokenKind::Bin(BinOpTok::Lt) => BinaryOp::Lt,
+                TokenKind::Bin(BinOpTok::Le) => BinaryOp::Le,
+                TokenKind::Bin(BinOpTok::Gt) => BinaryOp::Gt,
+                TokenKind::Bin(BinOpTok::Ge) => BinaryOp::Ge,
+                TokenKind::Keyword(Keyword::InstanceOf) => BinaryOp::InstanceOf,
+                TokenKind::Keyword(Keyword::In) if !self.no_in => BinaryOp::In,
+                _ => break,
+            };
+            self.p += 1;
+            let rhs = self.shift()?;
+            lhs = Expr::Binary { op, lhs: Box::new(lhs), rhs: Box::new(rhs), loc: first_loc(&lhs) };
+        }
+        Ok(lhs)
+    }
+
+    fn shift(&mut self) -> JsResult<Expr> {
+        let mut lhs = self.additive()?;
+        loop {
+            let op = match self.cur().kind {
+                TokenKind::Bin(BinOpTok::Shl) => BinaryOp::Shl,
+                TokenKind::Bin(BinOpTok::Shr) => BinaryOp::Shr,
+                TokenKind::Bin(BinOpTok::Ushr) => BinaryOp::Ushr,
+                _ => break,
+            };
+            self.p += 1;
+            let rhs = self.additive()?;
+            lhs = Expr::Binary { op, lhs: Box::new(lhs), rhs: Box::new(rhs), loc: first_loc(&lhs) };
+        }
+        Ok(lhs)
+    }
+
+    fn additive(&mut self) -> JsResult<Expr> {
+        let mut lhs = self.multiplicative()?;
+        loop {
+            let op = match self.cur().kind {
+                TokenKind::Bin(BinOpTok::Add) => BinaryOp::Add,
+                TokenKind::Bin(BinOpTok::Sub) => BinaryOp::Sub,
+                _ => break,
+            };
+            self.p += 1;
+            let rhs = self.multiplicative()?;
+            lhs = Expr::Binary { op, lhs: Box::new(lhs), rhs: Box::new(rhs), loc: first_loc(&lhs) };
+        }
+        Ok(lhs)
+    }
+
+    fn multiplicative(&mut self) -> JsResult<Expr> {
+        let mut lhs = self.exponent()?;
+        loop {
+            let op = match self.cur().kind {
+                TokenKind::Bin(BinOpTok::Mul) => BinaryOp::Mul,
+                TokenKind::Bin(BinOpTok::Div) => BinaryOp::Div,
+                TokenKind::Bin(BinOpTok::Mod) => BinaryOp::Mod,
+                _ => break,
+            };
+            self.p += 1;
+            let rhs = self.exponent()?;
+            lhs = Expr::Binary { op, lhs: Box::new(lhs), rhs: Box::new(rhs), loc: first_loc(&lhs) };
+        }
+        Ok(lhs)
+    }
+
+    /// `**` is right-associative and its left operand is unary-or-tighter.
+    fn exponent(&mut self) -> JsResult<Expr> {
+        let lhs = self.unary()?;
+        if self.at(TokenKind::Bin(BinOpTok::Pow)) {
+            self.p += 1;
+            let rhs = self.exponent()?;
+            return Ok(Expr::Binary { op: BinaryOp::Pow, lhs: Box::new(lhs), rhs: Box::new(rhs), loc: first_loc(&lhs) });
+        }
+        Ok(lhs)
+    }
+
+    fn unary(&mut self) -> JsResult<Expr> {
+        self.enter()?;
+        let tk = self.cur().clone();
+        match tk.kind {
+            TokenKind::Not => {
+                self.p += 1;
+                Ok(Expr::Unary { op: UnaryOp::Not, arg: Box::new(self.unary()?), loc: tk.loc })
+            }
+            TokenKind::Tilde => {
+                self.p += 1;
+                Ok(Expr::Unary { op: UnaryOp::BNot, arg: Box::new(self.unary()?), loc: tk.loc })
+            }
+            TokenKind::Bin(BinOpTok::Sub) => {
+                self.p += 1;
+                let arg = self.unary()?;
+                if let Expr::Number(n, _) = &arg {
+                    return Ok(Expr::Number(-*n, tk.loc));
+                }
+                Ok(Expr::Unary { op: UnaryOp::Neg, arg: Box::new(arg), loc: tk.loc })
+            }
+            TokenKind::Bin(BinOpTok::Add) => {
+                self.p += 1;
+                Ok(Expr::Unary { op: UnaryOp::Pos, arg: Box::new(self.unary()?), loc: tk.loc })
+            }
+            TokenKind::Keyword(Keyword::TypeOf) => {
+                self.p += 1;
+                Ok(Expr::Unary { op: UnaryOp::TypeOf, arg: Box::new(self.unary()?), loc: tk.loc })
+            }
+            TokenKind::Keyword(Keyword::Void) => {
+                self.p += 1;
+                Ok(Expr::Unary { op: UnaryOp::Void, arg: Box::new(self.unary()?), loc: tk.loc })
+            }
+            TokenKind::Keyword(Keyword::Delete) => {
+                self.p += 1;
+                Ok(Expr::Unary { op: UnaryOp::Delete, arg: Box::new(self.unary()?), loc: tk.loc })
+            }
+            TokenKind::Inc | TokenKind::Dec => {
+                self.p += 1;
+                Ok(Expr::Update { prefix: true, inc: tk.kind == TokenKind::Inc, arg: Box::new(self.unary()?), loc: tk.loc })
+            }
+            TokenKind::Keyword(Keyword::Await) => {
+                // bare `await` is a contextual identifier when not followed by an operand
+                let n = self.ahead(1);
+                if n.lf || matches!(n.kind, TokenKind::Semi | TokenKind::Comma | TokenKind::Colon | TokenKind::RParen | TokenKind::RBracket | TokenKind::RBrace | TokenKind::Arrow | TokenKind::EOF) {
+                    self.p += 1;
+                    let a = self.intern("await");
+                    return Ok(Expr::Ident(a, tk.loc));
+                }
+                self.p += 1;
+                Ok(Expr::Await(Box::new(self.unary()?), tk.loc))
+            }
+            TokenKind::Keyword(Keyword::Yield) => {
+                let n = self.ahead(1);
+                if n.lf || matches!(n.kind, TokenKind::Semi | TokenKind::Comma | TokenKind::Colon | TokenKind::RParen | TokenKind::RBracket | TokenKind::RBrace | TokenKind::Arrow | TokenKind::EOF) {
+                    self.p += 1;
+                    let a = self.intern("yield");
+                    return Ok(Expr::Ident(a, tk.loc));
+                }
+                self.p += 1;
+                let delegate = self.eat(TokenKind::Ellipsis);
+                let arg = if self.at(TokenKind::Semi) || self.at_eof() || matches!(self.cur().kind, TokenKind::RParen | TokenKind::RBracket | TokenKind::RBrace | TokenKind::Comma | TokenKind::Colon) {
+                    None
+                } else {
+                    Some(Box::new(self.assign()?))
+                };
+                Ok(Expr::Yield { arg, delegate, loc: tk.loc })
+            }
+            _ => self.postfix(),
+        }
+    }
+
+    fn postfix(&mut self) -> JsResult<Expr> {
+        self.enter()?;
+        let lhs = self.call_member()?;
+        let tk = self.cur();
+        if (tk.kind == TokenKind::Inc || tk.kind == TokenKind::Dec) && !tk.lf {
+            let loc = tk.loc;
+            let inc = tk.kind == TokenKind::Inc;
+            self.p += 1;
+            return Ok(Expr::Update { prefix: false, inc, arg: Box::new(lhs), loc });
+        }
+        Ok(lhs)
+    }
+
+    fn call_member(&mut self) -> JsResult<Expr> {
+        self.enter()?;
+        let mut e = if self.at_kw(Keyword::New) {
+            self.new_expr()?
+        } else {
+            self.primary()?
+        };
+        loop {
+            self.enter()?;
+            let tk = self.cur().clone();
+            match tk.kind {
+                TokenKind::Dot => {
+                    self.p += 1;
+                    let (a, _) = self.prop_name()?;
+                    e = Expr::Member { obj: Box::new(e), prop: MemberProp::Ident(a), computed: false, optional: false, loc: tk.loc };
+                }
+                TokenKind::LBracket => {
+                    self.p += 1;
+                    let saved = std::mem::replace(&mut self.no_in, false);
+                    let prop = self.expression()?;
+                    self.no_in = saved;
+                    self.expect(TokenKind::RBracket)?;
+                    e = Expr::Member { obj: Box::new(e), prop: MemberProp::Expr(Box::new(prop)), computed: true, optional: false, loc: tk.loc };
+                }
+                TokenKind::PrivateName(n) => {
+                    self.p += 1;
+                    let a = self.intern(&n);
+                    e = Expr::Member { obj: Box::new(e), prop: MemberProp::Private(a), computed: false, optional: false, loc: tk.loc };
+                }
+                TokenKind::LParen => {
+                    let args = self.call_args()?;
+                    e = Expr::Call { callee: Box::new(e), args, optional: false, loc: tk.loc };
+                }
+                TokenKind::OptionalChain => {
+                    self.p += 1;
+                    match self.cur().kind {
+                        TokenKind::LParen => {
+                            let args = self.call_args()?;
+                            e = Expr::Call { callee: Box::new(e), args, optional: true, loc: tk.loc };
+                        }
+                        TokenKind::LBracket => {
+                            self.p += 1;
+                            let saved = std::mem::replace(&mut self.no_in, false);
+                            let prop = self.expression()?;
+                            self.no_in = saved;
+                            self.expect(TokenKind::RBracket)?;
+                            e = Expr::Member { obj: Box::new(e), prop: MemberProp::Expr(Box::new(prop)), computed: true, optional: true, loc: tk.loc };
+                        }
+                        _ => {
+                            let (a, _) = self.prop_name()?;
+                            e = Expr::Member { obj: Box::new(e), prop: MemberProp::Ident(a), computed: false, optional: true, loc: tk.loc };
+                        }
+                    }
+                }
+                TokenKind::Template { head: true, .. } => {
+                    let mut t = self.template()?;
+                    if let Expr::Template { tag, .. } = &mut t {
+                        *tag = Some(Box::new(e));
+                    }
+                    e = t;
+                }
+                _ => break,
+            }
+        }
+        Ok(e)
+    }
+
+    fn call_args(&mut self) -> JsResult<Vec<CallArg>> {
+        self.expect(TokenKind::LParen)?;
+        let mut args = Vec::new();
+        while !self.at(TokenKind::RParen) && !self.at_eof() {
+            if self.eat(TokenKind::Comma) {
+                continue;
+            }
+            if self.eat(TokenKind::Ellipsis) {
+                args.push(CallArg::Spread(self.assign()?));
+            } else {
+                args.push(CallArg::Expr(self.assign()?));
+            }
+            if !self.eat(TokenKind::Comma) {
+                break;
+            }
+        }
+        self.expect(TokenKind::RParen)?;
+        Ok(args)
+    }
+
+    fn new_expr(&mut self) -> JsResult<Expr> {
+        self.enter()?;
+        let loc = self.expect_kw(Keyword::New)?;
+        if self.at(TokenKind::Dot) {
+            if let TokenKind::Ident(a) = &self.ahead(1).kind {
+                if a.as_str() == "target" {
+                    self.p += 2;
+                    return Ok(Expr::NewTarget(loc));
+                }
+            }
+            return Err(self.syn_at("invalid new expression", loc));
+        }
+        let callee = if self.at_kw(Keyword::New) {
+            self.new_expr()?
+        } else {
+            self.primary()?
+        };
+        let mut callee = callee;
+        loop {
+            match self.cur().kind {
+                TokenKind::Dot => {
+                    self.p += 1;
+                    let (a, _) = self.prop_name()?;
+                    callee = Expr::Member { obj: Box::new(callee), prop: MemberProp::Ident(a), computed: false, optional: false, loc: self.loc() };
+                }
+                TokenKind::LBracket => {
+                    self.p += 1;
+                    let prop = self.expression()?;
+                    self.expect(TokenKind::RBracket)?;
+                    callee = Expr::Member { obj: Box::new(callee), prop: MemberProp::Expr(Box::new(prop)), computed: true, optional: false, loc: self.loc() };
+                }
+                _ => break,
+            }
+        }
+        let args = if self.at(TokenKind::LParen) { self.call_args()? } else { Vec::new() };
+        Ok(Expr::New { callee: Box::new(callee), args, loc })
+    }
+
+    fn primary(&mut self) -> JsResult<Expr> {
+        self.enter()?;
+        let tk = self.cur().clone();
+        match tk.kind {
+            TokenKind::Number(n) => {
+                self.p += 1;
+                Ok(Expr::Number(n, tk.loc))
+            }
+            TokenKind::Str(s) => {
+                // `12n` (BigInt) arrives here as Str("12n") - kept verbatim.
+                self.p += 1;
+                Ok(Expr::Str(s, tk.loc))
+            }
+            TokenKind::Ident(_) | TokenKind::Keyword(_) => {
+                let (a, l) = self.ident().ok_or_else(|| self.syn_at("unexpected reserved word", tk.loc))?;
+                self.p += 1;
+                Ok(Expr::Ident(a, l))
+            }
+            TokenKind::Template { .. } => self.template(),
+            TokenKind::RegExp(p, f) => {
+                self.p += 1;
+                Ok(Expr::RegExp { pattern: p, flags: f, loc: tk.loc })
+            }
+            TokenKind::LParen => {
+                self.p += 1;
+                let saved = std::mem::replace(&mut self.no_in, false);
+                let e = self.expression()?;
+                self.no_in = saved;
+                self.expect(TokenKind::RParen)?;
+                Ok(e)
+            }
+            TokenKind::LBracket => {
+                self.p += 1;
+                let mut items: Vec<ArrayItem> = Vec::new();
+                while !self.at(TokenKind::RBracket) && !self.at_eof() {
+                    if self.eat(TokenKind::Comma) {
+                        items.push(ArrayItem::Hole);
+                        continue;
+                    }
+                    if self.eat(TokenKind::Ellipsis) {
+                        items.push(ArrayItem::Spread(self.assign()?));
+                    } else {
+                        items.push(ArrayItem::Expr(self.assign()?));
+                    }
+                    if !self.eat(TokenKind::Comma) {
+                        break;
+                    }
+                }
+                self.expect(TokenKind::RBracket)?;
+                Ok(Expr::Array { items, loc: tk.loc })
+            }
+            TokenKind::LBrace => self.object_literal(),
+            TokenKind::Keyword(Keyword::Function) => Ok(Expr::Function(Rc::new(self.function(None, false)?), tk.loc)),
+            TokenKind::Keyword(Keyword::Async) if self.ahead(1).is_keyword(Keyword::Function) && !self.ahead(1).lf => {
+                self.p += 1;
+                Ok(Expr::Function(Rc::new(self.function(None, false)?), tk.loc))
+            }
+            TokenKind::Keyword(Keyword::Class) => Ok(Expr::Class(Rc::new(self.class()?), tk.loc)),
+            TokenKind::Keyword(Keyword::Super) => {
+                self.p += 1;
+                Ok(Expr::Super(tk.loc))
+            }
+            TokenKind::Keyword(Keyword::Import) => {
+                self.p += 1;
+                self.expect(TokenKind::LParen)?;
+                let arg = self.assign()?;
+                self.expect(TokenKind::RParen)?;
+                Ok(Expr::ImportCall(Box::new(arg), tk.loc))
+            }
+            _ => Err(self.syn_at("unexpected token in expression", tk.loc)),
+        }
+    }
+
+    fn object_literal(&mut self) -> JsResult<Expr> {
+        let loc = self.expect(TokenKind::LBrace)?;
+        let mut props: Vec<ObjectProp> = Vec::new();
+        while !self.at(TokenKind::RBrace) && !self.at_eof() {
+            if self.eat(TokenKind::Comma) {
+                continue;
+            }
+            if self.eat(TokenKind::Ellipsis) {
+                props.push(ObjectProp { key: PropKey::Ident(self.intern("__spread")), kind: ObjectPropKind::Spread(self.assign()?) });
+                if !self.at(TokenKind::Comma) {
+                    break;
+                }
+                continue;
+            }
+            let tk = self.cur().clone();
+            let mut is_gen = false;
+            let mut is_async = false;
+            let mut getset: Option<bool> = None;
+            if self.at(TokenKind::Bin(BinOpTok::Mul)) {
+                self.p += 1;
+                is_gen = true;
+            } else if self.at_kw(Keyword::Get) && self.name_follows(1) {
+                self.p += 1;
+                getset = Some(true);
+            } else if self.at_kw(Keyword::Set) && self.name_follows(1) {
+                self.p += 1;
+                getset = Some(false);
+            } else if self.at_kw(Keyword::Async) && self.name_follows(1) && !self.ahead(1).lf {
+                self.p += 1;
+                is_async = true;
+            }
+            let key = self.prop_key()?;
+            if self.at(TokenKind::LParen) {
+                if is_gen && getset.is_some() {
+                    return Err(self.syn_at("accessor cannot be a generator", tk.loc));
+                }
+                let mut f = self.method_body(is_async, is_gen)?;
+                f.name = None;
+                let kind = match getset {
+                    Some(true) => {
+                        if !f.params.is_empty() {
+                            return Err(self.syn_at("getter cannot have parameters", tk.loc));
+                        }
+                        ObjectPropKind::Getter(Rc::new(f))
+                    }
+                    Some(false) => {
+                        if f.params.len() != 1 || f.params[0].rest {
+                            return Err(self.syn_at("setter requires exactly one parameter", tk.loc));
+                        }
+                        ObjectPropKind::Setter(Rc::new(f))
+                    }
+                    None => ObjectPropKind::Method(Rc::new(f)),
+                };
+                props.push(ObjectProp { key, kind });
+            } else if is_gen || is_async || getset.is_some() {
+                return Err(self.syn_at("invalid object literal property", tk.loc));
+            } else if self.eat(TokenKind::Colon) {
+                let v = self.assign()?;
+                props.push(ObjectProp { key, kind: ObjectPropKind::Value(v) });
+            } else {
+                match &key {
+                    PropKey::Ident(a) => props.push(ObjectProp { key: key.clone(), kind: ObjectPropKind::Shorthand(a.clone()) }),
+                    _ => return Err(self.syn_at("invalid shorthand property", tk.loc)),
+                }
+            }
+            if !self.at(TokenKind::Comma) {
+                break;
+            }
+        }
+        self.expect(TokenKind::RBrace)?;
+        Ok(Expr::Object { props, loc })
+    }
+
+    /// a property-name token follows at offset n (get/set/accessor probe)
+    fn name_follows(&self, n: usize) -> bool {
+        match &self.ahead(n).kind {
+            TokenKind::Ident(_) | TokenKind::Str(_) | TokenKind::Number(_) | TokenKind::LBracket | TokenKind::PrivateName(_) => true,
+            TokenKind::Keyword(kw) => matches!(kw, Keyword::If | Keyword::Else | Keyword::In | Keyword::New | Keyword::Try | Keyword::Do | Keyword::While | Keyword::Class | Keyword::Function | Keyword::Let | Keyword::Super | Keyword::Of | Keyword::Async | Keyword::Get | Keyword::Set | Keyword::Static | Keyword::Yield | Keyword::Await | Keyword::Delete | Keyword::Void | Keyword::Return | Keyword::This | Keyword::Null | Keyword::True | Keyword::False | Keyword::Var | Keyword::Const | Keyword::For | Keyword::Switch | Keyword::Default | Keyword::Import | Keyword::Export),
+            _ => false,
+        }
+    }
+
+    fn prop_key(&mut self) -> JsResult<PropKey> {
+        self.enter()?;
+        let tk = self.cur().clone();
+        match tk.kind {
+            TokenKind::LBracket => {
+                self.p += 1;
+                let saved = std::mem::replace(&mut self.no_in, false);
+                let e = self.assign()?;
+                self.no_in = saved;
+                self.expect(TokenKind::RBracket)?;
+                Ok(PropKey::Computed(e))
+            }
+            TokenKind::Str(s) => {
+                self.p += 1;
+                Ok(PropKey::Str(s))
+            }
+            TokenKind::Number(n) => {
+                self.p += 1;
+                Ok(PropKey::Num(n))
+            }
+            TokenKind::PrivateName(n) => {
+                self.p += 1;
+                Ok(PropKey::Private(self.intern(&n)))
+            }
+            TokenKind::Ident(a) => {
+                self.p += 1;
+                Ok(PropKey::Ident(self.intern(&a)))
+            }
+            TokenKind::Keyword(kw) => {
+                self.p += 1;
+                Ok(PropKey::Ident(self.intern(kw.as_str())))
+            }
+            _ => Err(self.syn_at("invalid property key", tk.loc)),
+        }
+    }
+
+    /// `` `text` `` / `` `a${expr}b${expr}c` ``.
+    fn template(&mut self) -> JsResult<Expr> {
+        let tk = self.cur().clone();
+        let (raw, cooked, tail) = match tk.kind {
+            TokenKind::Template { raw, cooked, tail, .. } => (raw, cooked, tail),
+            _ => return Err(self.syn_at("expected template literal", tk.loc)),
+        };
+        self.p += 1;
+        let mut parts: Vec<Rc<str>> = vec![raw];
+        let cooked_ok = cooked.is_some();
+        let mut exprs: Vec<Expr> = Vec::new();
+        if !tail {
+            loop {
+                let saved = std::mem::replace(&mut self.no_in, false);
+                let e = self.expression()?;
+                self.no_in = saved;
+                exprs.push(e);
+                let t2 = self.cur().clone();
+                match t2.kind {
+                    TokenKind::Template { raw, cooked, tail } => {
+                        let _ = cooked;
+                        parts.push(raw);
+                        self.p += 1;
+                        if tail {
+                            break;
+                        }
+                    }
+                    _ => return Err(self.syn_at("unterminated template literal", t2.loc)),
+                }
+            }
+        }
+        let _ = cooked_ok;
+        Ok(Expr::Template { parts, exprs, tag: None, loc: tk.loc })
+    }
+
+    // ————————————————————— functions / classes —————————————————————
+
+    /// `function` decl/expr. `async` preset by caller; generator from `*`.
+    /// `name_ctx`: Some(true)=declaration (name required), Some(false)=export
+    /// default (name optional), None=expression.
+    fn function(&mut self, is_async: Option<bool>, _force: bool) -> JsResult<FunctionDef> {
+        self.enter()?;
+        let is_async = is_async.unwrap_or(false);
+        let loc = self.expect_kw(Keyword::Function)?;
+        let is_gen = self.eat(TokenKind::Bin(BinOpTok::Mul));
+        let name = match &self.cur().kind {
+            k if is_ident_kind(k) => {
+                let (a, _) = self.ident_req()?;
+                Some(a)
+            }
+            _ => None,
+        };
+        let params = self.formals()?;
+        let body = self.block_body()?;
+        let strict = self.strict || prologue_strict(&body);
+        if strict {
+            if let Some(n) = &name {
+                if is_strict_reserved(n.as_str()) {
+                    return Err(self.syn_at("invalid function name in strict mode", loc));
+                }
+            }
+            check_params_strict(&params, loc)?;
+        }
+        let scope = scope_of(&params, &body.stmts, strict, false);
+        Ok(FunctionDef { name, params, body, is_arrow: false, is_async, is_generator: is_gen, is_expr_body: false, is_strict: strict, scope, loc })
+    }
+
+    /// body of an object/class method: `(params) { ... }`
+    fn method_body(&mut self, is_async: bool, is_gen: bool) -> JsResult<FunctionDef> {
+        self.enter()?;
+        let loc = self.loc();
+        let params = self.formals()?;
+        let body = self.block_body()?;
+        let strict = self.strict || prologue_strict(&body);
+        if strict {
+            check_params_strict(&params, loc)?;
+        }
+        let scope = scope_of(&params, &body.stmts, strict, false);
+        Ok(FunctionDef { name: None, params, body, is_arrow: false, is_async, is_generator: is_gen, is_expr_body: false, is_strict: strict, scope, loc })
+    }
+
+    fn formals(&mut self) -> JsResult<Vec<FormalParam>> {
+        self.expect(TokenKind::LParen)?;
+        let mut params = Vec::new();
+        while !self.at(TokenKind::RParen) && !self.at_eof() {
+            if self.eat(TokenKind::Comma) {
+                continue;
+            }
+            if self.eat(TokenKind::Ellipsis) {
+                let t = self.bind_target()?;
+                params.push(FormalParam { pattern: param_pattern(t), default: None, rest: true });
+                break;
+            }
+            let t = self.bind_target()?;
+            let default = if self.eat(TokenKind::Assign) { Some(self.assign()?) } else { None };
+            params.push(FormalParam { pattern: param_pattern(t), default, rest: false });
+            if !self.at(TokenKind::Comma) {
+                break;
+            }
+        }
+        self.expect(TokenKind::RParen)?;
+        Ok(params)
+    }
+
+    fn class(&mut self) -> JsResult<ClassDecl> {
+        self.enter()?;
+        let loc = self.expect_kw(Keyword::Class)?;
+        let name = match self.ident() {
+            Some((a, _)) => {
+                self.p += 1;
+                Some(a)
+            }
+            None => None,
+        };
+        let super_class = if self.eat_kw(Keyword::Extends) { Some(self.lhs_no_class_body()?) } else { None };
+        self.expect(TokenKind::LBrace)?;
+        let mut elements: Vec<ClassElement> = Vec::new();
+        while !self.at(TokenKind::RBrace) && !self.at_eof() {
+            if self.eat(TokenKind::Semi) {
+                continue;
+            }
+            elements.push(self.class_element()?);
+        }
+        self.expect(TokenKind::RBrace)?;
+        let mut mdefs: Vec<Stmt> = Vec::new();
+        for el in &elements {
+            if let ClassElementKind::Method(f) | ClassElementKind::Getter(f) | ClassElementKind::Setter(f) = &el.kind {
+                mdefs.push(Stmt::FunctionDef(f.clone()));
+            }
+        }
+        let scope = scope_of(&[], &mdefs, self.strict, false);
+        Ok(ClassDecl { name, super_class, elements, scope, loc })
+    }
+
+    /// extends expression: no class-body / argument lookahead traps.
+    fn lhs_no_class_body(&mut self) -> JsResult<Expr> {
+        self.enter()?;
+        let mut e = if self.at_kw(Keyword::New) { self.new_expr()? } else { self.primary()? };
+        loop {
+            let tk = self.cur().clone();
+            match tk.kind {
+                TokenKind::Dot => {
+                    self.p += 1;
+                    let (a, _) = self.prop_name()?;
+                    e = Expr::Member { obj: Box::new(e), prop: MemberProp::Ident(a), computed: false, optional: false, loc: tk.loc };
+                }
+                TokenKind::LBracket => {
+                    self.p += 1;
+                    let prop = self.expression()?;
+                    self.expect(TokenKind::RBracket)?;
+                    e = Expr::Member { obj: Box::new(e), prop: MemberProp::Expr(Box::new(prop)), computed: true, optional: false, loc: tk.loc };
+                }
+                TokenKind::LParen => {
+                    let args = self.call_args()?;
+                    e = Expr::Call { callee: Box::new(e), args, optional: false, loc: tk.loc };
+                }
+                TokenKind::Template { head: true, .. } => {
+                    let mut t = self.template()?;
+                    if let Expr::Template { tag, .. } = &mut t {
+                        *tag = Some(Box::new(e));
+                    }
+                    e = t;
+                }
+                _ => break,
+            }
+        }
+        Ok(e)
+    }
+
+    fn class_element(&mut self) -> JsResult<ClassElement> {
+        self.enter()?;
+        let loc = self.loc();
+        let mut is_static = false;
+        let mut is_gen = false;
+        let mut is_async = false;
+        let mut getset: Option<bool> = None;
+        if self.at_kw(Keyword::Static) {
+            if self.ahead(1).kind == TokenKind::LBrace {
+                self.p += 1;
+                let block = self.block_body()?;
+                return Ok(ClassElement { key: PropKey::Ident(self.intern("static")), kind: ClassElementKind::StaticInit(block), is_static: true });
+            }
+            is_static = true;
+            self.p += 1;
+        }
+        match self.cur().kind {
+            TokenKind::Bin(BinOpTok::Mul) => {
+                self.p += 1;
+                is_gen = true;
+            }
+            TokenKind::Keyword(Keyword::Get) if self.name_follows(1) => {
+                self.p += 1;
+                getset = Some(true);
+            }
+            TokenKind::Keyword(Keyword::Set) if self.name_follows(1) => {
+                self.p += 1;
+                getset = Some(false);
+            }
+            TokenKind::Keyword(Keyword::Async) if self.name_follows(1) && !self.ahead(1).lf => {
+                self.p += 1;
+                is_async = true;
+            }
+            _ => {}
+        }
+        let key = self.prop_key()?;
+        if self.at(TokenKind::LParen) {
+            let mut f = self.method_body(is_async, is_gen)?;
+            if let Some(is_get) = getset {
+                if is_get && !f.params.is_empty() {
+                    return Err(self.syn_at("getter cannot have parameters", loc));
+                }
+                if !is_get && (f.params.len() != 1 || f.params[0].rest) {
+                    return Err(self.syn_at("setter requires exactly one parameter", loc));
+                }
+            }
+            f.name = match &key {
+                PropKey::Ident(a) => Some(a.clone()),
+                _ => None,
+            };
+            let kind = match getset {
+                Some(true) => ClassElementKind::Getter(Rc::new(f)),
+                Some(false) => ClassElementKind::Setter(Rc::new(f)),
+                None => ClassElementKind::Method(Rc::new(f)),
+            };
+            return Ok(ClassElement { key, kind, is_static });
+        }
+        if getset.is_some() || is_gen {
+            return Err(self.syn_at("accessor or generator requires a method body", loc));
+        }
+        if is_async {
+            return Err(self.syn_at("invalid class field", loc));
+        }
+        let init = if self.eat(TokenKind::Assign) { Some(self.assign()?) } else { None };
+        self.semi()?;
+        Ok(ClassElement { key, kind: ClassElementKind::Field(ClassField { init }), is_static })
+    }
+}
+
+// ——————————————————————————————————————————————— helpers ———————————————————————————————————————————————
+
+fn tok_name(k: &TokenKind) -> String {
+    match k {
+        TokenKind::LParen => "(".into(),
+        TokenKind::RParen => ")".into(),
+        TokenKind::LBrace => "{".into(),
+        TokenKind::RBrace => "}".into(),
+        TokenKind::LBracket => "[".into(),
+        TokenKind::RBracket => "]".into(),
+        TokenKind::Semi => ";".into(),
+        TokenKind::Comma => ",".into(),
+        TokenKind::Colon => ":".into(),
+        TokenKind::Dot => ".".into(),
+        TokenKind::Arrow => "=>".into(),
+        TokenKind::Ellipsis => "...".into(),
+        TokenKind::EOF => "end of input".into(),
+        other => format!("{:?}", other),
+    }
+}
+
+/// contextual keywords: reserved in some positions, identifiers in others.
+fn contextual(kw: Keyword) -> Option<&'static str> {
+    Some(match kw {
+        Keyword::Let => "let",
+        Keyword::Static => "static",
+        Keyword::Async => "async",
+        Keyword::Yield => "yield",
+        Keyword::Await => "await",
+        Keyword::Of => "of",
+        Keyword::Get => "get",
+        Keyword::Set => "set",
+        Keyword::Implements => "implements",
+        Keyword::Interface => "interface",
+        Keyword::Package => "package",
+        Keyword::Private => "private",
+        Keyword::Protected => "protected",
+        Keyword::Public => "public",
+        Keyword::Enum => "enum",
+        Keyword::Using => "using",
+        _ => return None,
     })
 }
 
-/// Parse a single block (used by eval()).
-pub fn parse_block(_cx: &mut Context, _src: &str) -> JsResult<Block> {
-    let _ = JsError_unused();
-    Ok(Block { stmts: Vec::new(), loc: crate::ast::Loc::UNKNOWN })
+fn is_strict_reserved(s: &str) -> bool {
+    matches!(s, "implements" | "interface" | "package" | "private" | "protected" | "public" | "enum" | "static" | "yield" | "eval" | "arguments")
 }
 
-#[allow(non_snake_case)]
-fn JsError_unused() {}
+fn decl_kind(k: &TokenKind) -> VarKind {
+    match k {
+        TokenKind::Keyword(Keyword::Var) => VarKind::Var,
+        TokenKind::Keyword(Keyword::Const) => VarKind::Const,
+        _ => VarKind::Let,
+    }
+}
+
+fn is_ident_kind(k: &TokenKind) -> bool {
+    match k {
+        TokenKind::Ident(_) => true,
+        TokenKind::Keyword(kw) => contextual(*kw).is_some(),
+        _ => false,
+    }
+}
+
+fn ident_text(k: &TokenKind) -> Option<String> {
+    match k {
+        TokenKind::Ident(a) => Some(a.as_str().to_string()),
+        TokenKind::Keyword(kw) => contextual(*kw).map(|s| s.to_string()),
+        _ => None,
+    }
+}
+
+fn assign_op_of(k: &TokenKind) -> Option<AssignOp> {
+    match k {
+        TokenKind::Assign => Some(AssignOp::Set),
+        TokenKind::OpAssign(op) => Some(*op),
+        _ => None,
+    }
+}
+
+/// First-token location of an expression (for parent-node Locs).
+fn first_loc(e: &Expr) -> Loc {
+    match e {
+        Expr::Bool(_, l) | Expr::Number(_, l) | Expr::Str(_, l) | Expr::Null(l) | Expr::Ident(_, l) | Expr::This(l) | Expr::Super(l) | Expr::NewTarget(l) => *l,
+        Expr::Array { loc, .. } | Expr::Object { loc, .. } | Expr::Seq(_, loc) | Expr::Unary { loc, .. } | Expr::Update { loc, .. } | Expr::Binary { loc, .. } | Expr::Logical { loc, .. } | Expr::Assign { loc, .. } | Expr::Cond { loc, .. } | Expr::Call { loc, .. } | Expr::New { loc, .. } | Expr::Member { loc, .. } | Expr::Template { loc, .. } | Expr::RegExp { loc, .. } | Expr::Arrow(_, loc) | Expr::Function(_, loc) | Expr::Class(_, loc) | Expr::Yield { loc, .. } | Expr::Await(_, loc) | Expr::ImportCall(_, loc) => *loc,
+    }
+}
+
+fn target_pattern(t: AssignTarget) -> Pattern {
+    match t {
+        AssignTarget::Ident(a, _) => Pattern::Ident(a),
+        AssignTarget::Pattern(p, _) => p,
+        AssignTarget::Member { loc, .. } => {
+            Pattern::Ident(Atom::from(format!("<member {}:{}>", loc.line, loc.col)))
+        }
+    }
+}
+
+fn target_expr(t: &AssignTarget) -> Expr {
+    match t {
+        AssignTarget::Ident(a, l) => Expr::Ident(a.clone(), *l),
+        AssignTarget::Member { obj, prop, computed, optional, loc } => Expr::Member { obj: obj.clone(), prop: prop.clone(), computed: *computed, optional: *optional, loc: *loc },
+        AssignTarget::Pattern(p, l) => pattern_as_expr(p, *l),
+    }
+}
+
+/// Re-materialize a destructuring pattern as an expression (`ObjectPatProp.value`).
+fn pattern_as_expr(p: &Pattern, loc: Loc) -> Expr {
+    match p {
+        Pattern::Ident(a) => Expr::Ident(a.clone(), loc),
+        Pattern::Array { items, rest } => {
+            let mut out: Vec<ArrayItem> = Vec::new();
+            for it in items {
+                match it {
+                    PatternItem::Pat(inner) => out.push(ArrayItem::Expr(pattern_as_expr(inner, loc))),
+                    PatternItem::Default { target, default } => out.push(ArrayItem::Expr(Expr::Assign {
+                        target: Box::new(AssignTarget::Pattern(target.clone(), loc)),
+                        op: AssignOp::Set,
+                        value: Box::new(default.clone()),
+                        loc,
+                    })),
+                    PatternItem::Hole => out.push(ArrayItem::Hole),
+                }
+            }
+            if let Some(r) = rest {
+                out.push(ArrayItem::Spread(pattern_as_expr(r, loc)));
+            }
+            Expr::Array { items: out, loc }
+        }
+        Pattern::Object { props, rest } => {
+            let mut out: Vec<ObjectProp> = Vec::new();
+            for pp in props {
+                match &pp.value {
+                    Some(v) => {
+                        let kind = match &pp.default {
+                            Some(d) => ObjectPropKind::Value(Expr::Assign {
+                                target: Box::new(to_assign_target(v.clone()).unwrap_or(AssignTarget::Ident(Atom::from("_"), loc))),
+                                op: AssignOp::Set,
+                                value: Box::new(d.clone()),
+                                loc,
+                            }),
+                            None => ObjectPropKind::Value(v.clone()),
+                        };
+                        out.push(ObjectProp { key: pp.key.clone(), kind });
+                    }
+                    None => {
+                        if let PropKey::Ident(a) = &pp.key {
+                            let kind = match &pp.default {
+                                Some(d) => ObjectPropKind::Value(Expr::Assign {
+                                    target: Box::new(AssignTarget::Ident(a.clone(), loc)),
+                                    op: AssignOp::Set,
+                                    value: Box::new(d.clone()),
+                                    loc,
+                                }),
+                                None => ObjectPropKind::Shorthand(a.clone()),
+                            };
+                            out.push(ObjectProp { key: pp.key.clone(), kind });
+                        }
+                    }
+                }
+            }
+            if let Some(r) = rest {
+                out.push(ObjectProp { key: PropKey::Ident(Atom::from("__rest")), kind: ObjectPropKind::Spread(pattern_as_expr(r, loc)) });
+            }
+            Expr::Object { props: out, loc }
+        }
+    }
+}
+
+fn param_pattern(t: AssignTarget) -> ParamPattern {
+    match t {
+        AssignTarget::Ident(a, _) => ParamPattern::Ident(a),
+        AssignTarget::Pattern(p, _) => ParamPattern::Destruct(p),
+        AssignTarget::Member { loc, .. } => ParamPattern::Destruct(Pattern::Ident(Atom::from(format!("<member {}:{}>", loc.line, loc.col)))),
+    }
+}
+
+fn head_target(decls: &[VarDeclarator]) -> JsResult<AssignTarget> {
+    match decls.first() {
+        Some(d) if decls.len() == 1 && d.init.is_none() => Ok(d.target.clone()),
+        _ => Err(JsError::syntax("invalid for-in/of head", Loc::UNKNOWN)),
+    }
+}
+
+/// Cover grammar: reinterpret a parsed expression as an assignment target.
+fn to_assign_target(e: Expr) -> JsResult<AssignTarget> {
+    let loc = first_loc(&e);
+    match e {
+        Expr::Ident(a, l) => Ok(AssignTarget::Ident(a, l)),
+        Expr::Member { obj, prop, computed, optional, loc } => Ok(AssignTarget::Member { obj, prop, computed, optional, loc }),
+        Expr::Array { .. } | Expr::Object { .. } => Ok(AssignTarget::Pattern(to_pattern(e)?, loc)),
+        _ => Err(JsError::syntax("invalid assignment target", loc)),
+    }
+}
+
+/// Cover grammar: expression parsed from destructuring source -> Pattern.
+fn to_pattern(e: Expr) -> JsResult<Pattern> {
+    let loc = first_loc(&e);
+    match e {
+        Expr::Ident(a, _) => Ok(Pattern::Ident(a)),
+        Expr::Assign { target, op, value, .. } if op == AssignOp::Set => match *target {
+            AssignTarget::Pattern(p, _) => Ok(p),
+            AssignTarget::Ident(a, _) => Ok(Pattern::Ident(a)),
+            AssignTarget::Member { loc, .. } => Err(JsError::syntax("invalid destructuring target", loc)),
+        },
+        Expr::Array { items, .. } => {
+            let mut out: Vec<PatternItem> = Vec::new();
+            let mut rest = None;
+            for it in items {
+                match it {
+                    ArrayItem::Expr(inner) => out.push(pattern_item(inner)?),
+                    ArrayItem::Spread(inner) => rest = Some(Box::new(to_pattern(inner)?)),
+                    ArrayItem::Hole => out.push(PatternItem::Hole),
+                }
+            }
+            Ok(Pattern::Array { items: out, rest })
+        }
+        Expr::Object { props, .. } => {
+            let mut out: Vec<ObjectPatProp> = Vec::new();
+            let mut rest = None;
+            for pp in props {
+                match pp.kind {
+                    ObjectPropKind::Shorthand(a) => out.push(ObjectPatProp { key: pp.key, value: None, default: None }),
+                    ObjectPropKind::Value(v) => {
+                        match v {
+                            Expr::Assign { target, op, value, .. } if op == AssignOp::Set => {
+                                let t = *target;
+                                match t {
+                                    AssignTarget::Ident(a, _) => out.push(ObjectPatProp { key: pp.key, value: Some(Expr::Ident(a, loc)), default: Some(*value) }),
+                                    AssignTarget::Pattern(inner, _) => {
+                                        let val = pattern_as_expr(&inner, loc);
+                                        out.push(ObjectPatProp { key: pp.key, value: Some(val), default: Some(*value) })
+                                    }
+                                    AssignTarget::Member { .. } => return Err(JsError::syntax("invalid destructuring target", loc)),
+                                }
+                            }
+                            other => out.push(ObjectPatProp { key: pp.key, value: Some(other), default: None }),
+                        }
+                    }
+                    ObjectPropKind::Spread(v) => rest = Some(Box::new(to_pattern(v)?)),
+                    _ => return Err(JsError::syntax("invalid destructuring property", loc)),
+                }
+            }
+            Ok(Pattern::Object { props: out, rest })
+        }
+        _ => Err(JsError::syntax("invalid destructuring target", loc)),
+    }
+}
+
+fn pattern_item(e: Expr) -> JsResult<PatternItem> {
+    match e {
+        Expr::Assign { target, op, value, .. } if op == AssignOp::Set => match *target {
+            AssignTarget::Ident(a, _) => Ok(PatternItem::Default { target: Pattern::Ident(a), default: *value }),
+            AssignTarget::Pattern(p, _) => Ok(PatternItem::Default { target: p, default: *value }),
+            AssignTarget::Member { loc, .. } => Err(JsError::syntax("invalid destructuring target", loc)),
+        },
+        other => Ok(PatternItem::Pat(to_pattern(other)?)),
+    }
+}
+
+fn prologue_strict(b: &Block) -> bool {
+    matches!(b.stmts.first(), Some(Stmt::Expr { expr: Expr::Str(s), .. }) if &**s == "use strict")
+}
+
+fn check_params_strict(params: &[FormalParam], loc: Loc) -> JsResult<()> {
+    let mut seen: Vec<String> = Vec::new();
+    check_bind(params, &mut seen)?;
+    let _ = loc;
+    Ok(())
+}
+
+fn check_arrow_params(params: &[FormalParam], strict: bool, loc: Loc) -> JsResult<()> {
+    if !strict {
+        return Ok(());
+    }
+    check_params_strict(params, loc)
+}
+
+fn check_bind(params: &[FormalParam], seen: &mut Vec<String>) -> JsResult<()> {
+    for p in params {
+        bind_names_pat(&p.pattern, seen)?;
+    }
+    Ok(())
+}
+
+fn bind_names_pat(p: &ParamPattern, seen: &mut Vec<String>) -> JsResult<()> {
+    match p {
+        ParamPattern::Ident(a) => {
+            if seen.iter().any(|s| s == a.as_str()) {
+                return Err(JsError::syntax("duplicate parameter name in strict mode", Loc::UNKNOWN));
+            }
+            seen.push(a.as_str().to_string());
+        }
+        ParamPattern::Destruct(pat) => pat_names(pat, seen),
+    }
+    Ok(())
+}
+
+fn pat_names(p: &Pattern, seen: &mut Vec<String>) {
+    match p {
+        Pattern::Ident(a) => seen.push(a.as_str().to_string()),
+        Pattern::Array { items, rest } => {
+            for it in items {
+                match it {
+                    PatternItem::Pat(inner) => pat_names(inner, seen),
+                    PatternItem::Default { target, .. } => pat_names(target, seen),
+                    PatternItem::Hole => {}
+                }
+            }
+            if let Some(r) = rest {
+                pat_names(r, seen);
+            }
+        }
+        Pattern::Object { props, rest } => {
+            for pp in props {
+                if let Some(v) = &pp.value {
+                    pat_expr_names(v, seen);
+                } else if let PropKey::Ident(a) = &pp.key {
+                    seen.push(a.as_str().to_string());
+                }
+            }
+            if let Some(r) = rest {
+                pat_names(r, seen);
+            }
+        }
+    }
+}
+
+fn pat_expr_names(e: &Expr, seen: &mut Vec<String>) {
+    match e {
+        Expr::Ident(a, _) => seen.push(a.as_str().to_string()),
+        Expr::Array { items, .. } => {
+            for it in items {
+                match it {
+                    ArrayItem::Expr(inner) => pat_expr_names(inner, seen),
+                    ArrayItem::Spread(inner) => pat_expr_names(inner, seen),
+                    ArrayItem::Hole => {}
+                }
+            }
+        }
+        Expr::Object { props, .. } => {
+            for pp in props {
+                match &pp.kind {
+                    ObjectPropKind::Shorthand(a) => seen.push(a.as_str().to_string()),
+                    ObjectPropKind::Value(v) => pat_expr_names(v, seen),
+                    ObjectPropKind::Spread(v) => pat_expr_names(v, seen),
+                    _ => {}
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Function-level binding collection: `var`/using names + hoisted function
+/// decl names (let/const stay block-scoped at runtime).
+fn scope_of(params: &[FormalParam], stmts: &[Stmt], strict: bool, has_with: bool) -> Rc<FunctionScope> {
+    let mut vars: Vec<ScopeVar> = Vec::new();
+    for st in stmts {
+        collect_vars(st, &mut vars);
+    }
+    Rc::new(FunctionScope { vars, is_strict: strict, has_with, param_count: params.len() })
+}
+
+fn collect_vars(st: &Stmt, out: &mut Vec<ScopeVar>) {
+    match st {
+        Stmt::Var { decls, kind, .. } => {
+            if matches!(kind, VarKind::Var | VarKind::Using | VarKind::AwaitUsing) {
+                for d in decls {
+                    for n in crate::runtime::bind_names(&d.target) {
+                        push_var(out, n, *kind);
+                    }
+                }
+            }
+        }
+        Stmt::FunctionDef(f) => {
+            if let Some(n) = &f.name {
+                push_var(out, n.clone(), VarKind::Var);
+            }
+        }
+        Stmt::Block(b) => {
+            for s in &b.stmts {
+                collect_vars(s, out);
+            }
+        }
+        Stmt::If { then, els, .. } => {
+            collect_vars(then, out);
+            if let Some(e) = els {
+                collect_vars(e, out);
+            }
+        }
+        Stmt::While { body, .. } | Stmt::DoWhile { body, .. } | Stmt::Labeled { body, .. } | Stmt::With { body, .. } => collect_vars(body, out),
+        Stmt::For(f) => {
+            if let Some(ForInit::Var { decls, kind }) = &f.init {
+                if matches!(kind, VarKind::Var | VarKind::Using | VarKind::AwaitUsing) {
+                    for d in decls {
+                        for n in crate::runtime::bind_names(&d.target) {
+                            push_var(out, n, *kind);
+                        }
+                    }
+                }
+            }
+            if let Some((_, e)) = &f.enumerate {
+                let _ = e;
+            }
+            collect_vars(&f.body, out);
+        }
+        Stmt::Switch { cases, .. } => {
+            for c in cases {
+                for s in &c.body {
+                    collect_vars(s, out);
+                }
+            }
+        }
+        Stmt::Try { body, catch, finally, .. } => {
+            for s in &body.stmts {
+                collect_vars(s, out);
+            }
+            if let Some(c) = catch {
+                for s in &c.body.stmts {
+                    collect_vars(s, out);
+                }
+            }
+            if let Some(f) = finally {
+                for s in &f.stmts {
+                    collect_vars(s, out);
+                }
+            }
+        }
+        Stmt::Export { decl, .. } => {
+            if let ExportDecl::Var { decls, kind } = decl {
+                if matches!(kind, VarKind::Var) {
+                    for d in decls {
+                        for n in crate::runtime::bind_names(&d.target) {
+                            push_var(out, n, *kind);
+                        }
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn push_var(out: &mut Vec<ScopeVar>, name: Atom, kind: VarKind) {
+    if !out.iter().any(|v| v.name == name) {
+        out.push(ScopeVar { name, kind });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::context::Context;
+
+    fn ok(src: &str) -> Program {
+        let mut cx = Context::new();
+        parse_script(&mut cx, src).unwrap_or_else(|e| panic!("parse failed for {src:?}: {e}"))
+    }
+    fn bad(src: &str) -> JsError {
+        let mut cx = Context::new();
+        match parse_script(&mut cx, src) {
+            Ok(_) => panic!("expected syntax error for {src:?}"),
+            Err(e) => e,
+        }
+    }
+    /// last-statement helper
+    fn last(src: &str) -> Stmt {
+        ok(src).stmts.into_iter().next_back().unwrap()
+    }
+
+    // ——— literals & operators ———
+
+    #[test]
+    fn literals() {
+        assert!(matches!(last("1"), Stmt::Expr { expr: Expr::Number(1.0, _), .. }));
+        assert!(matches!(last("-3"), Stmt::Expr { expr: Expr::Number(-3.0, _), .. }));
+        assert!(matches!(last("0x10"), Stmt::Expr { expr: Expr::Number(n, _), .. } if n == 16.0));
+        assert!(matches!(last("0b101"), Stmt::Expr { expr: Expr::Number(n, _), .. } if n == 5.0));
+        assert!(matches!(last("0o17"), Stmt::Expr { expr: Expr::Number(n, _), .. } if n == 15.0));
+        assert!(matches!(last("1_000"), Stmt::Expr { expr: Expr::Number(n, _), .. } if n == 1000.0));
+        assert!(matches!(last("1.5e3"), Stmt::Expr { expr: Expr::Number(n, _), .. } if n == 1500.0));
+        assert!(matches!(last("true"), Stmt::Expr { expr: Expr::Bool(true, _), .. }));
+        assert!(matches!(last("null"), Stmt::Expr { expr: Expr::Null(_), .. }));
+        assert!(matches!(last("\"hi\""), Stmt::Expr { expr: Expr::Str(s, _), .. } if &*s == "hi"));
+        assert!(matches!(last("'\\x41\\u{42}\\n'"), Stmt::Expr { expr: Expr::Str(s, _), .. } if &*s == "AB\n"));
+    }
+
+    #[test]
+    fn bigint_str_encoding() {
+        assert!(matches!(last("42n"), Stmt::Expr { expr: Expr::Str(s, _), .. } if &*s == "42n"));
+    }
+
+    #[test]
+    fn precedence_and_assoc() {
+        // 1 + 2 * 3 => Add(1, Mul(2,3))
+        let e = match last("1 + 2 * 3") { Stmt::Expr { expr, .. } => expr, _ => panic!() };
+        match e {
+            Expr::Binary { op: BinaryOp::Add, lhs, rhs, .. } => {
+                assert!(matches!(*lhs, Expr::Number(1.0, _)));
+                assert!(matches!(&**rhs, Expr::Binary { op: BinaryOp::Mul, .. }));
+            }
+            _ => panic!(),
+        }
+    }
+
+    #[test]
+    fn pow_right_assoc() {
+        // 2 ** 3 ** 4 => Pow(2, Pow(3,4))
+        match last("2 ** 3 ** 4") {
+            Stmt::Expr { expr: Expr::Binary { op: BinaryOp::Pow, rhs, .. }, .. } => {
+                assert!(matches!(*rhs, Expr::Binary { op: BinaryOp::Pow, .. }));
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn left_assoc_sub_shift() {
+        match last("a - b - c") {
+            Stmt::Expr { expr: Expr::Binary { op: BinaryOp::Sub, lhs, .. }, .. } => {
+                assert!(matches!(*lhs, Expr::Binary { op: BinaryOp::Sub, .. }));
+            }
+            other => panic!("{other:?}"),
+        }
+        match last("a << b >> c") {
+            Stmt::Expr { expr: Expr::Binary { op: BinaryOp::Shr, lhs, .. }, .. } => {
+                assert!(matches!(*lhs, Expr::Binary { op: BinaryOp::Shl, .. }));
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn logical_and_coalesce_chain() {
+        match last("a && b || c") {
+            Stmt::Expr { expr: Expr::Logical { op: LogicalOp::Or, lhs, .. }, .. } => {
+                assert!(matches!(*lhs, Expr::Logical { op: LogicalOp::And, .. }));
+            }
+            other => panic!("{other:?}"),
+        }
+        match last("a ?? b") {
+            Stmt::Expr { expr: Expr::Logical { op: LogicalOp::Coalesce, .. }, .. } => {}
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn ternary_and_comma() {
+        assert!(matches!(last("a ? b : c"), Stmt::Expr { expr: Expr::Cond { .. }, .. }));
+        match last("a, b, c") {
+            Stmt::Expr { expr: Expr::Seq(parts, _), .. } => assert_eq!(parts.len(), 3),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn unary_update() {
+        assert!(matches!(last("typeof x"), Stmt::Expr { expr: Expr::Unary { op: UnaryOp::TypeOf, .. }, .. }));
+        assert!(matches!(last("!x"), Stmt::Expr { expr: Expr::Unary { op: UnaryOp::Not, .. }, .. }));
+        assert!(matches!(last("~x"), Stmt::Expr { expr: Expr::Unary { op: UnaryOp::BNot, .. }, .. }));
+        assert!(matches!(last("void 0"), Stmt::Expr { expr: Expr::Unary { op: UnaryOp::Void, .. }, .. }));
+        assert!(matches!(last("delete o.x"), Stmt::Expr { expr: Expr::Unary { op: UnaryOp::Delete, .. }, .. }));
+        assert!(matches!(last("++x"), Stmt::Expr { expr: Expr::Update { prefix: true, inc: true, .. }, .. }));
+        assert!(matches!(last("x--"), Stmt::Expr { expr: Expr::Update { prefix: false, inc: false, .. }, .. }));
+    }
+
+    #[test]
+    fn all_compound_assigns() {
+        for src in ["a = 1", "a += 1", "a -= 1", "a *= 2", "a /= 2", "a %= 2", "a **= 2", "a <<= 1", "a >>= 1", "a >>>= 1", "a &= 1", "a ^= 1", "a |= 1", "a &&= 1", "a ||= 1", "a ??= 1"] {
+            assert!(matches!(last(src), Stmt::Expr { expr: Expr::Assign { .. }, .. }), "{src}");
+        }
+    }
+
+    #[test]
+    fn member_call_new() {
+        assert!(matches!(last("a.b.c"), Stmt::Expr { expr: Expr::Member { computed: false, .. }, .. }));
+        assert!(matches!(last("a[0][1]"), Stmt::Expr { expr: Expr::Member { computed: true, .. }, .. }));
+        assert!(matches!(last("f(1, 2)"), Stmt::Expr { expr: Expr::Call { .. }, .. }));
+        assert!(matches!(last("new Foo(1)"), Stmt::Expr { expr: Expr::New { .. }, .. }));
+        assert!(matches!(last("new Foo"), Stmt::Expr { expr: Expr::New { args, .. }, .. } if args.is_empty()));
+        assert!(matches!(last("new new Foo()()"), Stmt::Expr { expr: Expr::New { callee, .. }, .. } if matches!(*callee, Expr::New { .. })));
+        assert!(matches!(last("new.target"), Stmt::Expr { expr: Expr::NewTarget(_), .. }));
+        assert!(matches!(last("f(...xs)"), Stmt::Expr { expr: Expr::Call { args, .. }, .. } if matches!(args[0], CallArg::Spread(_))));
+    }
+
+    #[test]
+    fn optional_chaining() {
+        assert!(matches!(last("a?.b"), Stmt::Expr { expr: Expr::Member { optional: true, .. }, .. }));
+        assert!(matches!(last("a?.(1)"), Stmt::Expr { expr: Expr::Call { optional: true, .. }, .. }));
+        assert!(matches!(last("a?.[0]"), Stmt::Expr { expr: Expr::Member { optional: true, computed: true, .. }, .. }));
+        assert!(matches!(last("a?.b.c"), Stmt::Expr { expr: Expr::Member { optional: false, .. }, .. }));
+    }
+
+    #[test]
+    fn objects() {
+        assert!(matches!(last("({})"), Stmt::Expr { expr: Expr::Object { props, .. }, .. } if props.is_empty()));
+        match last("({ a: 1, b, ...c, get x(){ return 1 }, set y(v){}, m(){}, async n(){}, *g(){} })") {
+            Stmt::Expr { expr: Expr::Object { props, .. }, .. } => {
+                assert_eq!(props.len(), 7);
+                assert!(matches!(props[0].kind, ObjectPropKind::Value(_)));
+                assert!(matches!(props[1].kind, ObjectPropKind::Shorthand(_)));
+                assert!(matches!(props[2].kind, ObjectPropKind::Spread(_)));
+                assert!(matches!(props[3].kind, ObjectPropKind::Getter(_)));
+                assert!(matches!(props[4].kind, ObjectPropKind::Setter(_)));
+                assert!(matches!(props[5].kind, ObjectPropKind::Method(_)));
+                assert!(matches!(&props[6].kind, ObjectPropKind::Method(f) if f.is_generator));
+            }
+            other => panic!("{other:?}"),
+        }
+        // computed & numeric & string keys
+        match last("({ [a]: 1, 2: 3, \"k\": 4 })") {
+            Stmt::Expr { expr: Expr::Object { props, .. }, .. } => {
+                assert!(matches!(props[0].key, PropKey::Computed(_)));
+                assert!(matches!(props[1].key, PropKey::Num(n) if n == 2.0));
+                assert!(matches!(&props[2].key, PropKey::Str(s) if &**s == "k"));
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn arrays_with_holes_and_spread() {
+        match last("[1, , 2, ...b]") {
+            Stmt::Expr { expr: Expr::Array { items, .. }, .. } => {
+                assert_eq!(items.len(), 4);
+                assert!(matches!(items[1], ArrayItem::Hole));
+                assert!(matches!(items[3], ArrayItem::Spread(_)));
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    // ——— templates ———
+
+    #[test]
+    fn templates() {
+        match last("`abc`") {
+            Stmt::Expr { expr: Expr::Template { parts, exprs, .. }, .. } => {
+                assert_eq!(parts.len(), 1);
+                assert!(exprs.is_empty());
+            }
+            other => panic!("{other:?}"),
+        }
+        match last("`a${b}c${d + 1}e`") {
+            Stmt::Expr { expr: Expr::Template { parts, exprs, .. }, .. } => {
+                assert_eq!(parts.len(), 3);
+                assert_eq!(exprs.len(), 2);
+            }
+            other => panic!("{other:?}"),
+        }
+        // nested template
+        assert!(matches!(last("`a${`b${c}d`}e`"), Stmt::Expr { expr: Expr::Template { exprs, .. }, .. } if exprs.len() == 1));
+        // tagged
+        match last("tag`x${y}z`") {
+            Stmt::Expr { expr: Expr::Template { tag: Some(t), .. }, .. } => {
+                assert!(matches!(&**t, Expr::Ident(_, _)));
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    // ——— ASI ———
+
+    #[test]
+    fn asi() {
+        assert_eq!(ok("a\nb").stmts.len(), 2);
+        assert_eq!(ok("a\n").stmts.len(), 1);
+        assert_eq!(ok("{ a }").stmts.len(), 1); // block containing a
+        assert_eq!(ok("let x = 1\nlet y = 2").stmts.len(), 2);
+        assert_eq!(ok("return\n5").stmts.len(), 2); // return;  5; (in a fn not tested at top)
+    }
+
+    // ——— statements ———
+
+    #[test]
+    fn control_flow() {
+        assert!(matches!(last("if (a) b; else c;"), Stmt::If { els: Some(_), .. }));
+        assert!(matches!(last("while (a) { b }"), Stmt::While { .. }));
+        assert!(matches!(last("do b; while (a)"), Stmt::DoWhile { .. }));
+        assert!(matches!(last("for (;;) break;"), Stmt::For(..)));
+        assert!(matches!(last("for (var i = 0; i < 2; i++) x;"), Stmt::For(..)));
+        assert!(matches!(last("for (var k in o) x;"), Stmt::For(f) if f.enumerate.is_some() && !f.is_of));
+        assert!(matches!(last("for (const v of a) x;"), Stmt::For(f) if f.enumerate.is_some() && f.is_of));
+        assert!(matches!(last("for (x in o) x;"), Stmt::For(f) if f.enumerate.is_some()));
+        assert!(matches!(last("for ([a, b] of pairs) x;"), Stmt::For(f) if f.enumerate.is_some() && f.is_of));
+        assert!(matches!(last("for await (const x of s) y;"), Stmt::For(f) if f.is_await));
+        assert!(matches!(last("switch (a) { case 1: b; break; default: c; }"), Stmt::Switch { cases, .. } if cases.len() == 2));
+        assert!(matches!(last("try { a } catch { b } finally { c }"), Stmt::Try { catch: Some(_), finally: Some(_), .. }));
+        assert!(matches!(last("try { a } catch (e) { b }"), Stmt::Try { catch: Some(CatchClause { target: Some(_), .. }), finally: None, .. }));
+        assert!(matches!(last("try { a } finally { b }"), Stmt::Try { catch: None, finally: Some(_), .. }));
+        assert!(matches!(last("lbl: for (;;) continue lbl;"), Stmt::Labeled { .. }));
+        assert!(matches!(last("debugger;"), Stmt::Debugger(_)));
+        assert!(matches!(last("throw 1;"), Stmt::Throw { .. }));
+    }
+
+    #[test]
+    fn with_statement() {
+        assert!(matches!(last("with (o) { x }"), Stmt::With { .. }));
+    }
+
+    #[test]
+    fn var_let_const_destructuring() {
+        match last("var [a, , b = 2, ...r] = arr") {
+            Stmt::Var { decls, kind: VarKind::Var, .. } => match &decls[0].target {
+                AssignTarget::Pattern(Pattern::Array { items, rest }, _) => {
+                    assert_eq!(items.len(), 3);
+                    assert!(matches!(items[0], PatternItem::Pat(Pattern::Ident(_))));
+                    assert!(matches!(items[1], PatternItem::Hole));
+                    assert!(matches!(items[2], PatternItem::Default { .. }));
+                    assert!(rest.is_some());
+                }
+                t => panic!("{t:?}"),
+            },
+            other => panic!("{other:?}"),
+        }
+        match last("let { a, b: c = 1, ...rest } = obj") {
+            Stmt::Var { kind: VarKind::Let, .. } => {}
+            other => panic!("{other:?}"),
+        }
+        assert!(matches!(last("const x = 1"), Stmt::Var { kind: VarKind::Const, .. }));
+        assert_eq!(ok("var a, b;").stmts.len(), 1);
+    }
+
+    #[test]
+    fn assignment_destructuring_cover() {
+        assert!(matches!(last("[a, b] = c"), Stmt::Expr { expr: Expr::Assign { .. }, .. }));
+        assert!(matches!(last("({a, b} = c)"), Stmt::Expr { expr: Expr::Assign { .. }, .. }));
+        assert!(matches!(last("a.b = c"), Stmt::Expr { expr: Expr::Assign { target: AssignTarget::Member { .. }, .. }, .. }));
+    }
+
+    #[test]
+    fn functions() {
+        match last("function f(a, b = 1, ...r) { return a; }") {
+            Stmt::FunctionDef(f) => {
+                assert_eq!(f.params.len(), 3);
+                assert_eq!(f.name.map(|n| n.as_str().to_string()), Some("f".into()));
+                assert_eq!(f.scope.param_count, 3);
+                assert!(matches!(f.params[2].pattern, ParamPattern::Ident(_)));
+            }
+            other => panic!("{other:?}"),
+        }
+        assert!(matches!(last("function* g() { yield 1; }"), Stmt::FunctionDef(f) if f.is_generator));
+        assert!(matches!(last("async function h() { await p; }"), Stmt::FunctionDef(f) if f.is_async));
+        assert!(matches!(last("(function () {})"), Stmt::Expr { expr: Expr::Function(..), .. }));
+        assert!(matches!(last("(function* () {})"), Stmt::Expr { expr: Expr::Function(f), .. } if f.is_generator));
+        assert!(matches!(last("(async function () {})"), Stmt::Expr { expr: Expr::Function(f), .. } if f.is_async));
+        assert_eq!(ok("function f() { var x; } function f() { var y; }").stmts.len(), 2);
+    }
+
+    #[test]
+    fn arrow_functions() {
+        assert!(matches!(last("(x => x + 1)"), Stmt::Expr { expr: Expr::Arrow(f), .. } if f.is_arrow && f.is_expr_body));
+        assert!(matches!(last("(x, y => x + y)"), Stmt::Expr { expr: Expr::Arrow(f), .. } if f.params.len() == 2));
+        assert!(matches!(last("(() => {})"), Stmt::Expr { expr: Expr::Arrow(f), .. } if !f.is_expr_body && f.params.is_empty()));
+        assert!(matches!(last("(async x => x)"), Stmt::Expr { expr: Expr::Arrow(f), .. } if f.is_async));
+        assert!(matches!(last("(async (a, b) => a + b)"), Stmt::Expr { expr: Expr::Arrow(f), .. } if f.is_async && f.params.len() == 2));
+        assert!(matches!(last("(({a, b}) => a)"), Stmt::Expr { expr: Expr::Arrow(f), .. } if matches!(f.params[0].pattern, ParamPattern::Destruct(Pattern::Object { .. }))));
+        assert!(matches!(last("(([a, b]) => a)"), Stmt::Expr { expr: Expr::Arrow(f), .. } if matches!(f.params[0].pattern, ParamPattern::Destruct(Pattern::Array { .. }))));
+        assert!(matches!(last("((...r) => r)"), Stmt::Expr { expr: Expr::Arrow(f), .. } if f.params[0].rest));
+        assert!(matches!(last("((a = 1) => a)"), Stmt::Expr { expr: Expr::Arrow(f), .. } if f.params[0].default.is_some()));
+    }
+
+    #[test]
+    fn classes() {
+        match last("class A extends B { constructor(x) { super(x); } m() {} get p() { return 1 } set p(v) {} static s() {} #f = 1; g = 2; static t = 3; [comp]() {} static { let x = 1; } }") {
+            Stmt::ClassDef(c) => {
+                assert_eq!(c.name.map(|n| n.as_str().to_string()), Some("A".into()));
+                assert!(matches!(c.super_class, Some(Expr::Ident(..))));
+                assert_eq!(c.elements.len(), 9);
+                assert!(matches!(c.elements[0].kind, ClassElementKind::Method(_)));
+                assert!(matches!(c.elements[1].kind, ClassElementKind::Method(_)));
+                assert!(matches!(c.elements[2].kind, ClassElementKind::Getter(_)));
+                assert!(matches!(c.elements[3].kind, ClassElementKind::Setter(_)));
+                assert!(matches!(c.elements[4].kind, ClassElementKind::Method(_)) && c.elements[4].is_static);
+                assert!(matches!(c.elements[5].key, PropKey::Private(_)));
+                assert!(matches!(&c.elements[5].kind, ClassElementKind::Field(f) if f.init.is_some()));
+                assert!(matches!(&c.elements[6].kind, ClassElementKind::Field(f) if f.init.is_some()));
+                assert!(matches!(c.elements[7].key, PropKey::Computed(_)));
+                assert!(matches!(c.elements[8].kind, ClassElementKind::StaticInit(_)));
+            }
+            other => panic!("{other:?}"),
+        }
+        assert!(matches!(last("(class {})"), Stmt::Expr { expr: Expr::Class(c), .. } if c.name.is_none()));
+        assert!(matches!(last("class A { async m() {} *gen() {} }"), Stmt::ClassDef(c) if matches!(&c.elements[0].kind, ClassElementKind::Method(f) if f.is_async) && matches!(&c.elements[1].kind, ClassElementKind::Method(f) if f.is_generator)));
+        assert!(matches!(last("class A extends B {}"), Stmt::ClassDef(c) if c.super_class.is_some()));
+        assert!(matches!(last("class A extends (B) {}"), Stmt::ClassDef(c) if c.super_class.is_some()));
+        // private member access + private methods
+        assert!(matches!(last("class A { #m() {} f() { return this.#m; } }"), Stmt::ClassDef(c) if c.elements.len() == 2));
+    }
+
+    #[test]
+    fn modules_import_export() {
+        let p = ok("import a from 'm'; import { x, y as z } from 'm'; import * as ns from 'm'; import 'm';");
+        assert_eq!(p.imports.len(), 4);
+        assert_eq!(p.imports[0].default_local.as_ref().unwrap().as_str(), "a");
+        assert_eq!(p.imports[1].named.len(), 2);
+        assert_eq!(p.imports[1].named[1].1.as_str(), "z");
+        assert_eq!(p.imports[2].namespace_local.as_ref().unwrap().as_str(), "ns");
+        assert_eq!(&*p.imports[3].source, "m");
+        let p = ok("export default 1; export default function f(){}; export default class C {}; export const x = 1; export function g(){}; export class D {}; export { a, b as c }; export * from 'm';");
+        assert_eq!(p.exports.len(), 8);
+        assert!(matches!(p.exports[0], ExportDecl::DefaultExpr(_)));
+        assert!(matches!(p.exports[1], ExportDecl::DefaultFunc(_)));
+        assert!(matches!(p.exports[2], ExportDecl::DefaultClass(_)));
+        assert!(matches!(p.exports[3], ExportDecl::Var { kind: VarKind::Const, .. }));
+        assert!(matches!(p.exports[4], ExportDecl::Func(_)));
+        assert!(matches!(p.exports[5], ExportDecl::Class(_)));
+        assert!(matches!(&p.exports[6], ExportDecl::Named { names } if names.len() == 2));
+        assert!(matches!(&p.exports[7], ExportDecl::All { .. }));
+        // dynamic import is an expression statement
+        assert!(matches!(last("import('m')"), Stmt::Expr { expr: Expr::ImportCall(..), .. }));
+    }
+
+    #[test]
+    fn strict_prologue() {
+        assert!(ok("\"use strict\";").strict);
+        let mut cx = Context::new();
+        let p = parse_script(&mut cx, "function f(){ \"use strict\"; return 1; }").unwrap();
+        match &p.stmts[0] {
+            Stmt::FunctionDef(f) => assert!(f.is_strict),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn scope_collects_vars() {
+        let p = ok("var a; var b = 1; let c; { var d; } function f(){ var inner; }");
+        let names: Vec<String> = p.scope.vars.iter().map(|v| v.name.as_str().to_string()).collect();
+        assert!(names.contains(&"a".to_string()));
+        assert!(names.contains(&"b".to_string()));
+        assert!(!names.contains(&"c".to_string()));
+        assert!(names.contains(&"d".to_string()));
+        assert!(names.contains(&"f".to_string()));
+        assert!(!names.contains(&"inner".to_string()));
+    }
+
+    #[test]
+    fn seq_in_parens_and_in_operator() {
+        assert!(matches!(last("for (var k in o);"), Stmt::For(..)));
+        assert!(matches!(last("a in b"), Stmt::Expr { expr: Expr::Binary { op: BinaryOp::In, .. }, .. }));
+        assert!(matches!(last("a instanceof B"), Stmt::Expr { expr: Expr::Binary { op: BinaryOp::InstanceOf, .. }, .. }));
+        // `a, b` comma
+        match last("(a, b)") {
+            Stmt::Expr { expr: Expr::Seq(..), .. } => {}
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn regex_literals() {
+        assert!(matches!(last("/ab+c/gi"), Stmt::Expr { expr: Expr::RegExp { .. }, .. }));
+        assert!(matches!(last("x = /a\\/b/"), Stmt::Expr { expr: Expr::RegExp { pattern, .. }, .. } if &**pattern == "a\\/b"));
+        assert!(matches!(last("if (1) /re/"), Stmt::If { .. })); // regex is the body
+    }
+
+    #[test]
+    fn expression_positions() {
+        assert!(matches!(last("new Foo().bar()"), Stmt::Expr { expr: Expr::Call { callee, .. }, .. } if matches!(*callee, Expr::Member { .. })));
+        assert!(matches!(last("-x ** 2"), Stmt::Expr { expr: Expr::Unary { .. }, .. })); // unary tighter than **
+        assert!(matches!(last("await p"), Stmt::Expr { expr: Expr::Await(..), .. }));
+        assert!(matches!(last("let await = 1"), Stmt::Var { .. })); // sloppy: await ok as ident
+        assert!(matches!(last("f`tpl`"), Stmt::Expr { expr: Expr::Template { tag: Some(_), .. }, .. }));
+    }
+
+    // ——— syntax errors ———
+
+    #[test]
+    fn syntax_error_cases() {
+        // 1
+        let e = bad("if (");
+        assert!(matches!(e, JsError::Syntax(_, _)));
+        // 2 missing semicolon can't happen via ASI; use real error
+        // 2 unclosed string
+        assert!(matches!(bad("\"abc"), JsError::Syntax(_, _)));
+        // 3 unterminated block comment
+        assert!(matches!(bad("/* abc"), JsError::Syntax(_, _)));
+        // 4 unterminated regex
+        assert!(bad("x = /abc").kind_message().map_or(false, |(k, _)| k == "SyntaxError" || k == "InternalError"));
+        // 5 const without init
+        assert!(matches!(bad("const x;"), JsError::Syntax(_, _)));
+        // 6 missing catch/finally
+        assert!(matches!(bad("try { 1 }"), JsError::Syntax(_, _)));
+        // 7 invalid class name position
+        assert!(matches!(bad("class"), JsError::Syntax(_, _)));
+        // 8 named export invalid form
+        assert!(matches!(bad("export 1;"), JsError::Syntax(_, _)));
+        // 9 function decl missing name
+        assert!(matches!(bad("function () {}"), JsError::Syntax(_, _)));
+        // 10 bad for head
+        assert!(matches!(bad("for (;;"), JsError::Syntax(_, _)));
+        // 11 bad token in expression
+        assert!(matches!(bad("1 + + +"), JsError::Syntax(_, _)));
+        // 12 unterminated template
+        assert!(matches!(bad("`abc${def"), JsError::Syntax(_, _)));
+        // 13 invalid binding
+        assert!(matches!(bad("var = 1;"), JsError::Syntax(_, _)));
+        // 14 with in strict
+        assert!(matches!(bad("\"use strict\"; with (o) {}"), JsError::Syntax(_, _)));
+        // 15 getter with params
+        assert!(matches!(bad("({ get x(a) {} })"), JsError::Syntax(_, _)));
+        // 16 setter zero params
+        assert!(matches!(bad("class A { set x() {} }"), JsError::Syntax(_, _)));
+        // 17 throw newline restriction
+        assert!(matches!(bad("throw\n1;"), JsError::Syntax(_, _)));
+        // 18 reserved as strict binding
+        assert!(matches!(bad("\"use strict\"; var public = 1;"), JsError::Syntax(_, _)));
+        // 19 invalid `new`
+        assert!(matches!(bad("new .foo"), JsError::Syntax(_, _)));
+        // 20 invalid hex escape
+        assert!(matches!(bad("\"\\xZZ\""), JsError::Syntax(_, _)));
+    }
+
+    #[test]
+    fn syntax_error_loc_accurate() {
+        let mut cx = Context::new();
+        let e = parse_script(&mut cx, "let x = 1;\n\n  const ;").unwrap_err();
+        match e {
+            JsError::Syntax(_, loc) => {
+                assert_eq!(loc.line, 3);
+                assert!(loc.col >= 8 && loc.col <= 9);
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn parse_block_api() {
+        let mut cx = Context::new();
+        let b = parse_block(&mut cx, "{ let a = 1; b(); }").unwrap();
+        assert_eq!(b.stmts.len(), 2);
+        let b2 = parse_block(&mut cx, "a; b").unwrap();
+        assert_eq!(b2.stmts.len(), 2);
+    }
+}

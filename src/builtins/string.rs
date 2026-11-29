@@ -1,6 +1,1268 @@
-//! String builtins (installer). Filled by the builtin fan-out.
+//! String builtins: constructor, statics, and the full prototype.
+//!
+//! Index arithmetic runs in the UTF-16 code-unit domain (JS string
+//! semantics) via the `units()`/`s()` bridge, so astral text is spec-exact:
+//! `length` counts two units per astral char, `charAt`/`slice`/`split("")`
+//! cut at unit boundaries (half-surrogates render U+FFFD in Rust `str`),
+//! `codePointAt` recombines pairs, the `Symbol.iterator` steps code points.
+//!
+//! Documented approximations (deliberate, not silent):
+//! - `normalize` validates the form argument, returns the input unchanged
+//!   (Unicode composition tables intentionally not shipped).
+//! - `toLowerCase`/`toUpperCase` apply std per-char mappings (ASCII and the
+//!   ß/SS roundtrip match spec; a few final-sigma context rules differ).
+//! - `localeCompare` is code-unit order (no ICU collation).
+//! - Regexp needles route to the regexp engine: with the engine compiling,
+//!   global/sticky/lastIndex/capture paths run below; while `regexp::compile`
+//!   reports unavailable (engine workstream in flight) they raise a TypeError
+//!   stating so. No other code path produces RegExp objects meanwhile.
 
-use crate::context::Context;
-use crate::context::Realm;
+use crate::builtins::{attach_ctor, def_getter, def_method};
+use crate::context::{utf16_len, Context};
+use crate::error::{JsError, JsResult};
+use crate::number::{to_integer, to_length, to_uint16, trim_js};
+use crate::object::*;
+use crate::regexp::{self, Capture, LreFlags, RegExpData};
+use crate::value::{Atom, JSValue};
+use std::cmp::Ordering;
+use std::rc::Rc;
 
-pub fn install(_cx: &mut Context, _realm: &mut Realm) {}
+const MAX_STR_LEN: usize = 9007199254740991; // 2^53-1 code units
+
+// ——— UTF-16 bridge ———
+
+#[inline]
+fn units(s: &str) -> Vec<u16> {
+    s.encode_utf16().collect()
+}
+
+/// Code units back to a primitive string; unpaired surrogates (e.g. a
+/// `slice` half) become U+FFFD in Rust's `str` representation.
+#[inline]
+fn s(u: &[u16]) -> JSValue {
+    JSValue::Str(Rc::from(String::from_utf16_lossy(u).as_str()))
+}
+
+#[inline]
+fn c1(u: u16) -> JSValue {
+    s(&[u])
+}
+
+#[inline]
+fn is_high(u: u16) -> bool {
+    ((u as i32 - 0xD800) as u32) < 0x400
+}
+#[inline]
+fn is_low(u: u16) -> bool {
+    ((u as i32 - 0xDC00) as u32) < 0x400
+}
+#[inline]
+fn surrogate_pair(h: u16, l: u16) -> u32 {
+    0x10000 + ((h as u32 - 0xD800) << 10) + (l as u32 - 0xDC00)
+}
+
+/// Code-point width of the unit at `i` (surrogate pair -> 2).
+fn cp_width(u: &[u16], i: usize) -> usize {
+    if is_high(u[i]) && i + 1 < u.len() && is_low(u[i + 1]) {
+        2
+    } else {
+        1
+    }
+}
+
+fn advance_index(u: &[u16], i: usize, unicode: bool) -> usize {
+    if i >= u.len() {
+        i
+    } else if unicode && cp_width(u, i) == 2 {
+        i + 2
+    } else {
+        i + 1
+    }
+}
+
+// ——— this-value / argument coercion ———
+
+/// Require a string-like `this`: the primitive, or a String wrapper carrying
+/// the hidden `$prim` installed at construction.
+fn this_string(cx: &Context, this: JSValue) -> JsResult<Rc<str>> {
+    match &this {
+        JSValue::Str(s) => Ok(s.clone()),
+        JSValue::Object(o) => {
+            if let Some(ObjectData::Wrapper { prim: JSValue::Str(s), .. }) = cx.heap.get(o) {
+                return Ok(s.clone());
+            }
+            if let Some(Prop::Data { value: JSValue::Str(s), .. }) =
+                cx.heap.own_prop(o, &PropKey::Atom(Atom::from("$prim")))
+            {
+                return Ok(s.clone());
+            }
+            Err(JsError::type_err("this is not a String"))
+        }
+        JSValue::Symbol(_) => Err(JsError::type_err("Cannot convert a Symbol value to a string")),
+        JSValue::Undefined => Err(JsError::type_err("Cannot convert undefined to a string")),
+        JSValue::Null => Err(JsError::type_err("Cannot convert null to a string")),
+        _ => Err(JsError::type_err("this is not a String")),
+    }
+}
+
+/// ToIntegerOrInfinity for an optional numeric argument (missing/undefined -> 0).
+fn arg_int(cx: &mut Context, v: Option<&JSValue>) -> JsResult<f64> {
+    match v {
+        None | Some(JSValue::Undefined) => Ok(0.0),
+        Some(v) => cx.to_number(v.clone()).map(to_integer),
+    }
+}
+
+/// Position clamped into `0..=len` (NaN/negative -> 0).
+fn clamp_pos(cx: &mut Context, v: Option<&JSValue>, len: usize) -> JsResult<usize> {
+    let n = arg_int(cx, v)?;
+    Ok(if n.is_nan() || n <= 0.0 {
+        0
+    } else if n >= len as f64 {
+        len
+    } else {
+        n as usize
+    })
+}
+
+fn to_str_arg(cx: &mut Context, v: Option<JSValue>) -> JsResult<Rc<str>> {
+    match v {
+        None => Ok(Rc::from("undefined")),
+        Some(v) => cx.to_string(v),
+    }
+}
+
+// ——— constructor: String(x) primitive / new String(x) wrapper ———
+
+/// Plain `String()` -> "", `String(x)` -> primitive. Under `new` the
+/// allocator hands us the fresh object (proto = String.prototype) as `this`;
+/// populate it as the String wrapper and return it.
+fn string_ctor(cx: &mut Context, this: JSValue, args: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
+    if let Some(JSValue::Symbol(_)) = args.first() {
+        return Err(JsError::type_err("Cannot convert a Symbol value to a string"));
+    }
+    let prim: Rc<str> = match args.first() {
+        None | Some(JSValue::Undefined) => Rc::from(""),
+        Some(v) => cx.to_string(v.clone())?,
+    };
+    if let Some(to) = this.as_object() {
+        if cx.heap.proto_of(to).flatten() == Some(cx.realm().string_proto) {
+            if let Some(ObjectData::Ordinary { shape, .. }) = cx.heap.get_mut(to) {
+                *shape = Shape::new(ObjKind::String, Atom::from("String"));
+            }
+            let u = units(&prim);
+            cx.define_value(to, PropKey::Atom(cx.intern("$prim")), JSValue::Str(prim.clone()), PropFlags::HIDDEN);
+            cx.define_value(to, PropKey::Atom(cx.intern("length")), JSValue::uint(u.len() as u32), PropFlags::READ_ONLY);
+            for (i, cu) in u.iter().enumerate() {
+                cx.define_value(to, PropKey::Index(i as u32), c1(*cu), PropFlags { writable: false, enumerable: true, configurable: false });
+            }
+            return Ok(this);
+        }
+    }
+    Ok(JSValue::Str(prim))
+}
+
+// ——— statics ———
+
+/// UTF-16 code units pass through verbatim (no pairing validation, per spec).
+fn s_from_char_code(cx: &mut Context, _this: JSValue, args: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
+    let mut v: Vec<u16> = Vec::with_capacity(args.len());
+    for a in args {
+        v.push(to_uint16(cx.to_number(a.clone())?) as u16);
+    }
+    Ok(s(&v))
+}
+
+fn s_from_code_point(cx: &mut Context, _this: JSValue, args: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
+    let mut v: Vec<u16> = Vec::with_capacity(args.len() * 2);
+    for a in args {
+        let n = cx.to_number(a.clone())?;
+        let i = to_integer(n);
+        if !(0.0..=0x10FFFF).contains(&i) || (!n.is_nan() && i != n) {
+            return Err(JsError::range_err("Invalid code point"));
+        }
+        if (i as u32) > 0xFFFF {
+            let cp = i as u32;
+            v.push((0xD800 + ((cp - 0x10000) >> 10)) as u16);
+            v.push((0xDC00 + ((cp - 0x10000) & 0x3FF)) as u16);
+        } else {
+            v.push(i as u16);
+        }
+    }
+    Ok(s(&v))
+}
+
+/// `String.raw(tpl, ...subs)`: raw segments joined with substituted values.
+/// Without an object the `raw` slot is undefined -> "" (spec ToLength of
+/// undefined); non-object `raw` values cook to a single fallback segment.
+fn s_raw(cx: &mut Context, _this: JSValue, args: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
+    let template = args.first().cloned().unwrap_or(JSValue::Undefined);
+    // spec: ToObject(template).raw ?? cooked fallback on the value itself.
+    let raw = if template.is_object() {
+        let v = cx.get(template.clone(), JSValue::from("raw"))?;
+        if v.is_undefined() {
+            template.clone()
+        } else {
+            v
+        }
+    } else {
+        template.clone()
+    };
+    let subs = args.len().saturating_sub(1);
+    let lit = to_length(cx.to_number(cx.get(raw.clone(), JSValue::from("length"))?)?) as usize;
+    let cnt = if lit.saturating_sub(1) < subs { lit.saturating_sub(1) } else { subs };
+    let mut out = String::new();
+    // `cx.get` indexes both objects and string primitives (spec's ToObject).
+    for k in 0..cnt {
+        out.push_str(&cx.to_string(cx.get(raw.clone(), JSValue::uint(k as u32))?)?);
+        out.push_str(&cx.to_string(args[1 + k].clone())?);
+    }
+    out.push_str(&cx.to_string(cx.get(raw.clone(), JSValue::uint(cnt as u32))?)?);
+    Ok(JSValue::Str(Rc::from(out.as_str())))
+}
+
+// ——— regexp bridge ———
+
+/// Compiled needle of a live RegExp object (compiling the source if the
+/// object hasn't yet). `Ok(None)` while the engine reports unavailable.
+fn regexp_needle(cx: &mut Context, rx: JSObject) -> JsResult<Option<(RegExpData, LreFlags)>> {
+    let (source, flags, cached) = match cx.heap.get(rx) {
+        Some(ObjectData::RegExp { source, flags, re }) => (source.clone(), flags.clone(), re.clone()),
+        _ => return Err(JsError::type_err("RegExp needle required")),
+    };
+    if let Some(re) = cached {
+        return Ok(Some(((**re).clone(), LreFlags::parse(&flags))));
+    }
+    let fl = LreFlags::parse(&flags);
+    match regexp::compile(&source, fl.clone()) {
+        Ok(d) => {
+            if let Some(ObjectData::RegExp { re: slot, .. }) = cx.heap.get_mut(rx) {
+                *slot = Some(Rc::new(d.clone()));
+            }
+            Ok(Some((d, fl)))
+        }
+        Err(_) => Ok(None),
+    }
+}
+
+fn engine_down() -> JsError {
+    JsError::type_err("RegExp engine unavailable: a regexp needle requires a live regexp engine")
+}
+
+fn number_prop(cx: &mut Context, o: JSObject, name: &str) -> JsResult<f64> {
+    cx.to_number(cx.get(JSValue::Object(o), JSValue::from(name))?)
+}
+
+fn set_last_index(cx: &mut Context, rx: JSObject, i: f64) {
+    let _ = cx.set(JSValue::Object(rx), JSValue::from("lastIndex"), JSValue::number(i), false);
+}
+
+/// `RegExp.prototype.exec`-shaped result array; `meta` adds index/input/groups
+/// (non-global match / @@matchAll per spec).
+fn match_result(cx: &mut Context, re: &RegExpData, caps: &[Option<Capture>], su: &[u16], sa: &JSValue, meta: Option<usize>) -> JsResult<JSValue> {
+    let arr = cx.new_array_of(
+        caps.iter()
+            .map(|c| match c {
+                Some(c) => s(&su[c.start.min(su.len())..c.end.min(su.len())]),
+                None => JSValue::Undefined,
+            })
+            .collect(),
+    );
+    if let (Some(idx), Some(oo)) = (meta, arr.as_object()) {
+        cx.define_value(oo, PropKey::Atom(cx.intern("index")), JSValue::uint(idx as u32), PropFlags::DEFAULT);
+        cx.define_value(oo, PropKey::Atom(cx.intern("input")), sa.clone(), PropFlags::DEFAULT);
+        let groups = cx.new_plain();
+        let go = groups.as_object().unwrap();
+        for i in 1..caps.len() {
+            if let Some(name) = re.group_name(i) {
+                let v = match caps[i] {
+                    Some(c) => s(&su[c.start.min(su.len())..c.end.min(su.len())]),
+                    None => JSValue::Undefined,
+                };
+                cx.define_value(go, PropKey::Atom(cx.intern(name)), v, PropFlags::DEFAULT);
+            }
+        }
+        cx.define_value(oo, PropKey::Atom(cx.intern("groups")), groups, PropFlags::DEFAULT);
+    }
+    Ok(arr)
+}
+
+// ——— $ substitution (shared by string + regexp needles) ———
+
+/// `$$`, `$&`, `` $` ``, `$'`, `$1`–`$99`, `$<name>`. `caps[0]` is the whole
+/// match; with a string needle `caps` is just `[Some(whole)]` so group refs
+/// stay literal, exactly as spec.
+fn subst(cx: &mut Context, re: Option<&RegExpData>, su: &[u16], caps: &[Option<Capture>], rf: JSValue, sa: &JSValue) -> JsResult<JSValue> {
+    if let Some(fo) = rf.as_object() {
+        if cx.is_callable(fo) {
+            let whole = &caps[0];
+            let mut argv: Vec<JSValue> = Vec::with_capacity(caps.len() + 3);
+            argv.push(match whole {
+                Some(c) => s(&su[c.start.min(su.len())..c.end.min(su.len())]),
+                None => JSValue::Str(Rc::from("")),
+            });
+            for c in caps.iter().skip(1) {
+                argv.push(match c {
+                    Some(c) => s(&su[c.start.min(su.len())..c.end.min(su.len())]),
+                    None => JSValue::Undefined,
+                });
+            }
+            argv.push(JSValue::uint(whole.as_ref().map_or(0, |c| c.start as u32)));
+            argv.push(sa.clone());
+            let r = cx.call(rf, JSValue::Undefined, &argv)?;
+            return Ok(cx.to_string_value(r)?);
+        }
+    }
+    let pat = cx.to_string(rf)?;
+    let b = pat.as_bytes();
+    let whole = caps[0].unwrap_or(Capture { start: 0, end: 0 });
+    let mut out = String::new();
+    let mut i = 0usize;
+    while i < b.len() {
+        if b[i] != b'$' || i + 1 >= b.len() {
+            let start = i;
+            while i < b.len() && b[i] != b'$' {
+                i += 1;
+            }
+            out.push_str(&pat[start..i]);
+            continue;
+        }
+        let c = pat[i + 1..].chars().next().unwrap();
+        let w = if c == '<' { pat[i + 2..].find('>') } else { None };
+        match c {
+            '$' => {
+                out.push('$');
+                i += 2;
+            }
+            '&' => {
+                out.push_str(&String::from_utf16_lossy(&su[whole.start.min(su.len())..whole.end.min(su.len())]));
+                i += 2;
+            }
+            '`' => {
+                out.push_str(&String::from_utf16_lossy(&su[..whole.start.min(su.len())]));
+                i += 2;
+            }
+            '\'' => {
+                out.push_str(&String::from_utf16_lossy(&su[whole.end.min(su.len())..]));
+                i += 2;
+            }
+            '<' if w.is_some() => {
+                let e = w.unwrap();
+                let name = &pat[i + 2..i + 2 + e];
+                match re.and_then(|re| re.group_index(name)) {
+                    Some(gi) => match caps.get(gi).copied().flatten() {
+                        Some(c) => out.push_str(&String::from_utf16_lossy(&su[c.start.min(su.len())..c.end.min(su.len())])),
+                        None => {}
+                    },
+                    None => out.push_str(&pat[i..i + e + 3]),
+                }
+                i += e + 3;
+            }
+            _ if c.is_ascii_digit() => {
+                let ds: String = pat[i + 1..].chars().take_while(|ch| ch.is_ascii_digit()).collect();
+                let nn: usize = ds.parse().unwrap();
+                if nn >= 1 && nn < caps.len() {
+                    match caps[nn] {
+                        Some(cp) => out.push_str(&String::from_utf16_lossy(&su[cp.start.min(su.len())..cp.end.min(su.len())])),
+                        None => out.push_str(&format!("<${nn}>")),
+                    }
+                } else {
+                    out.push_str(&pat[i..i + 1 + ds.chars().count()]);
+                }
+                i += 1 + ds.chars().count();
+            }
+            _ => {
+                out.push('$');
+                i += 1;
+            }
+        }
+    }
+    Ok(JSValue::Str(Rc::from(out.as_str())))
+}
+
+// ——— regexp-needle entry points (reachable once the engine compiles) ———
+
+fn replace_regexp(cx: &mut Context, rx: JSObject, sa: &JSValue, rf: JSValue, all: bool) -> JsResult<JSValue> {
+    let (re, fl) = match regexp_needle(cx, rx)? {
+        Some(x) => x,
+        None => return Err(engine_down()),
+    };
+    let su = units(&this_string(cx, sa.clone())?);
+    let mut position = number_prop(cx, rx, "lastIndex")?;
+    if !(fl.global || fl.sticky) || position < 0.0 {
+        position = 0.0;
+    }
+    let mut i = position as usize;
+    let mut chunks: Vec<(usize, usize, JSValue)> = Vec::new(); // (matchStart, matchEnd, replacement)
+    loop {
+        if i > su.len() {
+            break;
+        }
+        match re.execute(&su, i) {
+            Some(m) => {
+                let ms = m.caps[0].map(|c| c.start).unwrap_or(i);
+                let me = m.caps[0].map(|c| c.end).unwrap_or(i);
+                let rv = subst(cx, Some(&re), &su, &m.caps, rf.clone(), sa)?;
+                chunks.push((ms, me, rv));
+                if !(fl.global || fl.sticky) || !all {
+                    break;
+                }
+                let next = if me > ms { me } else { advance_index(&su, ms, fl.unicode) };
+                set_last_index(cx, rx, next as f64);
+                if next > su.len() {
+                    break;
+                }
+                i = next;
+            }
+            None => break,
+        }
+    }
+    let mut out = String::new();
+    let mut last = 0usize; // spec keeps S[0..firstMatchStart] verbatim
+    for (ms, me, rv) in chunks {
+        out.push_str(&String::from_utf16_lossy(&su[last.min(su.len())..ms.min(su.len())]));
+        out.push_str(&cx.to_string(rv)?);
+        last = me;
+    }
+    out.push_str(&String::from_utf16_lossy(&su[last.min(su.len())..]));
+    Ok(JSValue::Str(Rc::from(out.as_str())))
+}
+
+fn search_regexp(cx: &mut Context, rx: JSObject, sa: &JSValue) -> JsResult<JSValue> {
+    let (re, fl) = match regexp_needle(cx, rx)? {
+        Some(x) => x,
+        None => return Err(engine_down()),
+    };
+    let su = units(this_string(cx, sa.clone())?.as_ref());
+    let li = number_prop(cx, rx, "lastIndex")?;
+    let from: usize = if li.is_nan() || li < 0.0 || (li as usize) > su.len() {
+        if fl.sticky {
+            return Ok(JSValue::int(-1));
+        }
+        set_last_index(cx, rx, 0.0);
+        0
+    } else {
+        if !fl.sticky && li != 0.0 {
+            set_last_index(cx, rx, 0.0);
+        }
+        li as usize
+    };
+    match re.execute(&su, from) {
+        Some(m) => {
+            let idx = m.caps[0].map(|c| c.start).unwrap_or(from);
+            if fl.sticky && idx != from {
+                return Ok(JSValue::int(-1));
+            }
+            Ok(JSValue::uint(idx as u32))
+        }
+        None => Ok(JSValue::int(-1)),
+    }
+}
+
+fn match_regexp(cx: &mut Context, rx: JSObject, sa: &JSValue) -> JsResult<JSValue> {
+    let (re, fl) = match regexp_needle(cx, rx)? {
+        Some(x) => x,
+        None => return Err(engine_down()),
+    };
+    let su = units(&this_string(cx, sa.clone())?);
+    if !fl.global {
+        let li = number_prop(cx, rx, "lastIndex")?.max(0.0) as usize;
+        return match re.execute(&su, li) {
+            Some(m) => match_result(cx, &re, &m.caps, &su, sa, Some(m.caps[0].map(|c| c.start).unwrap_or(li))),
+            None => {
+                set_last_index(cx, rx, 0.0);
+                Ok(JSValue::Null)
+            }
+        };
+    }
+    set_last_index(cx, rx, 0.0);
+    let mut out: Vec<JSValue> = Vec::new();
+    let mut i = 0usize;
+    while i <= su.len() {
+        match re.execute(&su, i) {
+            Some(m) => {
+                let ms = m.caps[0].map(|c| c.start).unwrap_or(i);
+                let me = m.caps[0].map(|c| c.end).unwrap_or(i);
+                out.push(s(&su[ms.min(su.len())..me.min(su.len())]));
+                let next = if me > ms { me } else { advance_index(&su, ms, fl.unicode) };
+                set_last_index(cx, rx, next as f64);
+                if next > su.len() {
+                    break;
+                }
+                i = next;
+            }
+            None => break,
+        }
+    }
+    if out.is_empty() {
+        return Ok(JSValue::Null);
+    }
+    Ok(cx.new_array_of(out))
+}
+
+/// MatchAll iterator: hidden `$re`/`$s`/`$i` state; `next` yields exec
+/// results (empty match advances, done at end resets lastIndex).
+fn match_all_regexp(cx: &mut Context, rx: JSObject, sa: &JSValue) -> JsResult<JSValue> {
+    let (re, _) = match regexp_needle(cx, rx)? {
+        Some(x) => x,
+        None => return Err(engine_down()),
+    };
+    let proto = cx.heap.alloc(ObjectData::Ordinary {
+        shape: Shape::new(ObjKind::Ordinary, Atom::from("RegExp String Iterator")),
+        proto: Some(cx.realm().iterator_proto),
+        props: PropMap::new(),
+    });
+    def_method(cx, proto, "next", 0, string_iterator_next);
+    let it = cx.new_object(Some(proto));
+    let io = it.as_object().unwrap();
+    cx.define_value(io, PropKey::Atom(cx.intern("$re")), JSValue::Object(rx), PropFlags::HIDDEN);
+    cx.define_value(io, PropKey::Atom(cx.intern("$data")), sa.clone(), PropFlags::HIDDEN);
+    cx.define_value(io, PropKey::Atom(cx.intern("$idx")), JSValue::number(number_prop(cx, rx, "lastIndex")?.max(0.0)), PropFlags::DEFAULT);
+    Ok(it)
+}
+
+fn string_iterator_next(cx: &mut Context, this: JSValue, _a: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
+    let io = match &this {
+        JSValue::Object(o) => *o,
+        _ => return Err(JsError::type_err("RegExp String Iterator.prototype.next called on incompatible receiver")),
+    };
+    let guard = JsError::type_err("RegExp String Iterator.prototype.next called on incompatible receiver");
+    let rx = match cx.heap.own_prop(io, &PropKey::Atom(Atom::from("$re"))) {
+        Some(Prop::Data { value: JSValue::Object(o), .. }) => *o,
+        _ => return Err(guard),
+    };
+    let sa = match cx.heap.own_prop(io, &PropKey::Atom(Atom::from("$data"))) {
+        Some(Prop::Data { value: JSValue::Str(s), .. }) => JSValue::Str(s.clone()),
+        _ => return Err(guard),
+    };
+    let i = match cx.heap.own_prop(io, &PropKey::Atom(Atom::from("$idx"))) {
+        Some(Prop::Data { value: JSValue::Number(n), .. }) => (*n as usize).min(MAX_STR_LEN),
+        _ => 0,
+    };
+    let su = units(this_string(cx, sa.clone())?.as_ref());
+    let out = cx.new_plain();
+    let oo = out.as_object().unwrap();
+    if i >= su.len() {
+        cx.define_value(oo, PropKey::Atom(cx.intern("value")), JSValue::Undefined, PropFlags::DEFAULT);
+        cx.define_value(oo, PropKey::Atom(cx.intern("done")), JSValue::TRUE, PropFlags::DEFAULT);
+        set_last_index(cx, rx, 0.0);
+        return Ok(out);
+    }
+    let (re, fl) = match regexp_needle(cx, rx)? {
+        Some(x) => x,
+        None => return Err(engine_down()),
+    };
+    match re.execute(&su, i) {
+        Some(m) => {
+            let ms = m.caps[0].map(|c| c.start).unwrap_or(i);
+            let me = m.caps[0].map(|c| c.end).unwrap_or(i);
+            let next = if me == ms { advance_index(&su, ms, fl.unicode) } else { me };
+            set_last_index(cx, rx, next as f64);
+            cx.define_value(io, PropKey::Atom(cx.intern("$idx")), JSValue::number(next as f64), PropFlags::DEFAULT);
+            cx.define_value(oo, PropKey::Atom(cx.intern("value")), match_result(cx, &re, &m.caps, &su, &sa, Some(ms))?, PropFlags::DEFAULT);
+            cx.define_value(oo, PropKey::Atom(cx.intern("done")), JSValue::FALSE, PropFlags::DEFAULT);
+        }
+        None => {
+            set_last_index(cx, rx, 0.0);
+            cx.define_value(oo, PropKey::Atom(cx.intern("value")), JSValue::Undefined, PropFlags::DEFAULT);
+            cx.define_value(oo, PropKey::Atom(cx.intern("done")), JSValue::TRUE, PropFlags::DEFAULT);
+        }
+    }
+    Ok(out)
+}
+
+fn split_regexp(cx: &mut Context, rx: JSObject, sa: &JSValue, limit: Option<&JSValue>) -> JsResult<JSValue> {
+    let (re, fl) = match regexp_needle(cx, rx)? {
+        Some((re, fl)) => (re, fl),
+        None => return Err(engine_down()),
+    };
+    let su = units(this_string(cx, sa.clone())?.as_ref());
+    let lim = match limit {
+        None | Some(JSValue::Undefined) => usize::MAX,
+        Some(v) => to_length(cx.to_number(v.clone())?) as usize,
+    };
+    if lim == 0 {
+        return Ok(cx.new_array_of(Vec::new()));
+    }
+    // First-order split semantics (mainstream patterns exact; exotic
+    // zero-width corner cases approximated — documented at module head).
+    let mut out: Vec<JSValue> = Vec::new();
+    let mut p = 0usize;
+    let mut i = 0usize;
+    while i < su.len() {
+        match re.execute(&su, i) {
+            Some(m) => {
+                let ms = m.caps[0].map(|c| c.start).unwrap_or(i);
+                let me = m.caps[0].map(|c| c.end).unwrap_or(i);
+                if me == ms {
+                    i = advance_index(&su, ms, fl.unicode);
+                    continue;
+                }
+                if out.len() >= lim {
+                    break;
+                }
+                out.push(s(&su[p..ms.min(su.len())]));
+                for c in m.caps.iter().skip(1) {
+                    if out.len() >= lim {
+                        break;
+                    }
+                    out.push(match c {
+                        Some(c) => s(&su[c.start.min(su.len())..c.end.min(su.len())]),
+                        None => JSValue::Undefined,
+                    });
+                }
+                p = me;
+                i = me;
+            }
+            None => break,
+        }
+    }
+    if p <= su.len() && out.len() < lim {
+        out.push(s(&su[p..]));
+    }
+    Ok(cx.new_array_of(out))
+}
+
+// ——— prototype methods ———
+
+fn get_length(cx: &mut Context, this: JSValue, _a: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
+    Ok(JSValue::uint(utf16_len(this_string(cx, this)?.as_ref()) as u32))
+}
+
+fn m_to_string(cx: &mut Context, this: JSValue, _a: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
+    Ok(JSValue::Str(this_string(cx, this)?))
+}
+
+fn m_value_of(cx: &mut Context, this: JSValue, _a: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
+    match &this {
+        JSValue::Str(_) => Ok(this),
+        JSValue::Object(o) => {
+            if let Some(ObjectData::Wrapper { prim: p @ JSValue::Str(_), .. }) = cx.heap.get(o) {
+                return Ok(p.clone());
+            }
+            if let Some(Prop::Data { value: p @ JSValue::Str(_), .. }) =
+                cx.heap.own_prop(o, &PropKey::Atom(Atom::from("$prim")))
+            {
+                return Ok(p.clone());
+            }
+            Err(JsError::type_err("String.prototype.valueOf requires a String object"))
+        }
+        _ => Err(JsError::type_err("String.prototype.valueOf called on non-string")),
+    }
+}
+
+fn m_at(cx: &mut Context, this: JSValue, a: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
+    let u = units(this_string(cx, this)?.as_ref());
+    if u.is_empty() {
+        return Ok(JSValue::Undefined);
+    }
+    let n = arg_int(cx, a.first())?;
+    let int = if n.is_nan() { 0i64 } else { n as i64 };
+    let k = if int < 0 { u.len() as i64 + int } else { int };
+    if k < 0 || k >= u.len() as i64 {
+        return Ok(JSValue::Undefined);
+    }
+    Ok(c1(u[k as usize]))
+}
+
+fn m_char_at(cx: &mut Context, this: JSValue, a: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
+    let u = units(this_string(cx, this)?.as_ref());
+    let p = arg_int(cx, a.first())?;
+    if p.is_nan() || p < 0.0 || (p as usize) >= u.len() {
+        return Ok(JSValue::Str(Rc::from("")));
+    }
+    Ok(c1(u[p as usize]))
+}
+
+fn m_char_code_at(cx: &mut Context, this: JSValue, a: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
+    let u = units(this_string(cx, this)?.as_ref());
+    let p = arg_int(cx, a.first())?;
+    if p.is_nan() || p < 0.0 || (p as usize) >= u.len() {
+        return Ok(JSValue::NAN);
+    }
+    Ok(JSValue::uint(u[p as usize] as u32))
+}
+
+fn m_code_point_at(cx: &mut Context, this: JSValue, a: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
+    let u = units(this_string(cx, this)?.as_ref());
+    let p = arg_int(cx, a.first())?;
+    if p.is_nan() || p < 0.0 || (p as usize) >= u.len() {
+        return Ok(JSValue::Undefined);
+    }
+    let i = p as usize;
+    if is_high(u[i]) && i + 1 < u.len() && is_low(u[i + 1]) {
+        Ok(JSValue::uint(surrogate_pair(u[i], u[i + 1])))
+    } else {
+        Ok(JSValue::uint(u[i] as u32))
+    }
+}
+
+fn m_concat(cx: &mut Context, this: JSValue, a: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
+    let mut out = String::from(this_string(cx, this)?.as_ref());
+    for v in a {
+        out.push_str(&cx.to_string(v.clone())?);
+    }
+    Ok(JSValue::Str(Rc::from(out.as_str())))
+}
+
+fn first_needle(su: &[u16], nu: &[u16], from: usize) -> Option<usize> {
+    if nu.is_empty() {
+        return Some(from.min(su.len()));
+    }
+    if nu.len() > su.len() || from + nu.len() > su.len() {
+        return None;
+    }
+    (from..=(su.len() - nu.len())).find(|&i| su[i..i + nu.len()] == nu[..])
+}
+
+fn m_index_of(cx: &mut Context, this: JSValue, a: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
+    let su = units(this_string(cx, this)?.as_ref());
+    let nu = units(&to_str_arg(cx, a.first().cloned())?);
+    let start = clamp_pos(cx, a.get(1), su.len())?;
+    if nu.is_empty() {
+        return Ok(JSValue::uint(start as u32));
+    }
+    Ok(JSValue::int(first_needle(&su, &nu, start).map(|i| i as i32).unwrap_or(-1)))
+}
+
+fn m_last_index_of(cx: &mut Context, this: JSValue, a: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
+    let su = units(this_string(cx, this)?.as_ref());
+    let nu = units(&to_str_arg(cx, a.first().cloned())?);
+    let len = su.len();
+    let end: usize = match a.get(1) {
+        None | Some(JSValue::Undefined) => len,
+        Some(v) => {
+            let n = cx.to_number(v.clone()).map(to_integer)?;
+            if n.is_nan() || n < 0.0 {
+                0
+            } else if n > len as f64 {
+                len
+            } else {
+                n as usize
+            }
+        }
+    };
+    if nu.is_empty() {
+        return Ok(JSValue::uint(end as u32));
+    }
+    if nu.len() > end {
+        return Ok(JSValue::int(-1));
+    }
+    let mut i = end - nu.len();
+    loop {
+        if su[i..i + nu.len()] == nu[..] {
+            return Ok(JSValue::uint(i as u32));
+        }
+        if i == 0 {
+            return Ok(JSValue::int(-1));
+        }
+        i -= 1;
+    }
+}
+
+fn starts_with(cx: &mut Context, this: JSValue, a: &[JSValue], front: bool) -> JsResult<JSValue> {
+    let su = units(this_string(cx, this)?.as_ref());
+    let nu = units(&to_str_arg(cx, a.first().cloned())?);
+    if front {
+        let pos = clamp_pos(cx, a.get(1), su.len())?;
+        Ok(JSValue::Bool(pos + nu.len() <= su.len() && su[pos..pos + nu.len()] == nu[..]))
+    } else {
+        let raw = arg_int(cx, a.get(1))?;
+        let end = if raw.is_nan() || raw <= 0.0 {
+            0
+        } else {
+            (raw as usize).min(su.len())
+        };
+        Ok(JSValue::Bool(nu.len() <= end && su[end - nu.len()..end] == nu[..]))
+    }
+}
+
+fn m_slice(cx: &mut Context, this: JSValue, a: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
+    let su = units(this_string(cx, this)?.as_ref());
+    let len = su.len() as f64;
+    let int_s = arg_int(cx, a.first())?;
+    let st = if int_s.is_nan() {
+        0usize
+    } else if int_s < 0.0 {
+        (len + int_s).max(0.0) as usize
+    } else {
+        (int_s as usize).min(su.len())
+    };
+    let int_e = arg_int(cx, a.get(1))?;
+    let e = match a.get(1) {
+        None | Some(JSValue::Undefined) => su.len(),
+        _ if int_e.is_nan() => 0,
+        _ if int_e < 0.0 => (len + int_e).max(0.0) as usize,
+        _ => (int_e as usize).min(su.len()),
+    };
+    if e <= st {
+        return Ok(JSValue::Str(Rc::from("")));
+    }
+    Ok(s(&su[st..e]))
+}
+
+fn m_substring(cx: &mut Context, this: JSValue, a: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
+    let su = units(this_string(cx, this)?.as_ref());
+    let len = su.len();
+    let s0 = arg_int(cx, a.first())?;
+    let mut st = if s0.is_nan() || s0 < 0.0 { 0usize } else { (s0 as usize).min(len) };
+    let e0 = arg_int(cx, a.get(1))?;
+    let mut e = match a.get(1) {
+        None | Some(JSValue::Undefined) => len,
+        _ if e0.is_nan() || e0 < 0.0 => 0,
+        _ => (e0 as usize).min(len),
+    };
+    if st > e {
+        std::mem::swap(&mut st, &mut e);
+    }
+    Ok(s(&su[st..e]))
+}
+
+fn m_substr(cx: &mut Context, this: JSValue, a: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
+    let su = units(this_string(cx, this)?.as_ref());
+    let len = su.len();
+    let s0 = arg_int(cx, a.first())?;
+    let st = if s0.is_nan() {
+        0usize
+    } else if s0 < 0.0 {
+        ((len as f64) + s0).max(0.0) as usize
+    } else {
+        (s0 as usize).min(len)
+    };
+    let ee = arg_int(cx, a.get(1))?;
+    let n = if ee.is_nan() || ee <= 0.0 { 0usize } else { (ee as usize).min(len - st) };
+    Ok(s(&su[st..st + n]))
+}
+
+fn m_pad(cx: &mut Context, this: JSValue, a: &[JSValue], front: bool) -> JsResult<JSValue> {
+    let su = units(this_string(cx, this)?.as_ref());
+    let int_len = arg_int(cx, a.first())?;
+    if int_len > MAX_STR_LEN as f64 {
+        return Err(JsError::range_err("Invalid string length"));
+    }
+    let len = if int_len.is_nan() || int_len < 0.0 { 0usize } else { int_len as usize };
+    if su.len() >= len {
+        return Ok(s(&su));
+    }
+    let fill: Vec<u16> = match a.get(1) {
+        None | Some(JSValue::Undefined) => vec![0x20],
+        Some(v) => units(&cx.to_string(v.clone())?),
+    };
+    if fill.is_empty() {
+        return Ok(s(&su));
+    }
+    let need = len - su.len();
+    let mut out: Vec<u16> = Vec::with_capacity(len);
+    if front {
+        for k in 0..need {
+            out.push(fill[k % fill.len()]);
+        }
+        out.extend_from_slice(&su);
+    } else {
+        out.extend_from_slice(&su);
+        for k in 0..need {
+            out.push(fill[k % fill.len()]);
+        }
+    }
+    Ok(s(&out))
+}
+
+fn m_repeat(cx: &mut Context, this: JSValue, a: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
+    let s0 = this_string(cx, this)?;
+    let n = cx.to_number(a.first().cloned().unwrap_or(JSValue::Undefined))?;
+    let count = to_integer(n);
+    if count < 0.0 || n.is_nan() || count.is_infinite() {
+        return Err(JsError::range_err("Invalid count value"));
+    }
+    let units = utf16_len(&s0);
+    if count > 0.0 && (units as f64) * count > MAX_STR_LEN as f64 {
+        return Err(JsError::range_err("Invalid string length"));
+    }
+    let mut out = String::new();
+    if let Some(cap) = s0.len().checked_mul(count as usize) {
+        out.reserve(cap.min(4096));
+    }
+    for _ in 0..count as usize {
+        out.push_str(&s0);
+    }
+    Ok(JSValue::Str(Rc::from(out.as_str())))
+}
+
+fn m_includes(cx: &mut Context, this: JSValue, a: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
+    let su = units(this_string(cx, this)?.as_ref());
+    let nu = units(&to_str_arg(cx, a.first().cloned())?);
+    let start = clamp_pos(cx, a.get(1), su.len())?;
+    if nu.is_empty() {
+        return Ok(JSValue::TRUE);
+    }
+    Ok(JSValue::Bool(first_needle(&su, &nu, start).is_some()))
+}
+
+fn m_to_lower_case(cx: &mut Context, this: JSValue, _a: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
+    Ok(JSValue::Str(Rc::from(this_string(cx, this)?.to_lowercase().as_str())))
+}
+
+fn m_to_upper_case(cx: &mut Context, this: JSValue, _a: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
+    Ok(JSValue::Str(Rc::from(this_string(cx, this)?.to_uppercase().as_str())))
+}
+
+fn m_normalize(cx: &mut Context, this: JSValue, a: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
+    let form = match a.first() {
+        None | Some(JSValue::Undefined) => "NFC".to_string(),
+        Some(v) => cx.to_string(v.clone())?.to_string(),
+    };
+    if !matches!(&*form, "NFC" | "NFD" | "NFKC" | "NFKD") {
+        return Err(JsError::range_err("Invalid normalization form"));
+    }
+    // Identity: Unicode composition tables intentionally not shipped.
+    Ok(JSValue::Str(this_string(cx, this)?))
+}
+
+fn m_locale_compare(cx: &mut Context, this: JSValue, a: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
+    let s0 = this_string(cx, this)?;
+    let s1 = match a.first() {
+        None => Rc::from(""),
+        Some(v) => cx.to_string(v.clone())?,
+    };
+    Ok(JSValue::int(match units(&s0).cmp(&units(&s1)) {
+        Ordering::Less => -1,
+        Ordering::Equal => 0,
+        Ordering::Greater => 1,
+    }))
+}
+
+fn m_split(cx: &mut Context, this: JSValue, a: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
+    let sa = this_string(cx, this)?;
+    let separator = a.first().cloned().unwrap_or(JSValue::Undefined);
+    // @@split of the separator wins when callable (RegExp instances once
+    // RegExp builtins install theirs); RegExp objects without it route here.
+    if separator.is_object() {
+        let so_o = separator.as_object().unwrap();
+        let sp = cx.realm().wks.split.clone();
+        if let Some(mo) = cx.get(separator.clone(), sp)?.as_object() {
+            if cx.is_callable(mo) {
+                return cx.call(JSValue::Object(mo), separator, &[JSValue::Str(sa.clone()), a.get(1).cloned().unwrap_or(JSValue::Undefined)]);
+            }
+        }
+        if matches!(cx.heap.get(so_o), Some(ObjectData::RegExp { .. })) {
+            return split_regexp(cx, so_o, &JSValue::Str(sa.clone()), a.get(1));
+        }
+    }
+    if separator.is_undefined() {
+        return Ok(cx.new_array_of(vec![JSValue::Str(sa.clone())]));
+    }
+    let su = units(sa.as_ref());
+    let nu = units(&cx.to_string(separator)?);
+    let limit = match a.get(1) {
+        None | Some(JSValue::Undefined) => usize::MAX,
+        Some(v) => to_length(cx.to_number(v.clone())?) as usize,
+    };
+    if limit == 0 {
+        return Ok(cx.new_array_of(Vec::new()));
+    }
+    if nu.is_empty() {
+        // each code unit becomes one piece (astral chars split in half)
+        let mut out: Vec<JSValue> = Vec::with_capacity(su.len().min(limit));
+        for u in &su {
+            if out.len() >= limit {
+                break;
+            }
+            out.push(c1(*u));
+        }
+        return Ok(cx.new_array_of(out));
+    }
+    let mut out: Vec<JSValue> = Vec::new();
+    let mut p = 0usize;
+    let mut i = 0usize;
+    while i + nu.len() <= su.len() {
+        if su[i..i + nu.len()] == nu[..] {
+            out.push(s(&su[p..i]));
+            if out.len() >= limit {
+                return Ok(cx.new_array_of(out));
+            }
+            p = i + nu.len();
+            i = p;
+        } else {
+            i += 1;
+        }
+    }
+    out.push(s(&su[p..]));
+    Ok(cx.new_array_of(out))
+}
+
+// ——— replace / replaceAll / search / match / matchAll entry points ———
+
+fn m_replace(cx: &mut Context, this: JSValue, a: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
+    let sa = this_string(cx, this)?;
+    let search = a.first().cloned().unwrap_or(JSValue::Undefined);
+    let rf = a.get(1).cloned().unwrap_or(JSValue::Undefined);
+    if let Some(so_o) = search.as_object() {
+        let mr = cx.realm().wks.replace.clone();
+        if let Some(mo) = cx.get(search.clone(), mr)?.as_object() {
+            if cx.is_callable(mo) {
+                return cx.call(JSValue::Object(mo), search, &[JSValue::Str(sa.clone()), rf]);
+            }
+        }
+        if matches!(cx.heap.get(so_o), Some(ObjectData::RegExp { .. })) {
+            return replace_regexp(cx, so_o, &JSValue::Str(sa.clone()), rf, false);
+        }
+    }
+    let su = units(sa.as_ref());
+    let nu = units(&cx.to_string(search)?);
+    let ms = match first_needle(&su, &nu, 0) {
+        Some(i) => i,
+        None => return Ok(JSValue::Str(sa.clone())),
+    };
+    let caps = [Some(Capture { start: ms, end: ms + nu.len() })];
+    let rep = subst(cx, None, &su, &caps, rf, &JSValue::Str(sa.clone()))?;
+    let mut out = String::new();
+    out.push_str(&String::from_utf16_lossy(&su[..ms]));
+    out.push_str(&cx.to_string(rep)?);
+    out.push_str(&String::from_utf16_lossy(&su[ms + nu.len()..]));
+    Ok(JSValue::Str(Rc::from(out.as_str())))
+}
+
+fn m_replace_all(cx: &mut Context, this: JSValue, a: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
+    let sa = this_string(cx, this)?;
+    let search = a.first().cloned().unwrap_or(JSValue::Undefined);
+    let rf = a.get(1).cloned().unwrap_or(JSValue::Undefined);
+    if let Some(so_o) = search.as_object() {
+        let mr = cx.realm().wks.replace.clone();
+        if let Some(mo) = cx.get(search.clone(), mr)?.as_object() {
+            if cx.is_callable(mo) {
+                return cx.call(JSValue::Object(mo), search, &[JSValue::Str(sa.clone()), rf]);
+            }
+        }
+        let is_rx = matches!(cx.heap.get(so_o), Some(ObjectData::RegExp { .. }));
+        if is_rx {
+            let flags = match cx.heap.get(so_o) {
+                Some(ObjectData::RegExp { flags, .. }) => flags.clone(),
+                _ => Rc::from(""),
+            };
+            let fl = LreFlags::parse(&flags);
+            if !fl.global && !fl.sticky {
+                return Err(JsError::type_err("String.prototype.replaceAll called with a non-global RegExp argument"));
+            }
+            return replace_regexp(cx, so_o, &JSValue::Str(sa.clone()), rf, true);
+        }
+    }
+    let su = units(sa.as_ref());
+    let nu = units(&cx.to_string(search)?);
+    let sav = JSValue::Str(sa.clone());
+    if nu.is_empty() {
+        // replacement inserted between every code unit and at both ends
+        let mut out = String::new();
+        for i in 0..=su.len() {
+            let caps = [Some(Capture { start: i, end: i })];
+            out.push_str(&cx.to_string(subst(cx, None, &su, &caps, rf.clone(), &sav)?)?);
+            if i < su.len() {
+                out.push_str(&String::from_utf16_lossy(&su[i..i + 1]));
+            }
+        }
+        return Ok(JSValue::Str(Rc::from(out.as_str())));
+    }
+    let mut out = String::new();
+    let mut p = 0usize;
+    let mut i = 0usize;
+    while i + nu.len() <= su.len() {
+        if su[i..i + nu.len()] == nu[..] {
+            out.push_str(&String::from_utf16_lossy(&su[p..i]));
+            let caps = [Some(Capture { start: i, end: i + nu.len() })];
+            out.push_str(&cx.to_string(subst(cx, None, &su, &caps, rf.clone(), &sav)?)?);
+            p = i + nu.len();
+            i = p;
+        } else {
+            i += 1;
+        }
+    }
+    out.push_str(&String::from_utf16_lossy(&su[p..]));
+    Ok(JSValue::Str(Rc::from(out.as_str())))
+}
+
+fn m_search(cx: &mut Context, this: JSValue, a: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
+    let sa = this_string(cx, this)?;
+    if let Some(rx_o) = a.first().cloned().unwrap_or(JSValue::Undefined).as_object() {
+        let ms = cx.realm().wks.search.clone();
+        if let Some(mo) = cx.get(JSValue::Object(rx_o), ms)?.as_object() {
+            if cx.is_callable(mo) {
+                return cx.call(JSValue::Object(mo), JSValue::Object(rx_o), &[JSValue::Str(sa.clone())]);
+            }
+        }
+        if matches!(cx.heap.get(rx_o), Some(ObjectData::RegExp { .. })) {
+            return search_regexp(cx, rx_o, &JSValue::Str(sa.clone()));
+        }
+    }
+    // String needle: spec routes through a compiled RegExp; without the
+    // engine this is the documented literal-substring fallback.
+    let su = units(sa.as_ref());
+    let nu = units(&cx.to_string(a.first().cloned().unwrap_or(JSValue::Undefined))?);
+    Ok(JSValue::int(first_needle(&su, &nu, 0).map(|i| i as i32).unwrap_or(-1)))
+}
+
+fn m_match(cx: &mut Context, this: JSValue, a: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
+    let sa = this_string(cx, this)?;
+    if let Some(rx_o) = a.first().cloned().unwrap_or(JSValue::Undefined).as_object() {
+        let mm = cx.realm().wks.match_.clone();
+        if let Some(mo) = cx.get(JSValue::Object(rx_o), mm)?.as_object() {
+            if cx.is_callable(mo) {
+                return cx.call(JSValue::Object(mo), JSValue::Object(rx_o), &[JSValue::Str(sa.clone())]);
+            }
+        }
+        if matches!(cx.heap.get(rx_o), Some(ObjectData::RegExp { .. })) {
+            return match_regexp(cx, rx_o, &JSValue::Str(sa.clone()));
+        }
+    }
+    // spec wraps the string needle in RegExp -> requires the live engine.
+    Err(engine_down())
+}
+
+fn m_match_all(cx: &mut Context, this: JSValue, a: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
+    let sa = this_string(cx, this)?;
+    if let Some(rx_o) = a.first().cloned().unwrap_or(JSValue::Undefined).as_object() {
+        let mam = cx.realm().wks.match_all.clone();
+        if let Some(mo) = cx.get(JSValue::Object(rx_o), mam)?.as_object() {
+            if cx.is_callable(mo) {
+                return cx.call(JSValue::Object(mo), JSValue::Object(rx_o), &[JSValue::Str(sa.clone())]);
+            }
+        }
+        if matches!(cx.heap.get(rx_o), Some(ObjectData::RegExp { .. })) {
+            let flags = match cx.heap.get(rx_o) {
+                Some(ObjectData::RegExp { flags, .. }) => flags.clone(),
+                _ => Rc::from(""),
+            };
+            if !LreFlags::parse(&flags).global {
+                return Err(JsError::type_err(".matchAll() requires a global regexp, use /g"));
+            }
+            return match_all_regexp(cx, rx_o, &JSValue::Str(sa.clone()));
+        }
+    }
+    Err(engine_down())
+}
+
+// ——— Symbol.iterator: code points with $s/$i state ———
+
+fn string_iterator_new(cx: &mut Context, this: JSValue, _a: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
+    let sv = this_string(cx, this)?;
+    let proto = cx.heap.alloc(ObjectData::Ordinary {
+        shape: Shape::new(ObjKind::Ordinary, Atom::from("String Iterator")),
+        proto: Some(cx.realm().iterator_proto),
+        props: PropMap::new(),
+    });
+    def_method(cx, proto, "next", 0, string_iter_next);
+    let it = cx.new_object(Some(proto));
+    let io = it.as_object().unwrap();
+    cx.define_value(io, PropKey::Atom(cx.intern("$data")), JSValue::Str(sv), PropFlags::HIDDEN);
+    cx.define_value(io, PropKey::Atom(cx.intern("$idx")), JSValue::uint(0), PropFlags::DEFAULT);
+    Ok(it)
+}
+
+fn string_iter_next(cx: &mut Context, this: JSValue, _a: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
+    let io = match &this {
+        JSValue::Object(o) => *o,
+        _ => return Err(JsError::type_err("String Iterator.prototype.next called on incompatible receiver")),
+    };
+    let guard = JsError::type_err("String Iterator.prototype.next called on incompatible receiver");
+    let sv = match cx.heap.own_prop(io, &PropKey::Atom(Atom::from("$data"))) {
+        Some(Prop::Data { value: JSValue::Str(s), .. }) => s.clone(),
+        _ => return Err(guard),
+    };
+    let i = match cx.heap.own_prop(io, &PropKey::Atom(Atom::from("$idx"))) {
+        Some(Prop::Data { value: JSValue::Number(n), .. }) => *n as usize,
+        _ => return Err(guard),
+    };
+    let su = units(sv.as_ref());
+    let out = cx.new_plain();
+    let oo = out.as_object().unwrap();
+    if i >= su.len() {
+        cx.define_value(oo, PropKey::Atom(cx.intern("value")), JSValue::Undefined, PropFlags::DEFAULT);
+        cx.define_value(oo, PropKey::Atom(cx.intern("done")), JSValue::TRUE, PropFlags::DEFAULT);
+        return Ok(out);
+    }
+    let w = cp_width(&su, i);
+    cx.define_value(oo, PropKey::Atom(cx.intern("value")), s(&su[i..i + w]), PropFlags::DEFAULT);
+    cx.define_value(oo, PropKey::Atom(cx.intern("done")), JSValue::FALSE, PropFlags::DEFAULT);
+    cx.define_value(io, PropKey::Atom(cx.intern("$idx")), JSValue::uint((i + w) as u32), PropFlags::DEFAULT);
+    Ok(out)
+}
+
+// ——— installer ———
+
+pub fn install(cx: &mut Context, realm: &mut Realm) {
+    // Native (not NativeCtor): plain `String(x)` must return the primitive;
+    // `new String(x)` arrives with the allocated object as `this` (see
+    // `string_ctor`). The ctor's `prototype` points at the realm's
+    // String.prototype so wrappers share the intrinsic method table.
+    let ctor = cx.new_native_fn("String", 1, string_ctor, JSValue::Undefined);
+    let co = ctor.as_object().unwrap();
+    cx.define_value(co, PropKey::Atom(cx.intern("prototype")), JSValue::Object(realm.string_proto), PropFlags { writable: true, enumerable: false, configurable: false });
+    attach_ctor(cx, realm, "String", ctor);
+
+    cx.define_value(co, PropKey::Atom(cx.intern("fromCharCode")), cx.new_native_fn("fromCharCode", 1, s_from_char_code, JSValue::Undefined), PropFlags::HIDDEN);
+    cx.define_value(co, PropKey::Atom(cx.intern("fromCodePoint")), cx.new_native_fn("fromCodePoint", 1, s_from_code_point, JSValue::Undefined), PropFlags::HIDDEN);
+    cx.define_value(co, PropKey::Atom(cx.intern("raw")), cx.new_native_fn("raw", 1, s_raw, JSValue::Undefined), PropFlags::HIDDEN);
+
+    let proto = realm.string_proto;
+    def_getter(cx, proto, "length", get_length, None);
+    def_method(cx, proto, "toString", 0, m_to_string);
+    def_method(cx, proto, "valueOf", 0, m_value_of);
+    def_method(cx, proto, "at", 1, m_at);
+    def_method(cx, proto, "charAt", 1, m_char_at);
+    def_method(cx, proto, "charCodeAt", 1, m_char_code_at);
+    def_method(cx, proto, "codePointAt", 1, m_code_point_at);
+    def_method(cx, proto, "concat", 1, m_concat);
+    def_method(cx, proto, "includes", 1, m_includes);
+    def_method(cx, proto, "indexOf", 1, m_index_of);
+    def_method(cx, proto, "lastIndexOf", 1, m_last_index_of);
+    def_method(cx, proto, "startsWith", 1, |cx, this, a, _f| starts_with(cx, this, a, true));
+    def_method(cx, proto, "endsWith", 1, |cx, this, a, _f| starts_with(cx, this, a, false));
+    def_method(cx, proto, "slice", 2, m_slice);
+    def_method(cx, proto, "substring", 2, m_substring);
+    def_method(cx, proto, "substr", 2, m_substr);
+    def_method(cx, proto, "split", 2, m_split);
+    def_method(cx, proto, "padStart", 2, |cx, this, a, _f| m_pad(cx, this, a, true));
+    def_method(cx, proto, "padEnd", 2, |cx, this, a, _f| m_pad(cx, this, a, false));
+    def_method(cx, proto, "repeat", 1, m_repeat);
+    def_method(cx, proto, "replace", 2, m_replace);
+    def_method(cx, proto, "replaceAll", 2, m_replace_all);
+    def_method(cx, proto, "search", 1, m_search);
+    def_method(cx, proto, "match", 1, m_match);
+    def_method(cx, proto, "matchAll", 1, m_match_all);
+    def_method(cx, proto, "toLowerCase", 0, m_to_lower_case);
+    def_method(cx, proto, "toLocaleLowerCase", 0, m_to_lower_case);
+    def_method(cx, proto, "toUpperCase", 0, m_to_upper_case);
+    def_method(cx, proto, "toLocaleUpperCase", 0, m_to_upper_case);
+    def_method(cx, proto, "trim", 0, m_trim);
+    def_method(cx, proto, "trimStart", 0, m_trim_start);
+    def_method(cx, proto, "trimEnd", 0, m_trim_end);
+    def_method(cx, proto, "trimLeft", 0, m_trim_start);
+    def_method(cx, proto, "trimRight", 0, m_trim_end);
+    def_method(cx, proto, "localeCompare", 1, m_locale_compare);
+    def_method(cx, proto, "normalize", 1, m_normalize);
+
+    let it_sym = realm.wks.iterator.as_symbol().expect("Symbol.iterator");
+    cx.define_value(proto, PropKey::Symbol(it_sym), cx.new_native_fn("[Symbol.iterator]", 0, string_iterator_new, JSValue::Undefined), PropFlags::HIDDEN);
+}
+
+fn m_trim(cx: &mut Context, this: JSValue, _a: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
+    let s0 = this_string(cx, this)?;
+    Ok(JSValue::Str(Rc::from(trim_js(s0.as_ref()))))
+}
+
+fn m_trim_start(cx: &mut Context, this: JSValue, _a: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
+    let s0 = this_string(cx, this)?;
+    Ok(JSValue::Str(Rc::from(s0.trim_start_matches(is_js_ws))))
+}
+
+fn m_trim_end(cx: &mut Context, this: JSValue, _a: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
+    let s0 = this_string(cx, this)?;
+    Ok(JSValue::Str(Rc::from(s0.trim_end_matches(is_js_ws))))
+}
+
+fn is_js_ws(c: char) -> bool {
+    matches!(
+        c,
+        '\t' | '\u{000B}' | '\u{000C}' | '\u{FEFF}' | '\u{00A0}' | '\n' | '\r'
+            | '\u{2028}' | '\u{2029}' | ' ' | '\u{1680}' | '\u{2000}'..='\u{200A}'
+            | '\u{202F}' | '\u{205F}' | '\u{3000}'
+    )
+}

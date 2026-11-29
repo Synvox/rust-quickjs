@@ -1,6 +1,341 @@
-//! Regexp builtins (installer). Filled by the builtin fan-out.
+//! RegExp constructor + prototype over the engine in `crate::regexp`.
 
-use crate::context::Context;
-use crate::context::Realm;
+use crate::context::{Context, Realm};
+use crate::error::{JsError, JsResult};
+use crate::object::*;
+use crate::regexp::{self, LreFlags, MatchInfo, RegExpData};
+use crate::value::JSValue;
+use std::rc::Rc;
 
-pub fn install(_cx: &mut Context, _realm: &mut Realm) {}
+pub fn install(cx: &mut Context, realm: &mut Realm) {
+    let ctor = cx.new_native_ctor("RegExp", 2, regexp_ctor, JSValue::Undefined, Some((ObjKind::RegExp, "RegExp")));
+    let proto = realm.regexp_proto;
+
+    def_acc(cx, proto, "source", acc_source);
+    def_acc(cx, proto, "flags", acc_flags);
+    def_acc(cx, proto, "global", acc_flag_global);
+    def_acc(cx, proto, "ignoreCase", acc_flag_ignore_case);
+    def_acc(cx, proto, "multiline", acc_flag_multiline);
+    def_acc(cx, proto, "sticky", acc_flag_sticky);
+    def_acc(cx, proto, "unicode", acc_flag_unicode);
+    def_acc(cx, proto, "unicodeSets", acc_flag_unicode_sets);
+    def_acc(cx, proto, "dotAll", acc_flag_dot_all);
+
+    crate::builtins::def_method(cx, proto, "exec", 1, regexp_exec);
+    crate::builtins::def_method(cx, proto, "test", 1, regexp_test);
+    crate::builtins::def_method(cx, proto, "toString", 0, regexp_to_string);
+
+    let wks: [(&JSValue, crate::builtins::NativeFn); 5] = [
+        (&realm.wks.match_, regexp_match_method),
+        (&realm.wks.match_all, regexp_match_all_method),
+        (&realm.wks.replace, regexp_replace_method),
+        (&realm.wks.search, regexp_search_method),
+        (&realm.wks.split, regexp_split_method),
+    ];
+    for (sv, f) in wks {
+        if let Some(so) = sv.as_symbol() {
+            let nf = cx.new_native_fn("[regexp-method]", 1, f, JSValue::Undefined);
+            cx.define_value(proto, PropKey::Symbol(so), nf, PropFlags::HIDDEN);
+        }
+    }
+
+    crate::builtins::attach_ctor(cx, realm, "RegExp", ctor);
+}
+
+type Getter = fn(&mut Context, JSValue, &[JSValue], JSObject) -> JsResult<JSValue>;
+
+fn def_acc(cx: &mut Context, proto: JSObject, name: &str, get: Getter) {
+    let key = cx.intern(name);
+    let g = cx.new_native_fn(name, 0, get, JSValue::Undefined);
+    cx.define_accessor(proto, PropKey::Atom(key), g, JSValue::Undefined, PropFlags::ACCESSOR);
+}
+
+fn as_regexp(cx: &mut Context, this: JSValue) -> JsResult<JSObject> {
+    match this.as_object() {
+        Some(o) => match cx.heap.get(o) {
+            Some(ObjectData::RegExp { .. }) => Ok(o),
+            _ => Err(JsError::type_err("not a RegExp")),
+        },
+        None => Err(JsError::type_err("not a RegExp")),
+    }
+}
+
+fn flags_of(cx: &mut Context, this: JSValue) -> JsResult<Rc<str>> {
+    let o = as_regexp(cx, this)?;
+    match cx.heap.get(o) {
+        Some(ObjectData::RegExp { flags, .. }) => Ok(flags.clone()),
+        _ => Err(JsError::type_err("not a RegExp")),
+    }
+}
+
+fn acc_source(cx: &mut Context, this: JSValue, _args: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
+    let o = as_regexp(cx, this)?;
+    match cx.heap.get(o) {
+        Some(ObjectData::RegExp { source, .. }) => Ok(JSValue::Str(source.clone())),
+        _ => Err(JsError::type_err("not a RegExp")),
+    }
+}
+
+fn acc_flags(cx: &mut Context, this: JSValue, _args: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
+    Ok(JSValue::Str(flags_of(cx, this)?))
+}
+
+macro_rules! flag_getter {
+    ($name:ident, $field:ident) => {
+        fn $name(cx: &mut Context, this: JSValue, _args: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
+            let f = flags_of(cx, this)?;
+            Ok(JSValue::Bool(LreFlags::parse(&f).$field))
+        }
+    };
+}
+flag_getter!(acc_flag_global, global);
+flag_getter!(acc_flag_ignore_case, ignore_case);
+flag_getter!(acc_flag_multiline, multiline);
+flag_getter!(acc_flag_sticky, sticky);
+flag_getter!(acc_flag_unicode, unicode);
+flag_getter!(acc_flag_unicode_sets, unicode_sets);
+flag_getter!(acc_flag_dot_all, dot_all);
+
+fn regexp_ctor(cx: &mut Context, this: JSObject, args: &[JSValue], _new_target: JSObject) -> JsResult<JSValue> {
+    let pat_v = args.first().cloned().unwrap_or(JSValue::Undefined);
+    let flags_v = args.get(1).cloned().unwrap_or(JSValue::Undefined);
+
+    let (src, flags): (Rc<str>, Rc<str>) = if let Some(ro) = pat_v.as_object() {
+        if let Some(ObjectData::RegExp { source, flags, .. }) = cx.heap.get(ro) {
+            let s = source.clone();
+            let f = if flags_v.is_undefined() { flags.clone() } else { cx.to_string(flags_v)? };
+            (s, f)
+        } else {
+            (cx.to_string(pat_v)?, str_of_flags(cx, flags_v)?)
+        }
+    } else {
+        (str_of_pat(cx, pat_v)?, str_of_flags(cx, flags_v)?)
+    };
+
+    let re = match regexp::compile(&src, LreFlags::parse(&flags)) {
+        Ok(re) => Some(Rc::new(re)),
+        Err(e) => return Err(JsError::syntax(&e.message, crate::ast::Loc::UNKNOWN)),
+    };
+
+    if let Some(od) = cx.heap.get_mut(this) {
+        if let ObjectData::RegExp { source, flags: fl, re: slot, .. } = od {
+            *source = src;
+            *fl = flags;
+            *slot = re;
+        }
+    }
+    let lk = cx.intern("lastIndex");
+    cx.define_value(this, PropKey::Atom(lk), JSValue::number(0.0), PropFlags::HIDDEN);
+    Ok(JSValue::Object(this))
+}
+
+fn str_of_pat(cx: &mut Context, v: JSValue) -> JsResult<Rc<str>> {
+    if v.is_undefined() {
+        Ok(Rc::from("(?:)"))
+    } else {
+        cx.to_string(v)
+    }
+}
+
+fn str_of_flags(cx: &mut Context, v: JSValue) -> JsResult<Rc<str>> {
+    if v.is_undefined() {
+        Ok(Rc::from(""))
+    } else {
+        cx.to_string(v)
+    }
+}
+
+fn last_index(cx: &mut Context, o: JSObject) -> JsResult<usize> {
+    let k = cx.intern("lastIndex");
+    let v = cx.get_obj(o, PropKey::Atom(k)).ok();
+    let n = match v {
+        Some(v) => cx.to_number(v)?,
+        None => 0.0,
+    };
+    let i = crate::number::to_integer(n);
+    if !i.is_finite() || i < 0.0 {
+        Ok(0)
+    } else {
+        Ok(i as usize)
+    }
+}
+
+fn set_last_index(cx: &mut Context, o: JSObject, v: usize) {
+    let k = cx.intern("lastIndex");
+    let _ = cx.set_obj(o, PropKey::Atom(k), JSValue::number(v as f64), false);
+}
+
+/// Run the engine on (pattern owner `o`, receiver string). Zero-length
+/// sticky/global matches advance lastIndex by 1 per spec.
+fn exec_one(cx: &mut Context, o: JSObject, re: &Rc<RegExpData>, flags: &LreFlags, input: &str) -> JsResult<JSValue> {
+    let utf: Vec<u16> = input.encode_utf16().collect();
+    let start = if flags.global || flags.sticky { last_index(cx, o)? } else { 0 };
+    if start > utf.len() {
+        if flags.global || flags.sticky {
+            set_last_index(cx, o, 0);
+        }
+        return Ok(JSValue::Null);
+    }
+    match re.execute(&utf, start) {
+        Some(mi) => {
+            let end = mi.caps.first().and_then(|c| *c).map(|c| c.end).unwrap_or(start);
+            if flags.global || flags.sticky {
+                set_last_index(cx, o, if end == start { start + 1 } else { end });
+            }
+            Ok(build_match_array(cx, &mi, re, &utf, input))
+        }
+        None => {
+            if flags.global || flags.sticky {
+                set_last_index(cx, o, 0);
+            }
+            Ok(JSValue::Null)
+        }
+    }
+}
+
+fn build_match_array(cx: &mut Context, mi: &MatchInfo, re: &Rc<RegExpData>, utf: &[u16], input: &str) -> JSValue {
+    let elems: Vec<JSValue> = mi
+        .caps
+        .iter()
+        .map(|c| match c {
+            Some(cap) => {
+                let s = String::from_utf16_lossy(&utf[cap.start.min(utf.len())..cap.end.min(utf.len())]);
+                JSValue::from(Rc::<str>::from(s.as_str()))
+            }
+            None => JSValue::Undefined,
+        })
+        .collect();
+    let arr = cx.new_array_of(elems);
+    if let Some(ao) = arr.as_object() {
+        let start = mi.caps.first().and_then(|c| *c).map(|c| c.start).unwrap_or(0);
+        let ik = cx.intern("index");
+        cx.define_value(ao, PropKey::Atom(ik), JSValue::number(start as f64), PropFlags::HIDDEN);
+        let inpk = cx.intern("input");
+        cx.define_value(ao, PropKey::Atom(inpk), JSValue::from(Rc::<str>::from(input)), PropFlags::HIDDEN);
+        // named groups sub-object when any group is named
+        let mut named: Vec<(usize, String)> = Vec::new();
+        for gi in 1..mi.caps.len() {
+            if let Some(name) = re.group_name(gi) {
+                named.push((gi, name.to_string()));
+            }
+        }
+        if !named.is_empty() {
+            let go = cx.new_plain();
+            if let Some(g) = go.as_object() {
+                for (gi, name) in named {
+                    let val = match mi.caps.get(gi) {
+                        Some(Some(cap)) => {
+                            let s = String::from_utf16_lossy(&utf[cap.start.min(utf.len())..cap.end.min(utf.len())]);
+                            JSValue::from(Rc::<str>::from(s.as_str()))
+                        }
+                        _ => JSValue::Undefined,
+                    };
+                    let nk = cx.intern(&name);
+                    cx.define_value(g, PropKey::Atom(nk), val, PropFlags::DEFAULT);
+                }
+            }
+            let gk = cx.intern("groups");
+            cx.define_value(ao, PropKey::Atom(gk), go, PropFlags::HIDDEN);
+        }
+    }
+    arr
+}
+
+fn regexp_exec(cx: &mut Context, this: JSValue, args: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
+    let o = as_regexp(cx, this)?;
+    let (re, flags_s) = match cx.heap.get(o) {
+        Some(ObjectData::RegExp { re, flags, .. }) => (re.clone(), flags.clone()),
+        _ => return Err(JsError::type_err("not a RegExp")),
+    };
+    let re = match re {
+        Some(re) => re,
+        None => return Err(JsError::type_err("invalid RegExp")),
+    };
+    let input = cx.to_string(args.first().cloned().unwrap_or(JSValue::Undefined))?;
+    exec_one(cx, o, &re, &LreFlags::parse(&flags_s), &input)
+}
+
+fn regexp_test(cx: &mut Context, this: JSValue, args: &[JSValue], f: JSObject) -> JsResult<JSValue> {
+    let r = regexp_exec(cx, this, args, f)?;
+    Ok(JSValue::Bool(!r.is_null()))
+}
+
+fn regexp_to_string(cx: &mut Context, this: JSValue, _args: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
+    let src = acc_source(cx, this, &[], this_nothing(cx))?;
+    let flags = flags_of(cx, this)?;
+    let src_s = match src {
+        JSValue::Str(s) => s,
+        _ => Rc::from("(?:)"),
+    };
+    let full = format!("/{src_s}/{flags}");
+    Ok(JSValue::from(Rc::<str>::from(full.as_str())))
+}
+
+fn this_nothing(cx: &Context) -> JSObject {
+    cx.realm.global
+}
+
+// ——— well-known symbol methods (simplified semantics; documented gaps) ———
+
+fn regexp_match_method(cx: &mut Context, this: JSValue, args: &[JSValue], f: JSObject) -> JsResult<JSValue> {
+    let o = as_regexp(cx, this)?;
+    let (re, flags_s) = match cx.heap.get(o) {
+        Some(ObjectData::RegExp { re, flags, .. }) => (re.clone(), flags.clone()),
+        _ => return Err(JsError::type_err("not a RegExp")),
+    };
+    let re = match re {
+        Some(re) => re,
+        None => return Err(JsError::type_err("invalid RegExp")),
+    };
+    let flags = LreFlags::parse(&flags_s);
+    let input = cx.to_string(args.first().cloned().unwrap_or(JSValue::Undefined))?;
+    if !flags.global && !flags.sticky {
+        return exec_one(cx, o, &re, &flags, &input);
+    }
+    let out = cx.new_array_of(Vec::new());
+    let utf: Vec<u16> = input.encode_utf16().collect();
+    loop {
+        let li = last_index(cx, o)?;
+        if li > utf.len() {
+            set_last_index(cx, o, 0);
+            break;
+        }
+        let m = exec_one(cx, o, &re, &flags, &input)?;
+        if m.is_null() {
+            break;
+        }
+        let full = cx.get(m.clone(), JSValue::from("0")).unwrap_or(JSValue::Undefined);
+        if let Some(ao) = out.as_object() {
+            let len = cx.array_len(ao);
+            let _ = cx.set_obj(ao, PropKey::Index(len), full, false);
+        }
+        // exec_one already advanced lastIndex (incl. zero-length +1 guard)
+    }
+    Ok(out)
+}
+
+fn regexp_match_all_method(cx: &mut Context, _this: JSValue, _args: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
+    Err(JsError::type_err("RegExp[Symbol.matchAll] not yet supported"))
+}
+
+fn regexp_replace_method(cx: &mut Context, _this: JSValue, _args: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
+    Err(JsError::type_err("RegExp[Symbol.replace] not yet supported"))
+}
+
+fn regexp_search_method(cx: &mut Context, this: JSValue, args: &[JSValue], f: JSObject) -> JsResult<JSValue> {
+    let o = as_regexp(cx, this)?;
+    let saved = last_index(cx, o)?;
+    let input = cx.to_string(args.first().cloned().unwrap_or(JSValue::Undefined))?;
+    let m = regexp_exec(cx, this, &[JSValue::from(Rc::<str>::from(input.as_str()))], f)?;
+    // search leaves lastIndex untouched
+    set_last_index(cx, o, saved);
+    if m.is_null() {
+        return Ok(JSValue::number(-1.0));
+    }
+    let idx = cx.get(m.clone(), JSValue::from("index")).unwrap_or(JSValue::number(-1.0));
+    Ok(JSValue::number(cx.to_number(idx)?))
+}
+
+fn regexp_split_method(cx: &mut Context, _this: JSValue, _args: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
+    Err(JsError::type_err("RegExp[Symbol.split] not yet supported"))
+}

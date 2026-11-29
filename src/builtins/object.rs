@@ -1,6 +1,791 @@
-//! Object builtins (installer). Filled by the builtin fan-out.
+//! `Object`: constructor (callable + constructible), statics, `Object.prototype`,
+//! and the `__proto__` accessor pair.
+//!
+//! Descriptor redefinition enforces the ES non-configurable invariants
+//! (no configurable→true flips, no value change on non-writable data
+//! properties, no accessor kind change) and rejects adds on sealed/frozen
+//! receivers; application always goes through `Context::define`.
 
-use crate::context::Context;
-use crate::context::Realm;
+use crate::builtins::{attach_ctor, def_getter, def_method};
+use crate::context::{shape_of, Context, Realm};
+use crate::error::{JsError, JsResult};
+use crate::object::*;
+use crate::value::{Atom, JSValue};
+use std::rc::Rc;
 
-pub fn install(_cx: &mut Context, _realm: &mut Realm) {}
+/// Install `Object` on the global + realm registry and fill `Object.prototype`.
+pub fn install(cx: &mut Context, realm: &mut Realm) {
+    let proto = realm.object_proto;
+    let ctor = make_ctor(cx, realm);
+    let ctor_obj = ctor.as_object().unwrap();
+
+    cx.define_value(proto, pk(cx, "constructor"), ctor.clone(), PropFlags::HIDDEN_CONSTRUCTOR_FOR_PROTO);
+    def_method(cx, proto, "hasOwnProperty", 1, has_own_property);
+    def_method(cx, proto, "isPrototypeOf", 1, is_prototype_of);
+    def_method(cx, proto, "propertyIsEnumerable", 1, property_is_enumerable);
+    def_method(cx, proto, "toString", 0, to_string);
+    def_method(cx, proto, "valueOf", 0, value_of);
+    def_getter(cx, proto, "__proto__", proto_getter, Some(proto_setter));
+
+    def_method(cx, ctor_obj, "getPrototypeOf", 1, get_prototype_of);
+    def_method(cx, ctor_obj, "setPrototypeOf", 2, set_prototype_of);
+    def_method(cx, ctor_obj, "keys", 1, keys);
+    def_method(cx, ctor_obj, "values", 1, values);
+    def_method(cx, ctor_obj, "entries", 1, entries);
+    def_method(cx, ctor_obj, "getOwnPropertyNames", 1, get_own_property_names);
+    def_method(cx, ctor_obj, "getOwnPropertySymbols", 1, get_own_property_symbols);
+    def_method(cx, ctor_obj, "getOwnPropertyDescriptor", 2, get_own_property_descriptor);
+    def_method(cx, ctor_obj, "defineProperty", 3, define_property);
+    def_method(cx, ctor_obj, "defineProperties", 2, define_properties);
+    def_method(cx, ctor_obj, "create", 2, create);
+    def_method(cx, ctor_obj, "freeze", 1, freeze);
+    def_method(cx, ctor_obj, "seal", 1, seal);
+    def_method(cx, ctor_obj, "preventExtensions", 1, prevent_extensions);
+    def_method(cx, ctor_obj, "isFrozen", 1, is_frozen);
+    def_method(cx, ctor_obj, "isSealed", 1, is_sealed);
+    def_method(cx, ctor_obj, "isExtensible", 1, is_extensible);
+    def_method(cx, ctor_obj, "fromEntries", 1, from_entries);
+    def_method(cx, ctor_obj, "hasOwn", 2, has_own);
+    def_method(cx, ctor_obj, "is", 2, is_);
+    def_method(cx, ctor_obj, "assign", 2, assign);
+
+    attach_ctor(cx, realm, "Object", ctor);
+}
+
+// ——— constructor ———
+
+/// `Object` is a plain (non-class) function: callable *and* constructible, so
+/// it uses `FnFlavor::Native` — `Context::construct` routes non-ctor flavors
+/// through the generic path and keeps our return value.
+fn make_ctor(cx: &mut Context, realm: &Realm) -> JSValue {
+    let name_a = cx.intern("Object");
+    let f = cx.heap.alloc(ObjectData::Function {
+        shape: Shape::new(ObjKind::Function, Atom::from("Function")),
+        proto: Some(realm.function_proto),
+        props: PropMap::new(),
+        func: FnData {
+            flavor: FnFlavor::Native { call: object_call, name: name_a.clone(), length: 1 },
+            env: None,
+            proto_obj: Some(realm.object_proto),
+            home: None,
+            length: 1,
+            name: Some(name_a.clone()),
+            class_ctor: false,
+            fields: Rc::new(Vec::new()),
+            arrow_this: None,
+        },
+    });
+    cx.define_value(f, pk(cx, "prototype"), JSValue::Object(realm.object_proto), PropFlags { writable: true, enumerable: false, configurable: false });
+    cx.define_value(f, pk(cx, "name"), JSValue::from("Object"), PropFlags { writable: false, enumerable: false, configurable: true });
+    cx.define_value(f, pk(cx, "length"), JSValue::int(1), PropFlags { writable: false, enumerable: false, configurable: true });
+    JSValue::Object(f)
+}
+
+/// `Object(v)`: identity for objects, fresh object for `undefined`, else ToObject.
+fn object_call(cx: &mut Context, _this: JSValue, args: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
+    match args.first() {
+        None | Some(JSValue::Undefined) => Ok(cx.new_plain()),
+        Some(v @ JSValue::Object(_)) => Ok(v.clone()),
+        Some(v) => Ok(JSValue::Object(cx.to_object(v.clone())?)),
+    }
+}
+
+// ——— small helpers ———
+
+fn pk(cx: &mut Context, s: &str) -> PropKey {
+    PropKey::Atom(cx.intern(s))
+}
+
+fn arg<'a>(args: &'a [JSValue], i: usize) -> JSValue {
+    args.get(i).cloned().unwrap_or(JSValue::Undefined)
+}
+
+fn receiver_obj(cx: &mut Context, this: JSValue) -> JsResult<JSObject> {
+    if this.is_nullish() {
+        return Err(JsError::type_err("Cannot convert undefined or null to object"));
+    }
+    cx.to_object(this)
+}
+
+fn arg_obj(cx: &mut Context, v: JSValue) -> JsResult<JSObject> {
+    if v.is_nullish() {
+        return Err(JsError::type_err("Cannot convert undefined or null to object"));
+    }
+    cx.to_object(v)
+}
+
+/// Own enumerable property keys in ES order (integer keys ascending, then
+/// strings, then symbols), as string/symbol *values*.
+fn own_key_values(cx: &mut Context, o: JSObject, enumerable_only: bool) -> Vec<JSValue> {
+    let raw = if enumerable_only { cx.own_keys(o) } else { cx.own_property_names(o) };
+    let mut ints: Vec<(u32, JSValue)> = Vec::new();
+    let mut strs: Vec<JSValue> = Vec::new();
+    let mut syms: Vec<JSValue> = Vec::new();
+    for k in raw {
+        match k {
+            JSValue::Str(s) => match canonical_index(&s) {
+                Some(i) => ints.push((i, JSValue::Str(s))),
+                None => strs.push(JSValue::Str(s)),
+            },
+            JSValue::Symbol(s) => syms.push(JSValue::Object(s)),
+            _ => {}
+        }
+    }
+    ints.sort_unstable_by_key(|(i, _)| *i);
+    let mut out = Vec::with_capacity(ints.len() + strs.len() + syms.len());
+    out.extend(ints.into_iter().map(|(_, v)| v));
+    out.extend(strs);
+    out.extend(syms);
+    out
+}
+
+/// Own-slot existence incl. exotic index spaces (dense arrays, string and
+/// typed-array wrappers) which live outside `props`.
+fn has_own_key(cx: &Context, o: JSObject, k: &PropKey) -> bool {
+    if cx.heap.own_prop(o, k).is_some() {
+        return true;
+    }
+    match (cx.heap.get(o), k) {
+        (Some(ObjectData::Array { data, .. }), PropKey::Index(i)) => (*i as usize) < data.elems.len(),
+        (Some(ObjectData::Array { data, .. }), PropKey::Atom(a)) if a.as_str() == "length" => true,
+        (Some(ObjectData::TypedArray { view, .. }), PropKey::Index(i)) => (*i as usize) < view.length,
+        (Some(ObjectData::TypedArray { view, .. }), PropKey::Atom(a)) if a.as_str() == "length" => true,
+        (Some(ObjectData::Wrapper { prim: JSValue::Str(s), .. }), PropKey::Index(i)) => (*i as usize) < crate::context::utf16_len(s),
+        (Some(ObjectData::Wrapper { prim: JSValue::Str(s), .. }), PropKey::Atom(a)) if a.as_str() == "length" => true,
+        _ => false,
+    }
+}
+
+fn bool_v(b: bool) -> JSValue {
+    JSValue::from(b)
+}
+
+/// Snapshot of own slots (keys + cloned props) so callers can mutate the heap.
+fn own_props(cx: &Context, o: JSObject) -> Vec<(PropKey, Prop)> {
+    let props = match cx.heap.get(o) {
+        Some(ObjectData::Ordinary { props, .. })
+        | Some(ObjectData::Array { props, .. })
+        | Some(ObjectData::Function { props, .. })
+        | Some(ObjectData::Error { props, .. })
+        | Some(ObjectData::Wrapper { props, .. })
+        | Some(ObjectData::Date { props, .. })
+        | Some(ObjectData::RegExp { props, .. })
+        | Some(ObjectData::Map { props, .. })
+        | Some(ObjectData::Set { props, .. })
+        | Some(ObjectData::Weak { props, .. })
+        | Some(ObjectData::ArrayBuffer { props, .. })
+        | Some(ObjectData::TypedArray { props, .. })
+        | Some(ObjectData::DataView { props, .. })
+        | Some(ObjectData::Promise { props, .. }) => props,
+        _ => return Vec::new(),
+    };
+    props.iter().map(|(k, p)| (k, p.clone())).collect()
+}
+
+fn set_proto_raw(cx: &mut Context, o: JSObject, p: Option<JSObject>) -> JsResult<()> {
+    match cx.heap.get_mut(o) {
+        Some(ObjectData::Ordinary { proto, .. })
+        | Some(ObjectData::Array { proto, .. })
+        | Some(ObjectData::Function { proto, .. })
+        | Some(ObjectData::Error { proto, .. })
+        | Some(ObjectData::Wrapper { proto, .. })
+        | Some(ObjectData::Date { proto, .. })
+        | Some(ObjectData::RegExp { proto, .. })
+        | Some(ObjectData::Map { proto, .. })
+        | Some(ObjectData::Set { proto, .. })
+        | Some(ObjectData::Weak { proto, .. })
+        | Some(ObjectData::ArrayBuffer { proto, .. })
+        | Some(ObjectData::TypedArray { proto, .. })
+        | Some(ObjectData::DataView { proto, .. })
+        | Some(ObjectData::Promise { proto, .. }) => {
+            *proto = p;
+            Ok(())
+        }
+        Some(ObjectData::Proxy { .. }) => Err(JsError::type_err("Cannot set prototype of a proxy")),
+        Some(ObjectData::SymbolObj { .. }) => Err(JsError::type_err("Cannot set prototype of a symbol")),
+        Some(ObjectData::Dead) | None => Err(JsError::type_err("dead object")),
+    }
+}
+
+/// OrdinarySetPrototypeOf: primitives are a silent no-op, non-extensible
+/// receivers and cycles throw, `null`/`undefined` clear the link.
+fn set_proto_checked(cx: &mut Context, o: JSObject, p: JSValue) -> JsResult<JSValue> {
+    let po = match p {
+        JSValue::Object(o) => Some(o),
+        JSValue::Null | JSValue::Undefined => None,
+        _ => return Ok(JSValue::Object(o)),
+    };
+    let non_ext = shape_of(cx.heap.get(o).ok_or_else(|| JsError::type_err("Cannot convert undefined or null to object"))?).map_or(false, |s| s.sealed || s.frozen);
+    if non_ext {
+        return Err(JsError::type_err("#<Object>.setPrototypeOf: object non-extensible"));
+    }
+    if let Some(start) = po {
+        let mut cur = Some(start);
+        while let Some(c) = cur {
+            if c == o {
+                return Err(JsError::type_err("#<Object>.setPrototypeOf: cyclic prototype"));
+            }
+            cur = cx.heap.proto_of(c).flatten();
+        }
+    }
+    set_proto_raw(cx, o, po)?;
+    Ok(JSValue::Object(o))
+}
+
+/// Descriptor object per spec: every attribute present, all enumerable.
+fn descriptor_value(cx: &mut Context, p: &Prop) -> JSValue {
+    let d = cx.new_plain();
+    let dobj = d.as_object().unwrap();
+    let all = PropFlags { writable: true, enumerable: true, configurable: true };
+    match p {
+        Prop::Data { value, flags } => {
+            cx.define_value(dobj, pk(cx, "value"), value.clone(), all);
+            cx.define_value(dobj, pk(cx, "writable"), bool_v(flags.writable), all);
+        }
+        Prop::Accessor { get, set, flags } => {
+            cx.define_value(dobj, pk(cx, "get"), get.clone(), all);
+            cx.define_value(dobj, pk(cx, "set"), set.clone(), all);
+            let _ = flags;
+        }
+    }
+    cx.define_value(dobj, pk(cx, "enumerable"), bool_v(p.flags().enumerable), all);
+    cx.define_value(dobj, pk(cx, "configurable"), bool_v(p.flags().configurable), all);
+    d
+}
+
+/// Shared body of `Object.defineProperty`; also used by `defineProperties`,
+/// `create`, `freeze`-style rewrites and `Function.prototype.bind`.
+fn define_from_descriptor(cx: &mut Context, o: JSObject, key: PropKey, desc: JSValue) -> JsResult<JSValue> {
+    if !desc.is_object() {
+        return Err(JsError::type_err("Property description must be an object"));
+    }
+    let dobj = desc.as_object().unwrap();
+    let has = |cx: &mut Context, n: &str| -> JsResult<bool> { cx.has(JSValue::Object(dobj), JSValue::from(n)) };
+
+    let has_value = has(cx, "value")?;
+    let has_writable = has(cx, "writable")?;
+    let has_get = has(cx, "get")?;
+    let has_set = has(cx, "set")?;
+    let has_enum = has(cx, "enumerable")?;
+    let has_config = has(cx, "configurable")?;
+
+    let enumerable = has_enum && Context::to_boolean(cx.get(JSValue::Object(dobj), JSValue::from("enumerable"))?);
+    let configurable = has_config && Context::to_boolean(cx.get(JSValue::Object(dobj), JSValue::from("configurable"))?);
+
+    // exotic `length` of dense arrays / typed arrays / string wrappers
+    let array_len = match cx.heap.get(o) {
+        Some(ObjectData::Array { data, .. }) => Some((key.clone(), data.length, data.elems.len())),
+        _ => None,
+    };
+    let ta_len = match cx.heap.get(o) {
+        Some(ObjectData::TypedArray { .. }) | Some(ObjectData::Wrapper { prim: JSValue::Str(_), .. }) => Some(key.clone()),
+        _ => None,
+    };
+
+    let existing = cx.heap.own_prop(o, &key).cloned();
+    let is_new = existing.is_none();
+    if is_new {
+        let exotic_len = match (&key, &array_len, &ta_len) {
+            (PropKey::Atom(a), Some(_), _) | (PropKey::Atom(a), None, Some(_)) => a.as_str() == "length",
+            _ => false,
+        };
+        if !exotic_len {
+            let sealed = shape_of(cx.heap.get(o).ok_or_else(|| JsError::type_err("Cannot convert undefined or null to object"))?).map_or(false, |s| s.sealed || s.frozen);
+            if sealed {
+                return Err(JsError::type_err(format!("Cannot define property {}, object is not extensible", key.display())));
+            }
+        }
+    }
+
+    let cur_flags = existing.as_ref().map(|p| p.flags());
+    let new_flags = PropFlags {
+        writable: match (&existing, has_writable) {
+            (Some(_), false) => cur_flags.unwrap().writable,
+            (_, _) => has_writable && Context::to_boolean(cx.get(JSValue::Object(dobj), JSValue::from("writable"))?),
+        },
+        enumerable,
+        configurable,
+    };
+
+    let new_prop = if has_get || has_set {
+        if has_value || has_writable {
+            return Err(JsError::type_err("Invalid property descriptor. Cannot both specify accessors and a value or writable attribute"));
+        }
+        let mut g = cx.get(JSValue::Object(dobj), JSValue::from("get"))?;
+        let mut s = cx.get(JSValue::Object(dobj), JSValue::from("set"))?;
+        if !g.is_undefined() && !g.is_null() {
+            let go = g.as_object().ok_or_else(|| JsError::type_err("Getter must be a function"))?;
+            if !cx.is_callable(go) {
+                return Err(JsError::type_err("Getter must be a function"));
+            }
+        } else {
+            g = JSValue::Undefined;
+        }
+        if !s.is_undefined() && !s.is_null() {
+            let so = s.as_object().ok_or_else(|| JsError::type_err("Setter must be a function"))?;
+            if !cx.is_callable(so) {
+                return Err(JsError::type_err("Setter must be a function"));
+            }
+        } else {
+            s = JSValue::Undefined;
+        }
+        if let Some(Prop::Accessor { get: eg, set: es, flags }) = &existing {
+            if !flags.configurable {
+                if configurable {
+                    return Err(JsError::type_err(format!("Cannot redefine property: {}", key.display())));
+                }
+                if !same_fn(cx, eg, &g) || !same_fn(cx, es, &s) {
+                    return Err(JsError::type_err(format!("Cannot redefine property: {}", key.display())));
+                }
+            }
+        } else if existing.is_some() {
+            return Err(JsError::type_err(format!("Cannot redefine property: {}", key.display())));
+        }
+        Prop::accessor(g, s, PropFlags { writable: false, enumerable, configurable })
+    } else {
+        let value = if has_value { cx.get(JSValue::Object(dobj), JSValue::from("value"))? } else { existing.as_ref().and_then(|p| match p { Prop::Data { value, .. } => Some(value.clone()), _ => None }).unwrap_or(JSValue::Undefined) };
+        if let Some(Prop::Data { value: ev, flags }) = &existing {
+            if !flags.configurable {
+                if configurable {
+                    return Err(JsError::type_err(format!("Cannot redefine property: {}", key.display())));
+                }
+                if new_flags.enumerable != flags.enumerable {
+                    return Err(JsError::type_err(format!("Cannot redefine property: {}", key.display())));
+                }
+                if !flags.writable {
+                    if new_flags.writable {
+                        return Err(JsError::type_err(format!("Cannot redefine property: {}", key.display())));
+                    }
+                    if !cx.get(JSValue::Object(dobj), JSValue::from("value"))?.same_value(ev) {
+                        return Err(JsError::type_err(format!("Cannot assign to read only property '{}' of object", key.display())));
+                    }
+                }
+            }
+        } else if let Some(Prop::Accessor { flags, .. }) = &existing {
+            if !flags.configurable {
+                return Err(JsError::type_err(format!("Cannot redefine property: {}", key.display())));
+            }
+        }
+        Prop::data(value, new_flags)
+    };
+
+    // dense `length` bookkeeping: keep the exotic field in sync
+    if let PropKey::Atom(a) = &key {
+        if a.as_str() == "length" {
+            if let Some((_, _, _)) = &array_len {
+                let pv = match &new_prop {
+                    Prop::Data { value, .. } => value.clone(),
+                    Prop::Accessor { .. } => JSValue::Undefined,
+                };
+                let n = cx.to_number(pv)?;
+                let t = crate::number::to_integer(n);
+                if !n.is_finite() || t < 0.0 || t > 4294967295.0 || n.trunc() != t {
+                    return Err(JsError::range_err("Invalid array length"));
+                }
+                let target = t as u32;
+                if let Some(ObjectData::Array { data, .. }) = cx.heap.get_mut(o) {
+                    data.length = target;
+                    data.elems.truncate(target as usize);
+                }
+                cx.define(o, key, new_prop);
+                return Ok(JSValue::Object(o));
+            }
+        }
+    }
+    let _ = ta_len;
+
+    // exotic receivers silently refuse: string wrappers, typed-array length /
+    // out-of-range indices
+    match cx.heap.get(o) {
+        Some(ObjectData::Wrapper { prim: JSValue::Str(s), .. }) => {
+            let allowed_index = matches!(&key, PropKey::Index(i) => (*i as usize) < crate::context::utf16_len(s));
+            if !allowed_index {
+                return Ok(JSValue::Object(o));
+            }
+        }
+        Some(ObjectData::TypedArray { view, .. }) => {
+            let oor = matches!(&key, PropKey::Index(i) => (*i as usize) >= view.length);
+            let is_len = matches!(&key, PropKey::Atom(a) if a.as_str() == "length");
+            if oor || is_len {
+                return Ok(JSValue::Object(o));
+            }
+        }
+        _ => {}
+    }
+
+    cx.define(o, key, new_prop);
+    Ok(JSValue::Object(o))
+}
+
+fn same_fn(cx: &Context, a: &JSValue, b: &JSValue) -> bool {
+    match (a, b) {
+        (JSValue::Object(x), JSValue::Object(y)) => x == y,
+        (x, y) => x.same_value(y),
+    }
+}
+
+// ——— Object.prototype ———
+
+fn has_own_property(cx: &mut Context, this: JSValue, args: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
+    let o = receiver_obj(cx, this)?;
+    let k = cx.to_property_key(arg(args, 0))?;
+    Ok(bool_v(has_own_key(cx, o, &k)))
+}
+
+fn is_prototype_of(cx: &mut Context, this: JSValue, args: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
+    let v = arg(args, 0);
+    let Some(mut target) = v.as_object() else { return Ok(bool_v(false)) };
+    let this_o = match this.as_object() {
+        Some(o) => o,
+        None => return Ok(bool_v(false)),
+    };
+    while let Some(p) = cx.heap.proto_of(target).flatten() {
+        if p == this_o {
+            return Ok(bool_v(true));
+        }
+        target = p;
+    }
+    Ok(bool_v(false))
+}
+
+fn property_is_enumerable(cx: &mut Context, this: JSValue, args: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
+    let o = receiver_obj(cx, this)?;
+    let k = cx.to_property_key(arg(args, 0))?;
+    if let Some(p) = cx.heap.own_prop(o, &k) {
+        return Ok(bool_v(p.flags().enumerable));
+    }
+    // exotic index/length spaces
+    match (cx.heap.get(o), &k) {
+        (Some(ObjectData::Array { data, .. }), PropKey::Index(i)) => Ok(bool_v((*i as usize) < data.elems.len())),
+        (Some(ObjectData::Array { data, .. }), PropKey::Atom(a)) if a.as_str() == "length" => Ok(bool_v(false)),
+        (Some(ObjectData::TypedArray { view, .. }), PropKey::Index(i)) => Ok(bool_v((*i as usize) < view.length)),
+        (Some(ObjectData::TypedArray { .. }), PropKey::Atom(a)) if a.as_str() == "length" => Ok(bool_v(false)),
+        (Some(ObjectData::Wrapper { prim: JSValue::Str(s), .. }), PropKey::Index(i)) => Ok(bool_v((*i as usize) < crate::context::utf16_len(s))),
+        (Some(ObjectData::Wrapper { prim: JSValue::Str(_), .. }), PropKey::Atom(a)) if a.as_str() == "length" => Ok(bool_v(false)),
+        _ => Ok(bool_v(false)),
+    }
+}
+
+fn to_string(cx: &mut Context, this: JSValue, _args: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
+    let tag = match &this {
+        JSValue::Undefined => "Undefined".to_string(),
+        JSValue::Null => "Null".to_string(),
+        JSValue::Str(_) => "String".to_string(),
+        JSValue::Number(_) => "Number".to_string(),
+        JSValue::Bool(_) => "Boolean".to_string(),
+        JSValue::Symbol(_) => "Symbol".to_string(),
+        JSValue::Object(o) => {
+            let wk = cx.realm().wks.to_string_tag.clone();
+            let t = cx.get(JSValue::Object(*o), wk)?;
+            match t {
+                JSValue::Str(s) => s.as_ref().to_string(),
+                _ => internal_class(cx, *o),
+            }
+        }
+    };
+    Ok(JSValue::from(format!("[object {tag}]")))
+}
+
+/// Internal class slot: `ObjKind` wins over the mutable `shape.class`
+/// (all error kinds are `[[ErrorData]]`, typed arrays report their element type).
+fn internal_class(cx: &Context, o: JSObject) -> String {
+    match cx.heap.get(o) {
+        Some(ObjectData::Function { .. }) => "Function".into(),
+        Some(ObjectData::Array { .. }) => "Array".into(),
+        Some(ObjectData::Error { .. }) => "Error".into(),
+        Some(ObjectData::Wrapper { prim, .. }) => match prim {
+            JSValue::Str(_) => "String".into(),
+            JSValue::Number(_) => "Number".into(),
+            JSValue::Bool(_) => "Boolean".into(),
+            JSValue::Symbol(_) => "Symbol".into(),
+            _ => "Object".into(),
+        },
+        Some(ObjectData::SymbolObj { .. }) => "Symbol".into(),
+        Some(ObjectData::Date { .. }) => "Date".into(),
+        Some(ObjectData::RegExp { .. }) => "RegExp".into(),
+        Some(ObjectData::Map { .. }) => "Map".into(),
+        Some(ObjectData::Set { .. }) => "Set".into(),
+        Some(ObjectData::Weak { shape, .. }) => shape.class.as_str().to_string(),
+        Some(ObjectData::ArrayBuffer { .. }) => "ArrayBuffer".into(),
+        Some(ObjectData::DataView { .. }) => "DataView".into(),
+        Some(ObjectData::TypedArray { view, .. }) => view.elem.name().to_string(),
+        Some(ObjectData::Promise { .. }) => "Promise".into(),
+        Some(ObjectData::Proxy { target, .. }) => internal_class(cx, *target),
+        Some(ObjectData::Ordinary { shape, .. }) => match shape.kind {
+            ObjKind::Global => "Object".into(),
+            ObjKind::Arguments => "Arguments".into(),
+            ObjKind::Namespace => "Module".into(),
+            _ => shape.class.as_str().to_string(),
+        },
+        Some(ObjectData::Dead) | None => "Object".into(),
+    }
+}
+
+fn value_of(cx: &mut Context, this: JSValue, _args: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
+    let o = receiver_obj(cx, this)?;
+    Ok(match cx.heap.get(o) {
+        Some(ObjectData::Wrapper { prim, .. }) => prim.clone(),
+        Some(ObjectData::SymbolObj { .. }) => return Err(JsError::type_err("Cannot convert a Symbol value to an object")),
+        _ => JSValue::Object(o),
+    })
+}
+
+fn proto_getter(cx: &mut Context, this: JSValue, _args: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
+    let o = receiver_obj(cx, this)?;
+    Ok(match cx.heap.proto_of(o).flatten() {
+        Some(p) => JSValue::Object(p),
+        None => JSValue::Null,
+    })
+}
+
+fn proto_setter(cx: &mut Context, this: JSValue, args: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
+    // assignment through a boxed primitive receiver is a no-op
+    let JSValue::Object(o) = this else {
+        if this.is_nullish() {
+            return Err(JsError::type_err("__proto__ assignment of null or undefined"));
+        }
+        return Ok(JSValue::Undefined);
+    };
+    set_proto_checked(cx, o, arg(args, 0))
+}
+
+// ——— Object statics ———
+
+fn get_prototype_of(cx: &mut Context, _this: JSValue, args: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
+    let o = arg_obj(cx, arg(args, 0))?;
+    Ok(match cx.heap.proto_of(o).flatten() {
+        Some(p) => JSValue::Object(p),
+        None => JSValue::Null,
+    })
+}
+
+fn set_prototype_of(cx: &mut Context, _this: JSValue, args: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
+    let v = arg(args, 0);
+    if !v.is_object() {
+        return Ok(v);
+    }
+    let o = v.as_object().unwrap();
+    set_proto_checked(cx, o, arg(args, 1))
+}
+
+fn keys(cx: &mut Context, _this: JSValue, args: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
+    let o = arg_obj(cx, arg(args, 0))?;
+    Ok(cx.new_array_of(own_key_values(cx, o, true)))
+}
+
+fn values(cx: &mut Context, _this: JSValue, args: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
+    let o = arg_obj(cx, arg(args, 0))?;
+    let ks = own_key_values(cx, o, true);
+    let mut out = Vec::with_capacity(ks.len());
+    for k in ks {
+        out.push(cx.get(JSValue::Object(o), k)?);
+    }
+    Ok(cx.new_array_of(out))
+}
+
+fn entries(cx: &mut Context, _this: JSValue, args: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
+    let o = arg_obj(cx, arg(args, 0))?;
+    let ks = own_key_values(cx, o, true);
+    let mut out = Vec::with_capacity(ks.len());
+    for k in ks {
+        let v = cx.get(JSValue::Object(o), k.clone())?;
+        out.push(cx.new_array_of(vec![k, v]));
+    }
+    Ok(cx.new_array_of(out))
+}
+
+fn get_own_property_names(cx: &mut Context, _this: JSValue, args: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
+    let o = arg_obj(cx, arg(args, 0))?;
+    Ok(cx.new_array_of(own_key_values(cx, o, false)))
+}
+
+fn get_own_property_symbols(cx: &mut Context, _this: JSValue, args: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
+    let o = arg_obj(cx, arg(args, 0))?;
+    let out = own_props(cx, o)
+        .into_iter()
+        .filter_map(|(k, _)| match k {
+            PropKey::Symbol(s) => Some(JSValue::Symbol(s)),
+            _ => None,
+        })
+        .collect();
+    Ok(cx.new_array_of(out))
+}
+
+fn get_own_property_descriptor(cx: &mut Context, _this: JSValue, args: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
+    let o = arg_obj(cx, arg(args, 0))?;
+    let k = cx.to_property_key(arg(args, 1))?;
+    if let Some(p) = cx.heap.own_prop(o, &k).cloned() {
+        return Ok(descriptor_value(cx, &p));
+    }
+    // exotic `length`
+    if let PropKey::Atom(a) = &k {
+        if a.as_str() == "length" {
+            let len = match cx.heap.get(o) {
+                Some(ObjectData::Array { data, .. }) => Some(JSValue::uint(data.length)),
+                Some(ObjectData::TypedArray { view, .. }) => Some(JSValue::uint(view.length as u32)),
+                Some(ObjectData::Wrapper { prim: JSValue::Str(s), .. }) => Some(JSValue::uint(crate::context::utf16_len(s) as u32)),
+                _ => None,
+            };
+            if let Some(v) = len {
+                return Ok(descriptor_value(cx, &Prop::data(v, PropFlags { writable: false, enumerable: false, configurable: false })));
+            }
+        }
+    }
+    Ok(JSValue::Undefined)
+}
+
+fn define_property(cx: &mut Context, _this: JSValue, args: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
+    let o = arg_obj(cx, arg(args, 0))?;
+    let key = cx.to_property_key(arg(args, 1))?;
+    define_from_descriptor(cx, o, key, arg(args, 2))
+}
+
+fn define_properties(cx: &mut Context, _this: JSValue, args: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
+    let o = arg_obj(cx, arg(args, 0))?;
+    let desc = arg(args, 1);
+    if !desc.is_object() {
+        return Err(JsError::type_err("Object.defineProperties: properties argument must be an object"));
+    }
+    let dobj = desc.as_object().unwrap();
+    for k in own_key_values(cx, dobj, true) {
+        let d = cx.get(JSValue::Object(dobj), k.clone())?;
+        let key = cx.to_property_key(k)?;
+        define_from_descriptor(cx, o, key, d)?;
+    }
+    Ok(JSValue::Object(o))
+}
+
+fn create(cx: &mut Context, _this: JSValue, args: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
+    let p = arg(args, 0);
+    let proto = match p {
+        JSValue::Object(o) => Some(o),
+        JSValue::Null | JSValue::Undefined => None,
+        _ => return Err(JsError::type_err("Object prototype may only be an Object or null")),
+    };
+    let o = cx.new_object(proto);
+    if !args.len().lt(&2) {
+        let mut a = vec![o.clone(), arg(args, 1)];
+        define_properties(cx, JSValue::Undefined, &mut a, cx.realm().object_proto)?;
+    }
+    Ok(o)
+}
+
+fn freeze(cx: &mut Context, _this: JSValue, args: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
+    let o = arg_obj(cx, arg(args, 0))?;
+    let props = own_props(cx, o);
+    for (k, p) in props {
+        let e = p.flags().enumerable;
+        match p {
+            Prop::Data { value, .. } => cx.define_value(o, k, value, PropFlags { writable: false, enumerable: e, configurable: false }),
+            Prop::Accessor { .. } => cx.define_accessor(o, k, JSValue::Undefined, JSValue::Undefined, PropFlags { writable: false, enumerable: e, configurable: false }),
+        }
+    }
+    if let Some(ObjectData::Array { data, .. }) = cx.heap.get_mut(o) {
+        data.elems.truncate(data.length as usize);
+    }
+    seal_shape(cx, o, true);
+    Ok(JSValue::Object(o))
+}
+
+fn seal(cx: &mut Context, _this: JSValue, args: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
+    let o = arg_obj(cx, arg(args, 0))?;
+    let props = own_props(cx, o);
+    for (k, p) in props {
+        let f = p.flags();
+        match p {
+            Prop::Data { value, .. } => cx.define_value(o, k, value, PropFlags { writable: f.writable, enumerable: f.enumerable, configurable: false }),
+            Prop::Accessor { get, set, .. } => cx.define_accessor(o, k, get, set, PropFlags { writable: false, enumerable: f.enumerable, configurable: false }),
+        }
+    }
+    seal_shape(cx, o, false);
+    Ok(JSValue::Object(o))
+}
+
+fn prevent_extensions(cx: &mut Context, _this: JSValue, args: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
+    let o = arg_obj(cx, arg(args, 0))?;
+    seal_shape(cx, o, false);
+    Ok(JSValue::Object(o))
+}
+
+fn seal_shape(cx: &mut Context, o: JSObject, frozen: bool) {
+    if let Some(od) = cx.heap.get_mut(o) {
+        let sh = shape_of(od);
+        if let Some(sh) = sh {
+            sh.sealed = true;
+            if frozen {
+                sh.frozen = true;
+            }
+        }
+    }
+}
+
+fn extensible_of(cx: &Context, v: JSValue) -> Option<bool> {
+    let o = v.as_object()?;
+    let od = cx.heap.get(o)?;
+    Some(!matches!(shape_of(od), Some(s) if s.sealed || s.frozen))
+}
+
+fn is_frozen(cx: &mut Context, _this: JSValue, args: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
+    let v = arg(args, 0);
+    let o = match v.as_object() {
+        Some(o) => o,
+        None => return Ok(bool_v(false)),
+    };
+    Ok(bool_v(cx.heap.get(o).map_or(false, |od| matches!(shape_of(od), Some(s) if s.frozen))))
+}
+
+fn is_sealed(cx: &mut Context, _this: JSValue, args: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
+    let v = arg(args, 0);
+    let o = match v.as_object() {
+        Some(o) => o,
+        None => return Ok(bool_v(false)),
+    };
+    Ok(bool_v(cx.heap.get(o).map_or(false, |od| matches!(shape_of(od), Some(s) if s.sealed || s.frozen))))
+}
+
+fn is_extensible(cx: &mut Context, _this: JSValue, args: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
+    Ok(bool_v(extensible_of(cx, arg(args, 0)).unwrap_or(false)))
+}
+
+fn from_entries(cx: &mut Context, _this: JSValue, args: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
+    let out = cx.new_plain();
+    let obj = out.as_object().unwrap();
+    let it = cx.get_iterator(arg(args, 0))?;
+    while let Some(item) = cx.iter_step(it)? {
+        let eo = cx.to_object(item)?;
+        let k = cx.get(JSValue::Object(eo), JSValue::from("0"))?;
+        let v = cx.get(JSValue::Object(eo), JSValue::from("1"))?;
+        let key = cx.to_property_key(k)?;
+        cx.define_value(obj, key, v, PropFlags::DEFAULT);
+    }
+    Ok(out)
+}
+
+fn has_own(cx: &mut Context, _this: JSValue, args: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
+    let o = arg_obj(cx, arg(args, 0))?;
+    let k = cx.to_property_key(arg(args, 1))?;
+    Ok(bool_v(has_own_key(cx, o, &k)))
+}
+
+fn is_(cx: &mut Context, _this: JSValue, args: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
+    Ok(bool_v(arg(args, 0).same_value(&arg(args, 1))))
+}
+
+fn assign(cx: &mut Context, _this: JSValue, args: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
+    let t = arg(args, 0);
+    let to = arg_obj(cx, t.clone())?;
+    for src in args.iter().skip(1) {
+        if src.is_nullish() {
+            continue;
+        }
+        if !src.is_object() {
+            continue;
+        }
+        let so = src.as_object().unwrap();
+        for k in own_key_values(cx, so, true) {
+            let v = cx.get(JSValue::Object(so), k.clone())?;
+            cx.set(JSValue::Object(to), k, v, true)?;
+        }
+    }
+    Ok(JSValue::Object(to))
+}
