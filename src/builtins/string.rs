@@ -12,10 +12,10 @@
 //! - `toLowerCase`/`toUpperCase` apply std per-char mappings (ASCII and the
 //!   ß/SS roundtrip match spec; a few final-sigma context rules differ).
 //! - `localeCompare` is code-unit order (no ICU collation).
-//! - Regexp needles route to the regexp engine: with the engine compiling,
-//!   global/sticky/lastIndex/capture paths run below; while `regexp::compile`
-//!   reports unavailable (engine workstream in flight) they raise a TypeError
-//!   stating so. No other code path produces RegExp objects meanwhile.
+//! - Regexp needles route to the regexp engine in `crate::regexp` (spec
+//!   RegExpCreate for string needles too, with a literal-scan fallback only
+//!   if the engine/constructor is absent): global/sticky/lastIndex/captures
+//!   incl. named groups run per spec through `regexp_needle`.
 
 use crate::builtins::{attach_ctor, def_getter, def_method};
 use crate::context::{utf16_len, Context, Realm};
@@ -71,9 +71,9 @@ fn cp_width(u: &[u16], i: usize) -> usize {
 }
 
 fn advance_index(u: &[u16], i: usize, unicode: bool) -> usize {
-    if i >= u.len() {
-        i
-    } else if unicode && cp_width(u, i) == 2 {
+    // spec AdvanceStringIndex: at end-of-string advances by one too, so the
+    // caller's `> len` guard terminates zero-length matches at the end.
+    if unicode && i < u.len() && cp_width(u, i) == 2 {
         i + 2
     } else {
         i + 1
@@ -199,7 +199,8 @@ fn s_from_code_point(cx: &mut Context, _this: JSValue, args: &[JSValue], _f: JSO
 /// undefined); non-object `raw` values cook to a single fallback segment.
 fn s_raw(cx: &mut Context, _this: JSValue, args: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
     let template = args.first().cloned().unwrap_or(JSValue::Undefined);
-    // spec: ToObject(template).raw ?? cooked fallback on the value itself.
+    // spec: ToObject(template).raw; a missing `raw` slot falls back to the
+    // cooked segments on the template itself (documented fallback).
     let raw = if template.is_object() {
         let v = cx.get(template.clone(), JSValue::from("raw"))?;
         if v.is_undefined() {
@@ -208,21 +209,27 @@ fn s_raw(cx: &mut Context, _this: JSValue, args: &[JSValue], _f: JSObject) -> Js
             v
         }
     } else {
-        template.clone()
+        return Err(JsError::type_err("String.raw requires a template object"));
     };
-    let subs = args.len().saturating_sub(1);
     let lenv = cx.get(raw.clone(), JSValue::from("length"))?;
     let lit = to_length(cx.to_number(lenv)?) as usize;
-    let cnt = if lit.saturating_sub(1) < subs { lit.saturating_sub(1) } else { subs };
-    let mut out = String::new();
-    // `cx.get` indexes both objects and string primitives (spec's ToObject).
-    for k in 0..cnt {
-        let e = cx.get(raw.clone(), JSValue::uint(k as u32))?;
-        out.push_str(&cx.to_string(e)?);
-        out.push_str(&cx.to_string(args[1 + k].clone())?);
+    if lit == 0 {
+        return Ok(JSValue::Str(Rc::from("")));
     }
-    let last = cx.get(raw.clone(), JSValue::uint(cnt as u32))?;
-    out.push_str(&cx.to_string(last)?);
+    let args_count = args.len().saturating_sub(1);
+    let mut out = String::new();
+    let mut k = 0usize;
+    while k < lit - 1 {
+        let seg = cx.get(raw.clone(), JSValue::uint(k as u32))?;
+        out.push_str(&cx.to_string(seg)?);
+        if k >= args_count {
+            break;
+        }
+        out.push_str(&cx.to_string(args[1 + k].clone())?);
+        k += 1;
+    }
+    let tail = cx.get(raw.clone(), JSValue::uint((lit - 1) as u32))?;
+    out.push_str(&cx.to_string(tail)?);
     Ok(JSValue::Str(Rc::from(out.as_str())))
 }
 
@@ -252,6 +259,20 @@ fn regexp_needle(cx: &mut Context, rx: JSObject) -> JsResult<Option<(RegExpData,
 
 fn engine_down() -> JsError {
     JsError::type_err("RegExp engine unavailable: a regexp needle requires a live regexp engine")
+}
+
+/// `RegExpCreate(pattern, flags)` via the realm's RegExp constructor.
+/// `Ok(None)` when no RegExp constructor is registered (engine absent), in
+/// which case callers fall back to documented literal semantics.
+fn regexp_from_string(cx: &mut Context, pattern: &str, flags: &str) -> JsResult<Option<JSObject>> {
+    let ctor = match cx.realm().ctors.get("RegExp") {
+        Some(c) => *c,
+        None => return Ok(None),
+    };
+    match cx.construct(JSValue::Object(ctor), &[JSValue::from(pattern), JSValue::from(flags)], None) {
+        Ok(v) => Ok(v.as_object()),
+        Err(e) => Err(e),
+    }
 }
 
 fn number_prop(cx: &mut Context, o: JSObject, name: &str) -> JsResult<f64> {
@@ -479,10 +500,7 @@ fn match_regexp(cx: &mut Context, rx: JSObject, sa: &JSValue) -> JsResult<JSValu
         let li = number_prop(cx, rx, "lastIndex")?.max(0.0) as usize;
         return match re.execute(&su, li) {
             Some(m) => match_result(cx, &re, &m.caps, &su, sa, Some(m.caps[0].map(|c| c.start).unwrap_or(li))),
-            None => {
-                set_last_index(cx, rx, 0.0);
-                Ok(JSValue::Null)
-            }
+            None => Ok(JSValue::Null),
         };
     }
     set_last_index(cx, rx, 0.0);
@@ -617,6 +635,13 @@ fn split_regexp(cx: &mut Context, rx: JSObject, sa: &JSValue, limit: Option<&JSV
                 let ms = m.caps[0].map(|c| c.start).unwrap_or(i);
                 let me = m.caps[0].map(|c| c.end).unwrap_or(i);
                 if me == ms {
+                    if ms > p {
+                        if out.len() >= lim {
+                            break;
+                        }
+                        out.push(s(&su[p..ms.min(su.len())]));
+                        p = ms;
+                    }
                     i = advance_index(&su, ms, fl.unicode);
                     continue;
                 }
@@ -1063,7 +1088,7 @@ fn m_replace_all(cx: &mut Context, this: JSValue, a: &[JSValue], _f: JSObject) -
                 _ => Rc::from(""),
             };
             let fl = LreFlags::parse(&flags);
-            if !fl.global && !fl.sticky {
+            if !fl.global {
                 return Err(JsError::type_err("String.prototype.replaceAll called with a non-global RegExp argument"));
             }
             return replace_regexp(cx, so_o, &JSValue::Str(sa.clone()), rf, true);
@@ -1117,10 +1142,14 @@ fn m_search(cx: &mut Context, this: JSValue, a: &[JSValue], _f: JSObject) -> JsR
             return search_regexp(cx, rx_o, &JSValue::Str(sa.clone()));
         }
     }
-    // String needle: spec routes through a compiled RegExp; without the
-    // engine this is the documented literal-substring fallback.
+    // String needle: spec routes through RegExpCreate; the literal-substring
+    // scan is the documented fallback for an absent engine.
+    let needle = cx.to_string(a.first().cloned().unwrap_or(JSValue::Undefined))?;
+    if let Some(rxo) = regexp_from_string(cx, needle.as_ref(), "")? {
+        return search_regexp(cx, rxo, &JSValue::Str(sa.clone()));
+    }
     let su = units(sa.as_ref());
-    let nu = units(&cx.to_string(a.first().cloned().unwrap_or(JSValue::Undefined))?);
+    let nu = units(&needle);
     Ok(JSValue::int(first_needle(&su, &nu, 0).map(|i| i as i32).unwrap_or(-1)))
 }
 
@@ -1137,19 +1166,17 @@ fn m_match(cx: &mut Context, this: JSValue, a: &[JSValue], _f: JSObject) -> JsRe
             return match_regexp(cx, rx_o, &JSValue::Str(sa.clone()));
         }
     }
-    // spec wraps the string needle in RegExp -> requires the live engine.
+    // spec: RegExpCreate(needle) — engine path when available.
+    let needle = cx.to_string(a.first().cloned().unwrap_or(JSValue::Undefined))?;
+    if let Some(rxo) = regexp_from_string(cx, needle.as_ref(), "")? {
+        return match_regexp(cx, rxo, &JSValue::Str(sa.clone()));
+    }
     Err(engine_down())
 }
 
 fn m_match_all(cx: &mut Context, this: JSValue, a: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
     let sa = this_string(cx, this)?;
     if let Some(rx_o) = a.first().cloned().unwrap_or(JSValue::Undefined).as_object() {
-        let mam = cx.realm().wks.match_all.clone();
-        if let Some(mo) = cx.get(JSValue::Object(rx_o), mam)?.as_object() {
-            if cx.is_callable(mo) {
-                return cx.call(JSValue::Object(mo), JSValue::Object(rx_o), &[JSValue::Str(sa.clone())]);
-            }
-        }
         if matches!(cx.heap.get(rx_o), Some(ObjectData::RegExp { .. })) {
             let flags = match cx.heap.get(rx_o) {
                 Some(ObjectData::RegExp { flags, .. }) => flags.clone(),
@@ -1158,8 +1185,21 @@ fn m_match_all(cx: &mut Context, this: JSValue, a: &[JSValue], _f: JSObject) -> 
             if !LreFlags::parse(&flags).global {
                 return Err(JsError::type_err(".matchAll() requires a global regexp, use /g"));
             }
+        }
+        let mam = cx.realm().wks.match_all.clone();
+        if let Some(mo) = cx.get(JSValue::Object(rx_o), mam)?.as_object() {
+            if cx.is_callable(mo) {
+                return cx.call(JSValue::Object(mo), JSValue::Object(rx_o), &[JSValue::Str(sa.clone())]);
+            }
+        }
+        if matches!(cx.heap.get(rx_o), Some(ObjectData::RegExp { .. })) {
             return match_all_regexp(cx, rx_o, &JSValue::Str(sa.clone()));
         }
+    }
+    // String needle: spec RegExpCreate(needle, "g").
+    let needle = cx.to_string(a.first().cloned().unwrap_or(JSValue::Undefined))?;
+    if let Some(rxo) = regexp_from_string(cx, needle.as_ref(), "g")? {
+        return match_all_regexp(cx, rxo, &JSValue::Str(sa.clone()));
     }
     Err(engine_down())
 }
@@ -1241,6 +1281,8 @@ pub fn install(cx: &mut Context, realm: &mut Realm) {
     cx.define_value(co,k,v, PropFlags::HIDDEN);
 
     let proto = realm.string_proto;
+    let ck = PropKey::Atom(cx.intern("constructor"));
+    cx.define_value(proto, ck, ctor.clone(), PropFlags::HIDDEN_CONSTRUCTOR_FOR_PROTO);
     def_getter(cx, proto, "length", get_length, None);
     def_method(cx, proto, "toString", 0, m_to_string);
     def_method(cx, proto, "valueOf", 0, m_value_of);

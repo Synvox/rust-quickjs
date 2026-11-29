@@ -20,7 +20,7 @@
 
 use crate::context::{Context, NativeFn, Realm};
 use crate::error::{JsError, JsResult};
-use crate::object::{ObjectData, Prop, PropFlags, PropKey, JSObject};
+use crate::object::{JSObject, ObjectData, Prop, PropFlags, PropKey};
 use crate::runtime::Flow;
 use crate::value::{Atom, JSValue};
 use std::rc::Rc;
@@ -67,19 +67,34 @@ fn is_flagged(cx: &Context, o: JSObject, name: &str) -> bool {
 fn bump(cx: &mut Context, cap: JSObject, name: &str, by: f64) -> JsResult<f64> {
     let cur = cx.to_number(read_hidden(cx, cap, name))?;
     let next = cur + by;
-    cx.set(JSValue::Object(cap), JSValue::from(name), JSValue::from(next), false)?;
+    cx.set(
+        JSValue::Object(cap),
+        JSValue::from(name),
+        JSValue::from(next),
+        false,
+    )?;
     Ok(next)
 }
 
 /// Append to a dense array (internal ⇒ non-strict set).
 fn push_elem(cx: &mut Context, arr: JSObject, v: JSValue) -> JsResult<()> {
     let n = cx.array_len(arr);
-    cx.set(JSValue::Object(arr), JSValue::from(Rc::<str>::from(n.to_string())), v, false)
+    cx.set(
+        JSValue::Object(arr),
+        JSValue::from(Rc::<str>::from(n.to_string())),
+        v,
+        false,
+    )
 }
 
 /// Write a dense slot by index.
 fn set_elem(cx: &mut Context, arr: JSObject, i: usize, v: JSValue) -> JsResult<()> {
-    cx.set(JSValue::Object(arr), JSValue::from(Rc::<str>::from(i.to_string())), v, false)
+    cx.set(
+        JSValue::Object(arr),
+        JSValue::from(Rc::<str>::from(i.to_string())),
+        v,
+        false,
+    )
 }
 
 /// The value a rejected promise carries when the engine raised `e`.
@@ -101,13 +116,19 @@ fn to_thrown(cx: &mut Context, e: JsError) -> JSValue {
 fn this_promise(cx: &mut Context, this: JSValue) -> JsResult<JSObject> {
     match this {
         JSValue::Object(o) if matches!(cx.heap.get(o), Some(ObjectData::Promise { .. })) => Ok(o),
-        _ => Err(cx.throw_err("TypeError", "Promise.prototype method requires a Promise receiver")),
+        _ => Err(cx.throw_err(
+            "TypeError",
+            "Promise.prototype method requires a Promise receiver",
+        )),
     }
 }
 
 #[inline]
 fn is_promise(cx: &Context, v: JSValue) -> bool {
-    matches!(v.as_object().and_then(|o| cx.heap.get(o)), Some(ObjectData::Promise { .. }))
+    matches!(
+        v.as_object().and_then(|o| cx.heap.get(o)),
+        Some(ObjectData::Promise { .. })
+    )
 }
 
 fn is_thenable(cx: &mut Context, v: JSValue) -> JsResult<bool> {
@@ -144,16 +165,22 @@ fn cap_ref(cx: &mut Context, cap: JSObject) -> JSObject {
 /// `{status:"fulfilled"|"rejected", value|reason}` record for `allSettled`.
 fn settled_record(cx: &mut Context, rejected: bool, v: JSValue) -> JSValue {
     let o = cx.new_plain().as_object().unwrap();
-    cx.define_value(o, key(cx, "status"), JSValue::from(if rejected { "rejected" } else { "fulfilled" }), PropFlags::DEFAULT);
+    cx.define_value(
+        o,
+        key(cx, "status"),
+        JSValue::from(if rejected { "rejected" } else { "fulfilled" }),
+        PropFlags::DEFAULT,
+    );
     let vk = key(cx, if rejected { "reason" } else { "value" });
     cx.define_value(o, vk, v, PropFlags::DEFAULT);
     JSValue::Object(o)
 }
 
 /// Write one aggregate slot, then countdown-settle `$p` with the results.
-fn put_slot(cx: &mut Context, cap: JSObject, d: JSObject, val: JSValue) -> JsResult<()> {
+/// Yields `Undefined` so the aggregate trampolines can tail-call it.
+fn put_slot(cx: &mut Context, cap: JSObject, d: JSObject, val: JSValue) -> JsResult<JSValue> {
     if is_flagged(cx, cap, "$done") {
-        return Ok(());
+        return Ok(JSValue::Undefined);
     }
     let idx = cx.to_number(read_hidden(cx, d, "$idx"))?.max(0.0) as usize;
     if let Some(sink) = read_hidden(cx, cap, "$sink").as_object() {
@@ -167,7 +194,7 @@ fn put_slot(cx: &mut Context, cap: JSObject, d: JSObject, val: JSValue) -> JsRes
             cx.settle(po, true, snapshot)?;
         }
     }
-    Ok(())
+    Ok(JSValue::Undefined)
 }
 
 /// `{$cap, ...}` payload of a combinator continuation.
@@ -180,18 +207,32 @@ fn hook_data(cx: &Context, f: JSObject) -> Option<(JSObject, JSObject)> {
 // ———————————————————————————————————————————————————— trampolines ———
 
 /// Aggregate fulfillment: store the value in its slot (`allSettled` boxes it).
-fn slot_fulfill_tramp(cx: &mut Context, _this: JSValue, args: &[JSValue], f: JSObject) -> JsResult<JSValue> {
+fn slot_fulfill_tramp(
+    cx: &mut Context,
+    _this: JSValue,
+    args: &[JSValue],
+    f: JSObject,
+) -> JsResult<JSValue> {
     let (d, cap) = match hook_data(cx, f) {
         Some(p) => p,
         None => return Ok(JSValue::Undefined),
     };
     let v = args.first().cloned().unwrap_or(JSValue::Undefined);
-    let val = if is_flagged(cx, d, "$settled") { settled_record(cx, false, v) } else { v };
+    let val = if is_flagged(cx, d, "$settled") {
+        settled_record(cx, false, v)
+    } else {
+        v
+    };
     put_slot(cx, cap, d, val)
 }
 
 /// Aggregate rejection: `allSettled` boxes it into its slot; `all` rejects once.
-fn slot_reject_tramp(cx: &mut Context, _this: JSValue, args: &[JSValue], f: JSObject) -> JsResult<JSValue> {
+fn slot_reject_tramp(
+    cx: &mut Context,
+    _this: JSValue,
+    args: &[JSValue],
+    f: JSObject,
+) -> JsResult<JSValue> {
     let (d, cap) = match hook_data(cx, f) {
         Some(p) => p,
         None => return Ok(JSValue::Undefined),
@@ -205,13 +246,18 @@ fn slot_reject_tramp(cx: &mut Context, _this: JSValue, args: &[JSValue], f: JSOb
         if let Some(po) = read_hidden(cx, cap, "$p").as_object() {
             cx.settle(po, false, reason)?;
         }
-        return Ok(());
+        return Ok(JSValue::Undefined);
     }
     put_slot(cx, cap, d, settled_record(cx, true, reason))
 }
 
 /// `race` / `any` first-settlement hook: `$reject` flips the polarity.
-fn first_settle_tramp(cx: &mut Context, _this: JSValue, args: &[JSValue], f: JSObject) -> JsResult<JSValue> {
+fn first_settle_tramp(
+    cx: &mut Context,
+    _this: JSValue,
+    args: &[JSValue],
+    f: JSObject,
+) -> JsResult<JSValue> {
     let (d, cap) = match hook_data(cx, f) {
         Some(p) => p,
         None => return Ok(JSValue::Undefined),
@@ -229,7 +275,12 @@ fn first_settle_tramp(cx: &mut Context, _this: JSValue, args: &[JSValue], f: JSO
 
 /// `any` rejection hook: accumulate reasons, then reject with an
 /// `AggregateError` once every tracked promise has rejected.
-fn any_reject_tramp(cx: &mut Context, _this: JSValue, args: &[JSValue], f: JSObject) -> JsResult<JSValue> {
+fn any_reject_tramp(
+    cx: &mut Context,
+    _this: JSValue,
+    args: &[JSValue],
+    f: JSObject,
+) -> JsResult<JSValue> {
     let (_d, cap) = match hook_data(cx, f) {
         Some(p) => p,
         None => return Ok(JSValue::Undefined),
@@ -241,7 +292,11 @@ fn any_reject_tramp(cx: &mut Context, _this: JSValue, args: &[JSValue], f: JSObj
         Some(o) => o,
         None => return Ok(JSValue::Undefined),
     };
-    push_elem(cx, errs, args.first().cloned().unwrap_or(JSValue::Undefined))?;
+    push_elem(
+        cx,
+        errs,
+        args.first().cloned().unwrap_or(JSValue::Undefined),
+    )?;
     let rem = bump(cx, cap, "$remaining", -1.0)?;
     if rem <= 0.0 {
         flag(cx, cap, "$done");
@@ -260,7 +315,12 @@ fn any_reject_tramp(cx: &mut Context, _this: JSValue, args: &[JSValue], f: JSObj
 
 /// Fulfil `$p` with the captured `$value`: `finally` passthrough, released
 /// once the callback's own promise has settled.
-fn passthrough_tramp(cx: &mut Context, _this: JSValue, _args: &[JSValue], f: JSObject) -> JsResult<JSValue> {
+fn passthrough_tramp(
+    cx: &mut Context,
+    _this: JSValue,
+    _args: &[JSValue],
+    f: JSObject,
+) -> JsResult<JSValue> {
     let d = match cx.fn_data(f).as_object() {
         Some(o) => o,
         None => return Ok(JSValue::Undefined),
@@ -274,7 +334,12 @@ fn passthrough_tramp(cx: &mut Context, _this: JSValue, _args: &[JSValue], f: JSO
 
 /// Reject `$p` with the captured `$value`: re-raise the original reason after
 /// a `finally` callback's promise fulfilled.
-fn reraise_tramp(cx: &mut Context, _this: JSValue, _args: &[JSValue], f: JSObject) -> JsResult<JSValue> {
+fn reraise_tramp(
+    cx: &mut Context,
+    _this: JSValue,
+    _args: &[JSValue],
+    f: JSObject,
+) -> JsResult<JSValue> {
     let d = match cx.fn_data(f).as_object() {
         Some(o) => o,
         None => return Ok(JSValue::Undefined),
@@ -288,7 +353,12 @@ fn reraise_tramp(cx: &mut Context, _this: JSValue, _args: &[JSValue], f: JSObjec
 
 /// Settle `$p` with the argument a foreign thenable handed us (`finally`);
 /// `$resolve` marks the positive side.
-fn settle_with_arg_tramp(cx: &mut Context, _this: JSValue, args: &[JSValue], f: JSObject) -> JsResult<JSValue> {
+fn settle_with_arg_tramp(
+    cx: &mut Context,
+    _this: JSValue,
+    args: &[JSValue],
+    f: JSObject,
+) -> JsResult<JSValue> {
     let d = match cx.fn_data(f).as_object() {
         Some(o) => o,
         None => return Ok(JSValue::Undefined),
@@ -302,7 +372,12 @@ fn settle_with_arg_tramp(cx: &mut Context, _this: JSValue, args: &[JSValue], f: 
 
 /// `finally` on fulfillment: run `fn`, wait out a thenable result, then hand
 /// the original value straight through.
-fn finally_fulfilled_tramp(cx: &mut Context, _this: JSValue, args: &[JSValue], f: JSObject) -> JsResult<JSValue> {
+fn finally_fulfilled_tramp(
+    cx: &mut Context,
+    _this: JSValue,
+    args: &[JSValue],
+    f: JSObject,
+) -> JsResult<JSValue> {
     let d = match cx.fn_data(f).as_object() {
         Some(o) => o,
         None => return Ok(JSValue::Undefined),
@@ -317,11 +392,21 @@ fn finally_fulfilled_tramp(cx: &mut Context, _this: JSValue, args: &[JSValue], f
                 let pf = cx.new_plain().as_object().unwrap();
                 write_hidden(cx, pf, "$p", JSValue::Object(inner));
                 write_hidden(cx, pf, "$value", arg);
-                let on_f = cx.new_native_fn("finally.passthrough", 0, passthrough_tramp, JSValue::Object(pf));
+                let on_f = cx.new_native_fn(
+                    "finally.passthrough",
+                    0,
+                    passthrough_tramp,
+                    JSValue::Object(pf),
+                );
                 let pr = cx.new_plain().as_object().unwrap();
                 write_hidden(cx, pr, "$p", JSValue::Object(inner));
                 flag(cx, pr, "$reject");
-                let on_r = cx.new_native_fn("finally.thenable", 1, settle_with_arg_tramp, JSValue::Object(pr));
+                let on_r = cx.new_native_fn(
+                    "finally.thenable",
+                    1,
+                    settle_with_arg_tramp,
+                    JSValue::Object(pr),
+                );
                 let then = cx.get(v.clone(), JSValue::from("then"))?;
                 cx.call(then, v, &[on_f, on_r])?;
                 return Ok(JSValue::Object(inner));
@@ -334,7 +419,12 @@ fn finally_fulfilled_tramp(cx: &mut Context, _this: JSValue, args: &[JSValue], f
 
 /// `finally` on rejection: run `fn`; a throw (or a rejecting thenable result)
 /// replaces the reason, otherwise the original reason re-raises.
-fn finally_rejected_tramp(cx: &mut Context, _this: JSValue, args: &[JSValue], f: JSObject) -> JsResult<JSValue> {
+fn finally_rejected_tramp(
+    cx: &mut Context,
+    _this: JSValue,
+    args: &[JSValue],
+    f: JSObject,
+) -> JsResult<JSValue> {
     let d = match cx.fn_data(f).as_object() {
         Some(o) => o,
         None => return Err(cx.throw_err("TypeError", "finally receiver lost")),
@@ -350,11 +440,17 @@ fn finally_rejected_tramp(cx: &mut Context, _this: JSValue, args: &[JSValue], f:
                 write_hidden(cx, pf, "$p", JSValue::Object(inner));
                 write_hidden(cx, pf, "$value", reason);
                 flag(cx, pf, "$reject");
-                let on_f = cx.new_native_fn("finally.reraise", 0, reraise_tramp, JSValue::Object(pf));
+                let on_f =
+                    cx.new_native_fn("finally.reraise", 0, reraise_tramp, JSValue::Object(pf));
                 // callback's promise rejected -> the NEW reason wins
                 let pr = cx.new_plain().as_object().unwrap();
                 write_hidden(cx, pr, "$p", JSValue::Object(inner));
-                let on_r = cx.new_native_fn("finally.thenable", 1, settle_with_arg_tramp, JSValue::Object(pr));
+                let on_r = cx.new_native_fn(
+                    "finally.thenable",
+                    1,
+                    settle_with_arg_tramp,
+                    JSValue::Object(pr),
+                );
                 let then = cx.get(v.clone(), JSValue::from("then"))?;
                 cx.call(then, v, &[on_f, on_r])?;
                 return Ok(JSValue::Object(inner));
@@ -370,7 +466,12 @@ fn finally_rejected_tramp(cx: &mut Context, _this: JSValue, args: &[JSValue], f:
 /// `new Promise(executor)`: a non-callable executor is a TypeError; the
 /// executor runs synchronously with `(resolve, reject)`; a throwing executor
 /// rejects the new promise.
-fn promise_ctor(cx: &mut Context, _inst: JSObject, args: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
+fn promise_ctor(
+    cx: &mut Context,
+    _inst: JSObject,
+    args: &[JSValue],
+    _f: JSObject,
+) -> JsResult<JSValue> {
     let executor = args.first().cloned().unwrap_or(JSValue::Undefined);
     match executor.as_object() {
         Some(o) if cx.is_callable(o) => {}
@@ -383,20 +484,46 @@ fn promise_ctor(cx: &mut Context, _inst: JSObject, args: &[JSValue], _f: JSObjec
     Ok(JSValue::Object(po))
 }
 
-fn promise_then(cx: &mut Context, this: JSValue, args: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
+/// A handler slot: only callable values pass through as reactions; anything
+/// else (missing or non-callable) becomes `Undefined`, which `Context::then`
+/// settles directly — the spec's identity pass-through — rather than
+/// enqueueing a call that would throw.
+fn handler_slot(cx: &Context, args: &[JSValue], i: usize) -> JSValue {
+    match args.get(i) {
+        Some(v @ JSValue::Object(o)) if cx.is_callable(*o) => v.clone(),
+        _ => JSValue::Undefined,
+    }
+}
+
+fn promise_then(
+    cx: &mut Context,
+    this: JSValue,
+    args: &[JSValue],
+    _f: JSObject,
+) -> JsResult<JSValue> {
     let po = this_promise(cx, this)?;
-    let on_f = args.first().cloned().unwrap_or(JSValue::Undefined);
-    let on_r = args.get(1).cloned().unwrap_or(JSValue::Undefined);
+    let on_f = handler_slot(cx, args, 0);
+    let on_r = handler_slot(cx, args, 1);
     cx.then(po, on_f, on_r)
 }
 
-fn promise_catch(cx: &mut Context, this: JSValue, args: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
+fn promise_catch(
+    cx: &mut Context,
+    this: JSValue,
+    args: &[JSValue],
+    _f: JSObject,
+) -> JsResult<JSValue> {
     let po = this_promise(cx, this)?;
-    let on_r = args.first().cloned().unwrap_or(JSValue::Undefined);
+    let on_r = handler_slot(cx, args, 0);
     cx.then(po, JSValue::Undefined, on_r)
 }
 
-fn promise_finally(cx: &mut Context, this: JSValue, args: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
+fn promise_finally(
+    cx: &mut Context,
+    this: JSValue,
+    args: &[JSValue],
+    _f: JSObject,
+) -> JsResult<JSValue> {
     let po = this_promise(cx, this)?;
     let fnv = args.first().cloned().unwrap_or(JSValue::Undefined);
     if !fnv.as_object().map_or(false, |o| cx.is_callable(o)) {
@@ -405,16 +532,36 @@ fn promise_finally(cx: &mut Context, this: JSValue, args: &[JSValue], _f: JSObje
     }
     let d = cx.new_plain().as_object().unwrap();
     write_hidden(cx, d, "$fn", fnv);
-    let on_f = cx.new_native_fn("finally.onFulfilled", 1, finally_fulfilled_tramp, JSValue::Object(d));
-    let on_r = cx.new_native_fn("finally.onRejected", 1, finally_rejected_tramp, JSValue::Object(d));
+    let on_f = cx.new_native_fn(
+        "finally.onFulfilled",
+        1,
+        finally_fulfilled_tramp,
+        JSValue::Object(d),
+    );
+    let on_r = cx.new_native_fn(
+        "finally.onRejected",
+        1,
+        finally_rejected_tramp,
+        JSValue::Object(d),
+    );
     cx.then(po, on_f, on_r)
 }
 
-fn promise_class_get(cx: &mut Context, _this: JSValue, _args: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
+fn promise_class_get(
+    cx: &mut Context,
+    _this: JSValue,
+    _args: &[JSValue],
+    _f: JSObject,
+) -> JsResult<JSValue> {
     Ok(JSValue::from("Promise"))
 }
 
-fn species_get(cx: &mut Context, this: JSValue, _args: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
+fn species_get(
+    cx: &mut Context,
+    this: JSValue,
+    _args: &[JSValue],
+    _f: JSObject,
+) -> JsResult<JSValue> {
     Ok(this)
 }
 
@@ -423,7 +570,12 @@ fn species_get(cx: &mut Context, this: JSValue, _args: &[JSValue], _f: JSObject)
 /// `Promise.resolve(v)`: a promise built by this constructor comes back
 /// untouched; anything else becomes a fresh promise settled with `v`, so
 /// thenables are adopted by `Context::settle`.
-fn promise_resolve(cx: &mut Context, this: JSValue, args: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
+fn promise_resolve(
+    cx: &mut Context,
+    this: JSValue,
+    args: &[JSValue],
+    _f: JSObject,
+) -> JsResult<JSValue> {
     let v = args.first().cloned().unwrap_or(JSValue::Undefined);
     if is_promise(cx, v) {
         let ctor = cx.get(v.clone(), JSValue::from("constructor"))?;
@@ -434,7 +586,12 @@ fn promise_resolve(cx: &mut Context, this: JSValue, args: &[JSValue], _f: JSObje
     cx.promise_with(true, v)
 }
 
-fn promise_reject(cx: &mut Context, _this: JSValue, args: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
+fn promise_reject(
+    cx: &mut Context,
+    _this: JSValue,
+    args: &[JSValue],
+    _f: JSObject,
+) -> JsResult<JSValue> {
     cx.promise_with(false, args.first().cloned().unwrap_or(JSValue::Undefined))
 }
 
@@ -463,15 +620,38 @@ fn feed_sink(cx: &mut Context, cap: JSObject, iterable: JSValue, settled: bool) 
             flag(cx, d, "$settled");
         }
         let dv = JSValue::Object(d);
-        let on_f = cx.new_native_fn(if settled { "allSettled.fulfilled" } else { "all.fulfilled" }, 1, slot_fulfill_tramp, dv.clone());
-        let on_r = cx.new_native_fn(if settled { "allSettled.rejected" } else { "all.rejected" }, 1, slot_reject_tramp, dv);
+        let on_f = cx.new_native_fn(
+            if settled {
+                "allSettled.fulfilled"
+            } else {
+                "all.fulfilled"
+            },
+            1,
+            slot_fulfill_tramp,
+            dv.clone(),
+        );
+        let on_r = cx.new_native_fn(
+            if settled {
+                "allSettled.rejected"
+            } else {
+                "all.rejected"
+            },
+            1,
+            slot_reject_tramp,
+            dv,
+        );
         cx.then(wo, on_f, on_r)?;
         idx += 1;
     }
     Ok(())
 }
 
-fn promise_all(cx: &mut Context, _this: JSValue, args: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
+fn promise_all(
+    cx: &mut Context,
+    _this: JSValue,
+    args: &[JSValue],
+    _f: JSObject,
+) -> JsResult<JSValue> {
     let iterable = args.first().cloned().unwrap_or(JSValue::Undefined);
     let (po, _, _) = cx.new_promise();
     let cap = sink_cap(cx, po);
@@ -486,7 +666,12 @@ fn promise_all(cx: &mut Context, _this: JSValue, args: &[JSValue], _f: JSObject)
     Ok(JSValue::Object(po))
 }
 
-fn promise_all_settled(cx: &mut Context, _this: JSValue, args: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
+fn promise_all_settled(
+    cx: &mut Context,
+    _this: JSValue,
+    args: &[JSValue],
+    _f: JSObject,
+) -> JsResult<JSValue> {
     let iterable = args.first().cloned().unwrap_or(JSValue::Undefined);
     let (po, _, _) = cx.new_promise();
     let cap = sink_cap(cx, po);
@@ -501,7 +686,12 @@ fn promise_all_settled(cx: &mut Context, _this: JSValue, args: &[JSValue], _f: J
     Ok(JSValue::Object(po))
 }
 
-fn promise_race(cx: &mut Context, _this: JSValue, args: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
+fn promise_race(
+    cx: &mut Context,
+    _this: JSValue,
+    args: &[JSValue],
+    _f: JSObject,
+) -> JsResult<JSValue> {
     let iterable = args.first().cloned().unwrap_or(JSValue::Undefined);
     let (po, _, _) = cx.new_promise();
     let cap = first_cap(cx, po);
@@ -520,8 +710,10 @@ fn promise_race(cx: &mut Context, _this: JSValue, args: &[JSValue], _f: JSObject
             let df = cap_ref(cx, cap);
             let dr = cap_ref(cx, cap);
             flag(cx, dr, "$reject");
-            let on_f = cx.new_native_fn("race.fulfilled", 1, first_settle_tramp, JSValue::Object(df));
-            let on_r = cx.new_native_fn("race.rejected", 1, first_settle_tramp, JSValue::Object(dr));
+            let on_f =
+                cx.new_native_fn("race.fulfilled", 1, first_settle_tramp, JSValue::Object(df));
+            let on_r =
+                cx.new_native_fn("race.rejected", 1, first_settle_tramp, JSValue::Object(dr));
             cx.then(wo, on_f, on_r)?;
         }
         Ok(())
@@ -532,7 +724,12 @@ fn promise_race(cx: &mut Context, _this: JSValue, args: &[JSValue], _f: JSObject
     Ok(JSValue::Object(po))
 }
 
-fn promise_any(cx: &mut Context, _this: JSValue, args: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
+fn promise_any(
+    cx: &mut Context,
+    _this: JSValue,
+    args: &[JSValue],
+    _f: JSObject,
+) -> JsResult<JSValue> {
     let iterable = args.first().cloned().unwrap_or(JSValue::Undefined);
     let (po, _, _) = cx.new_promise();
     let cap = first_cap(cx, po);
@@ -553,7 +750,8 @@ fn promise_any(cx: &mut Context, _this: JSValue, args: &[JSValue], _f: JSObject)
             };
             let df = cap_ref(cx, cap);
             let dr = cap_ref(cx, cap);
-            let on_f = cx.new_native_fn("any.fulfilled", 1, first_settle_tramp, JSValue::Object(df));
+            let on_f =
+                cx.new_native_fn("any.fulfilled", 1, first_settle_tramp, JSValue::Object(df));
             let on_r = cx.new_native_fn("any.rejected", 1, any_reject_tramp, JSValue::Object(dr));
             cx.then(wo, on_f, on_r)?;
         }
@@ -575,8 +773,22 @@ pub fn install(cx: &mut Context, realm: &mut Realm) {
 
     // `%Promise.prototype%` is the realm's, so promises allocated by
     // `Context::new_promise` inherit exactly these methods.
-    cx.define_value(ctor_o, key(cx, "prototype"), JSValue::Object(proto), PropFlags { writable: true, enumerable: false, configurable: false });
-    cx.define_value(proto, key(cx, "constructor"), ctor.clone(), PropFlags::HIDDEN_CONSTRUCTOR_FOR_PROTO);
+    cx.define_value(
+        ctor_o,
+        key(cx, "prototype"),
+        JSValue::Object(proto),
+        PropFlags {
+            writable: true,
+            enumerable: false,
+            configurable: false,
+        },
+    );
+    cx.define_value(
+        proto,
+        key(cx, "constructor"),
+        ctor.clone(),
+        PropFlags::HIDDEN_CONSTRUCTOR_FOR_PROTO,
+    );
 
     let methods: [(&str, usize, NativeFn); 3] = [
         ("then", 2, promise_then),
@@ -590,9 +802,24 @@ pub fn install(cx: &mut Context, realm: &mut Realm) {
 
     // `Promise[@@toStringTag]` is "Promise"; instances report it through
     // their `ObjKind::Promise` shape (builtins::object::internal_class).
-    let tt_get = cx.new_native_fn("get [Symbol.toStringTag]", 0, promise_class_get, JSValue::Undefined);
+    let tt_get = cx.new_native_fn(
+        "get [Symbol.toStringTag]",
+        0,
+        promise_class_get,
+        JSValue::Undefined,
+    );
     let ttk = PropKey::symbol(cx.realm().wks.to_string_tag.as_symbol().unwrap());
-    cx.define_accessor(ctor_o, ttk, tt_get, JSValue::Undefined, PropFlags { writable: false, enumerable: false, configurable: true });
+    cx.define_accessor(
+        ctor_o,
+        ttk,
+        tt_get,
+        JSValue::Undefined,
+        PropFlags {
+            writable: false,
+            enumerable: false,
+            configurable: true,
+        },
+    );
 
     let statics: [(&str, usize, NativeFn); 6] = [
         ("resolve", 1, promise_resolve),
@@ -608,7 +835,17 @@ pub fn install(cx: &mut Context, realm: &mut Realm) {
     }
     let sp = cx.new_native_fn("get [Symbol.species]", 0, species_get, JSValue::Undefined);
     let spk = PropKey::symbol(cx.realm().wks.species.as_symbol().unwrap());
-    cx.define_accessor(ctor_o, spk, sp, JSValue::Undefined, PropFlags { writable: false, enumerable: false, configurable: true });
+    cx.define_accessor(
+        ctor_o,
+        spk,
+        sp,
+        JSValue::Undefined,
+        PropFlags {
+            writable: false,
+            enumerable: false,
+            configurable: true,
+        },
+    );
 
     crate::builtins::attach_ctor(cx, realm, "Promise", ctor);
 }
@@ -681,7 +918,10 @@ mod tests {
     }
 
     fn tags(cx: &Context, sink: JSObject) -> Vec<String> {
-        cx.array_elems(sink).iter().filter_map(|v| v.as_str().map(|s| s.to_string())).collect()
+        cx.array_elems(sink)
+            .iter()
+            .filter_map(|v| v.as_str().map(|s| s.to_string()))
+            .collect()
     }
 
     /// Callback: append `$data.$tag` to `$data.$sink`, pass its argument on.
@@ -692,7 +932,12 @@ mod tests {
         cx.new_native_fn("tagFn", 1, tag_tramp, JSValue::Object(d))
     }
 
-    fn tag_tramp(cx: &mut Context, _this: JSValue, args: &[JSValue], f: JSObject) -> JsResult<JSValue> {
+    fn tag_tramp(
+        cx: &mut Context,
+        _this: JSValue,
+        args: &[JSValue],
+        f: JSObject,
+    ) -> JsResult<JSValue> {
         let d = cx.fn_data(f).as_object().unwrap();
         let snk = read_hidden(cx, d, "$sink").as_object().unwrap();
         push_elem(cx, snk, read_hidden(cx, d, "$tag"))?;
@@ -704,7 +949,12 @@ mod tests {
         cx.new_native_fn("constFn", 0, const_tramp, v)
     }
 
-    fn const_tramp(cx: &mut Context, _this: JSValue, _args: &[JSValue], f: JSObject) -> JsResult<JSValue> {
+    fn const_tramp(
+        cx: &mut Context,
+        _this: JSValue,
+        _args: &[JSValue],
+        f: JSObject,
+    ) -> JsResult<JSValue> {
         Ok(cx.fn_data(f))
     }
 
@@ -713,9 +963,16 @@ mod tests {
         cx.new_native_fn("addFn", 1, add_tramp, num(k))
     }
 
-    fn add_tramp(cx: &mut Context, _this: JSValue, args: &[JSValue], f: JSObject) -> JsResult<JSValue> {
+    fn add_tramp(
+        cx: &mut Context,
+        _this: JSValue,
+        args: &[JSValue],
+        f: JSObject,
+    ) -> JsResult<JSValue> {
         let k = cx.fn_data(f).as_number().unwrap_or(0.0);
-        Ok(num(args.first().and_then(|v| v.as_number()).unwrap_or(0.0) + k))
+        Ok(num(
+            args.first().and_then(|v| v.as_number()).unwrap_or(0.0) + k
+        ))
     }
 
     /// Callback: throw `Throw($data)`.
@@ -723,12 +980,22 @@ mod tests {
         cx.new_native_fn("throwFn", 1, throw_tramp, v)
     }
 
-    fn throw_tramp(_cx: &mut Context, _this: JSValue, _args: &[JSValue], f: JSObject) -> JsResult<JSValue> {
+    fn throw_tramp(
+        _cx: &mut Context,
+        _this: JSValue,
+        _args: &[JSValue],
+        f: JSObject,
+    ) -> JsResult<JSValue> {
         Err(JsError::type_err("threw"))
     }
 
     /// Callback: engine-level TypeError (upgraded to a real error object).
-    fn type_err_fn(_cx: &mut Context, _this: JSValue, _args: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
+    fn type_err_fn(
+        _cx: &mut Context,
+        _this: JSValue,
+        _args: &[JSValue],
+        _f: JSObject,
+    ) -> JsResult<JSValue> {
         Err(JsError::type_err("nope"))
     }
 
@@ -740,7 +1007,12 @@ mod tests {
         cx.new_native_fn("spyFn", 2, spy_tramp, JSValue::Object(d))
     }
 
-    fn spy_tramp(cx: &mut Context, this: JSValue, args: &[JSValue], f: JSObject) -> JsResult<JSValue> {
+    fn spy_tramp(
+        cx: &mut Context,
+        this: JSValue,
+        args: &[JSValue],
+        f: JSObject,
+    ) -> JsResult<JSValue> {
         let d = cx.fn_data(f).as_object().unwrap();
         let snk = read_hidden(cx, d, "$sink").as_object().unwrap();
         let op = read_hidden(cx, d, "$op");
@@ -779,19 +1051,39 @@ mod tests {
         Spy,
     }
 
-    fn then_fulfill_tramp(cx: &mut Context, _this: JSValue, args: &[JSValue], f: JSObject) -> JsResult<JSValue> {
+    fn then_fulfill_tramp(
+        cx: &mut Context,
+        _this: JSValue,
+        args: &[JSValue],
+        f: JSObject,
+    ) -> JsResult<JSValue> {
         cx.call(args[0].clone(), JSValue::Undefined, &[cx.fn_data(f)])
     }
 
-    fn then_reject_tramp(cx: &mut Context, _this: JSValue, args: &[JSValue], f: JSObject) -> JsResult<JSValue> {
+    fn then_reject_tramp(
+        cx: &mut Context,
+        _this: JSValue,
+        args: &[JSValue],
+        f: JSObject,
+    ) -> JsResult<JSValue> {
         cx.call(args[1].clone(), JSValue::Undefined, &[cx.fn_data(f)])
     }
 
-    fn then_silent_tramp(_cx: &mut Context, _this: JSValue, _args: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
+    fn then_silent_tramp(
+        _cx: &mut Context,
+        _this: JSValue,
+        _args: &[JSValue],
+        _f: JSObject,
+    ) -> JsResult<JSValue> {
         Ok(JSValue::Undefined)
     }
 
-    fn spy_then_tramp(cx: &mut Context, _this: JSValue, args: &[JSValue], f: JSObject) -> JsResult<JSValue> {
+    fn spy_then_tramp(
+        cx: &mut Context,
+        _this: JSValue,
+        args: &[JSValue],
+        f: JSObject,
+    ) -> JsResult<JSValue> {
         // `$data` is the sink here; record both continuation types, then adopt
         let snk = cx.fn_data(f).as_object().unwrap();
         push_elem(cx, snk, txt(cx.typeof_value(args[0].clone())))?;
@@ -838,14 +1130,24 @@ mod tests {
         let cx = cx();
         let p = ctor(&cx);
         assert_eq!(cx.typeof_value(p.clone()), "function");
-        assert_eq!(s(cx.get(p.clone(), JSValue::from("name")).unwrap()), "Promise");
-        assert_eq!(cx.get(p.clone(), JSValue::from("length")).unwrap().as_number(), Some(1.0));
+        assert_eq!(
+            s(cx.get(p.clone(), JSValue::from("name")).unwrap()),
+            "Promise"
+        );
+        assert_eq!(
+            cx.get(p.clone(), JSValue::from("length"))
+                .unwrap()
+                .as_number(),
+            Some(1.0)
+        );
     }
 
     #[test]
     fn ctor_to_string_tag_is_promise() {
         let mut cx = cx();
-        let tt = cx.get(ctor(&cx), cx.realm().wks.to_string_tag.clone()).unwrap();
+        let tt = cx
+            .get(ctor(&cx), cx.realm().wks.to_string_tag.clone())
+            .unwrap();
         assert_eq!(s(tt), "Promise");
     }
 
@@ -854,7 +1156,10 @@ mod tests {
         let mut cx = cx();
         let g = cx.global_value();
         assert!(cx.has(g.clone(), JSValue::from("Promise")).unwrap());
-        assert!(!cx.own_keys(g.as_object().unwrap()).iter().any(|k| k.as_str() == Some("Promise")));
+        assert!(!cx
+            .own_keys(g.as_object().unwrap())
+            .iter()
+            .any(|k| k.as_str() == Some("Promise")));
     }
 
     #[test]
@@ -871,7 +1176,11 @@ mod tests {
         let mut cx = cx();
         let proto = JSValue::Object(cx.realm().promise_proto);
         for m in ["then", "catch", "finally", "constructor"] {
-            assert_eq!(cx.typeof_value(cx.get(proto.clone(), JSValue::from(m)).unwrap()), "function", "{m}");
+            assert_eq!(
+                cx.typeof_value(cx.get(proto.clone(), JSValue::from(m)).unwrap()),
+                "function",
+                "{m}"
+            );
         }
     }
 
@@ -879,7 +1188,15 @@ mod tests {
     fn statics_are_installed() {
         let mut cx = cx();
         let p = ctor(&cx);
-        for m in ["resolve", "reject", "all", "allSettled", "race", "any", "prototype"] {
+        for m in [
+            "resolve",
+            "reject",
+            "all",
+            "allSettled",
+            "race",
+            "any",
+            "prototype",
+        ] {
             assert!(cx.has(p.clone(), JSValue::from(m)).unwrap(), "{m}");
         }
     }
@@ -905,7 +1222,10 @@ mod tests {
         let mut cx = cx();
         let p = stat(&mut cx, "resolve", &[num(1.0)]).unwrap();
         assert!(matches!(cx.instance_of(p.clone(), ctor(&cx)), Ok(true)));
-        assert_eq!(cx.typeof_value(cx.get(p, JSValue::from("constructor")).unwrap()), "function");
+        assert_eq!(
+            cx.typeof_value(cx.get(p, JSValue::from("constructor")).unwrap()),
+            "function"
+        );
     }
 
     // ————————————————————————————— constructor —————————————————————————————
@@ -914,7 +1234,10 @@ mod tests {
     fn ctor_requires_a_callable_executor() {
         let mut cx = cx();
         for bad in [JSValue::Undefined, JSValue::Null, num(3.0), txt("fn")] {
-            assert!(matches!(construct(&mut cx, bad), Err(JsError::Type(_))), "{bad:?}");
+            assert!(
+                matches!(construct(&mut cx, bad), Err(JsError::Type(_))),
+                "{bad:?}"
+            );
         }
     }
 
@@ -962,14 +1285,19 @@ mod tests {
     fn resolve_inside_executor_fulfills_immediately() {
         let mut cx = cx();
         let snk = sink(&mut cx);
-        let exec = cx.new_native_fn("exec", 2, |cx, _t, a, _f| {
-            let d = cx.new_plain().as_object().unwrap();
-            write_hidden(cx, d, "$sink", JSValue::Object(snk));
-            write_hidden(cx, d, "$tag", txt("executed"));
-            let _ = d;
-            cx.call(a[0].clone(), JSValue::Undefined, &[num(7.0)])?;
-            Ok(JSValue::Undefined)
-        }, JSValue::Undefined);
+        let exec = cx.new_native_fn(
+            "exec",
+            2,
+            |cx, _t, a, _f| {
+                let d = cx.new_plain().as_object().unwrap();
+                write_hidden(cx, d, "$sink", JSValue::Object(snk));
+                write_hidden(cx, d, "$tag", txt("executed"));
+                let _ = d;
+                cx.call(a[0].clone(), JSValue::Undefined, &[num(7.0)])?;
+                Ok(JSValue::Undefined)
+            },
+            JSValue::Undefined,
+        );
         let p = construct(&mut cx, exec).unwrap();
         assert_eq!(state(&cx, p), 1);
         assert_eq!(val(&cx, p).as_number(), Some(7.0));
@@ -1053,9 +1381,9 @@ mod tests {
     fn resolve_wraps_plain_values_in_a_new_promise() {
         let mut cx = cx();
         let v = cx.new_plain();
-        let r = stat(&mut cx, "resolve", &[v]).unwrap();
+        let r = stat(&mut cx, "resolve", &[v.clone()]).unwrap();
         assert_eq!(state(&cx, r), 1);
-        assert_eq!(cx.array_len(val(&cx, r).as_object().unwrap()), 0);
+        assert!(same(&val(&cx, r), &v));
     }
 
     #[test]
@@ -1156,7 +1484,13 @@ mod tests {
     fn then_returns_a_fresh_pending_promise() {
         let mut cx = cx();
         let p = stat(&mut cx, "resolve", &[num(1.0)]).unwrap();
-        let q = call_m(&mut cx, p.clone(), "then", &[JSValue::Undefined, JSValue::Undefined]).unwrap();
+        let q = call_m(
+            &mut cx,
+            p.clone(),
+            "then",
+            &[JSValue::Undefined, JSValue::Undefined],
+        )
+        .unwrap();
         assert!(!same(&p, &q));
         assert_eq!(state(&cx, q), 0);
         drain(&mut cx);
@@ -1204,7 +1538,13 @@ mod tests {
         let snk = sink(&mut cx);
         let (p, resolve, _) = gate(&mut cx);
         call_m(&mut cx, p.clone(), "then", &[tag_fn(&mut cx, snk, "first")]).unwrap();
-        call_m(&mut cx, p.clone(), "then", &[tag_fn(&mut cx, snk, "second")]).unwrap();
+        call_m(
+            &mut cx,
+            p.clone(),
+            "then",
+            &[tag_fn(&mut cx, snk, "second")],
+        )
+        .unwrap();
         call_m(&mut cx, p, "then", &[tag_fn(&mut cx, snk, "third")]).unwrap();
         assert_eq!(logged(&cx, snk), 0);
         cx.call(resolve, JSValue::Undefined, &[num(1.0)]).unwrap();
@@ -1236,7 +1576,13 @@ mod tests {
     fn then_rejection_handler_recovers() {
         let mut cx = cx();
         let p = stat(&mut cx, "reject", &[num(1.0)]).unwrap();
-        let q = call_m(&mut cx, p, "then", &[JSValue::Undefined, add_fn(&mut cx, 1.0)]).unwrap();
+        let q = call_m(
+            &mut cx,
+            p,
+            "then",
+            &[JSValue::Undefined, add_fn(&mut cx, 1.0)],
+        )
+        .unwrap();
         drain(&mut cx);
         assert_eq!(state(&cx, q), 1);
         assert_eq!(val(&cx, q).as_number(), Some(2.0));
@@ -1347,7 +1693,13 @@ mod tests {
         let mut cx = cx();
         let snk = sink(&mut cx);
         let (p, resolve, _) = gate(&mut cx);
-        let q = call_m(&mut cx, p.clone(), "catch", &[tag_fn(&mut cx, snk, "catch")]).unwrap();
+        let q = call_m(
+            &mut cx,
+            p.clone(),
+            "catch",
+            &[tag_fn(&mut cx, snk, "catch")],
+        )
+        .unwrap();
         cx.call(resolve, JSValue::Undefined, &[num(1.0)]).unwrap();
         drain(&mut cx);
         assert_eq!(logged(&cx, snk), 0);
@@ -1360,7 +1712,10 @@ mod tests {
         let proto = JSValue::Object(cx.realm().promise_proto);
         for m in ["then", "catch", "finally"] {
             let f = cx.get(proto.clone(), JSValue::from(m)).unwrap();
-            assert!(matches!(cx.call(f, num(1.0), &[]), Err(JsError::Type(_))), "{m}");
+            assert!(
+                matches!(cx.call(f, num(1.0), &[]), Err(JsError::Type(_))),
+                "{m}"
+            );
         }
     }
 
@@ -1411,7 +1766,13 @@ mod tests {
     fn finally_preserves_the_original_rejection() {
         let mut cx = cx();
         let p = stat(&mut cx, "reject", &[txt("orig")]).unwrap();
-        let q = call_m(&mut cx, p, "finally", &[const_fn(&mut cx, JSValue::Undefined)]).unwrap();
+        let q = call_m(
+            &mut cx,
+            p,
+            "finally",
+            &[const_fn(&mut cx, JSValue::Undefined)],
+        )
+        .unwrap();
         drain(&mut cx);
         assert_eq!(state(&cx, q), 2);
         assert_eq!(s(val(&cx, q)), "orig");
@@ -1434,7 +1795,13 @@ mod tests {
     fn finally_then_recover_keeps_the_replacement_value() {
         let mut cx = cx();
         let p = stat(&mut cx, "reject", &[txt("orig")]).unwrap();
-        let q = call_m(&mut cx, p, "finally", &[const_fn(&mut cx, JSValue::Undefined)]).unwrap();
+        let q = call_m(
+            &mut cx,
+            p,
+            "finally",
+            &[const_fn(&mut cx, JSValue::Undefined)],
+        )
+        .unwrap();
         let r = call_m(&mut cx, q, "catch", &[const_fn(&mut cx, txt("rescued"))]).unwrap();
         drain(&mut cx);
         assert_eq!(s(val(&cx, r)), "rescued");
@@ -1447,7 +1814,11 @@ mod tests {
         let (g, gres, _) = gate(&mut cx);
         let q = call_m(&mut cx, p, "finally", &[const_fn(&mut cx, g.clone())]).unwrap();
         drain(&mut cx);
-        assert_eq!(state(&cx, q), 0, "held while the callback's promise is pending");
+        assert_eq!(
+            state(&cx, q),
+            0,
+            "held while the callback's promise is pending"
+        );
         cx.call(gres, JSValue::Undefined, &[]).unwrap();
         drain(&mut cx);
         assert_eq!(state(&cx, q), 1);
@@ -1577,13 +1948,21 @@ mod tests {
         let p = stat(&mut cx, "all", &[arr(&mut cx, &[th])]).unwrap();
         drain(&mut cx);
         assert_eq!(state(&cx, p), 1);
-        assert_eq!(cx.array_elems(val(&cx, p).as_object().unwrap())[0].as_number(), Some(8.0));
+        assert_eq!(
+            cx.array_elems(val(&cx, p).as_object().unwrap())[0].as_number(),
+            Some(8.0)
+        );
     }
 
     #[test]
     fn all_resolves_plain_values() {
         let mut cx = cx();
-        let p = stat(&mut cx, "all", &[arr(&mut cx, &[num(1.0), JSValue::TRUE, JSValue::Null])]).unwrap();
+        let p = stat(
+            &mut cx,
+            "all",
+            &[arr(&mut cx, &[num(1.0), JSValue::TRUE, JSValue::Null])],
+        )
+        .unwrap();
         drain(&mut cx);
         assert_eq!(state(&cx, p), 1);
         let e = cx.array_elems(val(&cx, p).as_object().unwrap());
@@ -1641,18 +2020,37 @@ mod tests {
         drain(&mut cx);
         assert_eq!(state(&cx, p), 1);
         let recs = cx.array_elems(val(&cx, p).as_object().unwrap());
-        assert_eq!(s(cx.get(recs[0].clone(), JSValue::from("status")).unwrap()), "fulfilled");
-        assert_eq!(cx.get(recs[0].clone(), JSValue::from("value")).unwrap().as_number(), Some(1.0));
+        assert_eq!(
+            s(cx.get(recs[0].clone(), JSValue::from("status")).unwrap()),
+            "fulfilled"
+        );
+        assert_eq!(
+            cx.get(recs[0].clone(), JSValue::from("value"))
+                .unwrap()
+                .as_number(),
+            Some(1.0)
+        );
         assert!(!cx.has(recs[0].clone(), JSValue::from("reason")).unwrap());
-        assert_eq!(s(cx.get(recs[1].clone(), JSValue::from("status")).unwrap()), "rejected");
-        assert_eq!(s(cx.get(recs[1].clone(), JSValue::from("reason")).unwrap()), "why");
+        assert_eq!(
+            s(cx.get(recs[1].clone(), JSValue::from("status")).unwrap()),
+            "rejected"
+        );
+        assert_eq!(
+            s(cx.get(recs[1].clone(), JSValue::from("reason")).unwrap()),
+            "why"
+        );
         assert!(!cx.has(recs[1].clone(), JSValue::from("value")).unwrap());
     }
 
     #[test]
     fn all_settled_records_have_exactly_two_keys() {
         let mut cx = cx();
-        let p = stat(&mut cx, "allSettled", &[arr(&mut cx, &[num(4.0), JSValue::Null])]).unwrap();
+        let p = stat(
+            &mut cx,
+            "allSettled",
+            &[arr(&mut cx, &[num(4.0), JSValue::Null])],
+        )
+        .unwrap();
         drain(&mut cx);
         let recs = cx.array_elems(val(&cx, p).as_object().unwrap());
         assert_eq!(cx.own_keys(recs[0].as_object().unwrap()).len(), 2);
@@ -1683,8 +2081,14 @@ mod tests {
         drain(&mut cx);
         assert_eq!(state(&cx, p), 1);
         let recs = cx.array_elems(val(&cx, p).as_object().unwrap());
-        assert_eq!(s(cx.get(recs[0].clone(), JSValue::from("status")).unwrap()), "rejected");
-        assert_eq!(s(cx.get(recs[1].clone(), JSValue::from("status")).unwrap()), "fulfilled");
+        assert_eq!(
+            s(cx.get(recs[0].clone(), JSValue::from("status")).unwrap()),
+            "rejected"
+        );
+        assert_eq!(
+            s(cx.get(recs[1].clone(), JSValue::from("status")).unwrap()),
+            "fulfilled"
+        );
     }
 
     #[test]
@@ -1697,8 +2101,16 @@ mod tests {
         cx.call(arej, JSValue::Undefined, &[txt("a")]).unwrap();
         drain(&mut cx);
         let recs = cx.array_elems(val(&cx, p).as_object().unwrap());
-        assert_eq!(s(cx.get(recs[0].clone(), JSValue::from("status")).unwrap()), "rejected");
-        assert_eq!(cx.get(recs[1].clone(), JSValue::from("value")).unwrap().as_number(), Some(2.0));
+        assert_eq!(
+            s(cx.get(recs[0].clone(), JSValue::from("status")).unwrap()),
+            "rejected"
+        );
+        assert_eq!(
+            cx.get(recs[1].clone(), JSValue::from("value"))
+                .unwrap()
+                .as_number(),
+            Some(2.0)
+        );
     }
 
     #[test]
@@ -1840,7 +2252,10 @@ mod tests {
         assert_eq!(state(&cx, p), 2);
         let reason = val(&cx, p);
         assert_eq!(err_kind(&cx, reason), "AggregateError");
-        assert_eq!(s(cx.get(reason.clone(), JSValue::from("message")).unwrap()), "All promises were rejected");
+        assert_eq!(
+            s(cx.get(reason.clone(), JSValue::from("message")).unwrap()),
+            "All promises were rejected"
+        );
         let errs = cx.get(reason, JSValue::from("errors")).unwrap();
         let e = cx.array_elems(errs.as_object().unwrap());
         assert_eq!(e.len(), 2);
@@ -1923,7 +2338,12 @@ mod tests {
         let snk = sink(&mut cx);
         for _ in 0..3 {
             let rec = tag_fn(&mut cx, snk, "job");
-            cx.enqueue_job(crate::context::Job { callback: rec, this: JSValue::Undefined, args: vec![], cap: None });
+            cx.enqueue_job(crate::context::Job {
+                callback: rec,
+                this: JSValue::Undefined,
+                args: vec![],
+                cap: None,
+            });
         }
         cx.run_jobs().unwrap();
         assert_eq!(logged(&cx, snk), 3);
@@ -1936,7 +2356,12 @@ mod tests {
         let p = stat(&mut cx, "resolve", &[JSValue::Undefined]).unwrap();
         call_m(&mut cx, p, "then", &[tag_fn(&mut cx, snk, "reaction")]).unwrap();
         let peer = tag_fn(&mut cx, snk, "peer");
-        cx.enqueue_job(crate::context::Job { callback: peer, this: JSValue::Undefined, args: vec![], cap: None });
+        cx.enqueue_job(crate::context::Job {
+            callback: peer,
+            this: JSValue::Undefined,
+            args: vec![],
+            cap: None,
+        });
         cx.run_jobs().unwrap();
         assert_eq!(tags(&cx, snk), vec!["reaction", "peer"]);
     }

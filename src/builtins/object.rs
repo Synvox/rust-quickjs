@@ -677,7 +677,8 @@ fn freeze(cx: &mut Context, _this: JSValue, args: &[JSValue], _f: JSObject) -> J
         let e = p.flags().enumerable;
         match p {
             Prop::Data { value, .. } => cx.define_value(o, k, value, PropFlags { writable: false, enumerable: e, configurable: false }),
-            Prop::Accessor { .. } => cx.define_accessor(o, k, JSValue::Undefined, JSValue::Undefined, PropFlags { writable: false, enumerable: e, configurable: false }),
+            // accessors stay live under freeze: only configurability drops.
+            Prop::Accessor { get, set, .. } => cx.define_accessor(o, k, get, set, PropFlags { writable: false, enumerable: e, configurable: false }),
         }
     }
     if let Some(ObjectData::Array { data, .. }) = cx.heap.get_mut(o) {
@@ -708,13 +709,29 @@ fn prevent_extensions(cx: &mut Context, _this: JSValue, args: &[JSValue], _f: JS
 }
 
 fn seal_shape(cx: &mut Context, o: JSObject, frozen: bool) {
+    // `shape_of` hands back a shared borrow; sealing needs the shape behind
+    // `get_mut`, so bind the `shape` field mutably across the variants.
     if let Some(od) = cx.heap.get_mut(o) {
-        let sh = shape_of(od);
-        if let Some(sh) = sh {
-            sh.sealed = true;
-            if frozen {
-                sh.frozen = true;
-            }
+        let sh = match od {
+            ObjectData::Ordinary { shape, .. }
+            | ObjectData::Array { shape, .. }
+            | ObjectData::Function { shape, .. }
+            | ObjectData::Error { shape, .. }
+            | ObjectData::Wrapper { shape, .. }
+            | ObjectData::Date { shape, .. }
+            | ObjectData::RegExp { shape, .. }
+            | ObjectData::Map { shape, .. }
+            | ObjectData::Set { shape, .. }
+            | ObjectData::Weak { shape, .. }
+            | ObjectData::ArrayBuffer { shape, .. }
+            | ObjectData::TypedArray { shape, .. }
+            | ObjectData::DataView { shape, .. }
+            | ObjectData::Promise { shape, .. } => shape,
+            ObjectData::Proxy { .. } | ObjectData::SymbolObj { .. } | ObjectData::Dead => return,
+        };
+        sh.sealed = true;
+        if frozen {
+            sh.frozen = true;
         }
     }
 }

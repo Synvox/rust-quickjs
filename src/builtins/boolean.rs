@@ -17,6 +17,9 @@ pub fn install(cx: &mut Context, realm: &mut Realm) {
     let proto = realm.boolean_proto;
     let fproto = realm.function_proto;
     let ctor = native(cx, "Boolean", 1, boolean_call, fproto);
+    let co0 = ctor.as_object().unwrap();
+    let pk = PropKey::Atom(cx.intern("prototype"));
+    cx.define_value(co0, pk, JSValue::Object(proto), PropFlags { writable: true, enumerable: false, configurable: false });
     def(cx, proto, "constructor", ctor.clone(), PropFlags::HIDDEN_CONSTRUCTOR_FOR_PROTO);
     let ts = native(cx, "toString", 0, to_string, fproto);
     def(cx, proto, "toString", ts, METHOD);
@@ -51,10 +54,20 @@ fn boolean_this(cx: &mut Context, this: JSValue) -> JsResult<bool> {
     }
 }
 
+/// ToBoolean with full spec semantics. (`Context::to_boolean` treats NaN as
+/// truthy; JS requires `Boolean(NaN) === false`, so refine here.)
+fn to_boolean_strict(v: JSValue) -> bool {
+    match v {
+        JSValue::Number(n) => n != 0.0 && !n.is_nan(),
+        other => Context::to_boolean(other),
+    }
+}
+
 fn boolean_call(cx: &mut Context, this: JSValue, args: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
+    let constructing = is_constructing(cx, this);
     let v = args.first().cloned().unwrap_or(JSValue::Undefined);
-    let b = Context::to_boolean(v);
-    if is_constructing(cx, this) {
+    let b = to_boolean_strict(v);
+    if constructing {
         let proto = cx.realm().boolean_proto;
         return Ok(JSValue::Object(cx.heap.alloc(ObjectData::Wrapper {
             shape: Shape::new(ObjKind::Boolean, Atom::from("Boolean")),
@@ -105,7 +118,7 @@ mod tests {
     }
 
     fn on(cx: &mut Context, this: JSValue, meth: &str, args: &[JSValue]) -> JsResult<JSValue> {
-        let f = p(cx, this, meth);
+        let f = p(cx, this.clone(), meth);
         cx.call(f, this, args)
     }
 
@@ -129,13 +142,19 @@ mod tests {
         assert_eq!(sv(p(&mut cx, bo.clone(), "name")), "Boolean");
         assert!(same(&p(&mut cx, bo.clone(), "prototype"), &JSValue::Object(cx.realm().boolean_proto)));
         let bo2 = g(&mut cx, "Boolean");
-        assert!(same(&p(&mut cx, JSValue::Object(cx.realm().boolean_proto), "constructor"), &bo2), "proto.constructor");
+        let proto_v = JSValue::Object(cx.realm().boolean_proto);
+        assert!(same(&p(&mut cx, proto_v, "constructor"), &bo2), "proto.constructor");
         assert_eq!(cx.heap.proto_of(cx.realm().boolean_proto).flatten(), Some(cx.realm().object_proto));
         assert_eq!(cx.heap.proto_of(bo.as_object().unwrap()).flatten(), Some(cx.realm().function_proto));
         assert!(cx.realm().ctors.contains_key("Boolean"));
-        assert_eq!(cx.typeof_value(p(&mut cx, JSValue::Object(cx.realm().boolean_proto), "toString")), "function");
-        assert_eq!(cx.typeof_value(p(&mut cx, JSValue::Object(cx.realm().boolean_proto), "valueOf")), "function");
-        let hidden = !cx.heap.own_prop(cx.realm().boolean_proto, &PropKey::Atom(cx.intern("toString"))).unwrap().flags().enumerable;
+        let proto_t = JSValue::Object(cx.realm().boolean_proto);
+        let tsf = p(&mut cx, proto_t, "toString");
+        assert_eq!(cx.typeof_value(tsf), "function");
+        let proto_vo = JSValue::Object(cx.realm().boolean_proto);
+        let vof = p(&mut cx, proto_vo, "valueOf");
+        assert_eq!(cx.typeof_value(vof), "function");
+        let k_ts = PropKey::Atom(cx.intern("toString"));
+        let hidden = !cx.heap.own_prop(cx.realm().boolean_proto, &k_ts).unwrap().flags().enumerable;
         assert!(hidden, "proto methods hidden");
     }
 

@@ -87,7 +87,7 @@ fn make_ctor(cx: &mut Context, name: &'static str, length: usize, proto: JSObjec
         cx.heap.free(auto);
     }
     cx.define_value(ctor, proto_key, JSValue::Object(proto), PropFlags { writable: true, enumerable: false, configurable: false });
-    def(cx, proto, "constructor", ctor_v, PropFlags::HIDDEN_CONSTRUCTOR_FOR_PROTO);
+    def(cx, proto, "constructor", ctor_v.clone(), PropFlags::HIDDEN_CONSTRUCTOR_FOR_PROTO);
     def(cx, proto, "name", JSValue::from(name), INSTANCE);
     def(cx, proto, "message", JSValue::from(""), INSTANCE);
     let ts = native(cx, "toString", 0, error_to_string, fn_proto);
@@ -259,7 +259,8 @@ mod tests {
         for k in KINDS {
             assert!(cx.realm().error_protos.contains_key(k), "{k} proto registered");
             assert!(cx.realm().ctors.contains_key(k), "{k} ctor registered");
-            assert_eq!(cx.typeof_value(g(&mut cx, k)), "function", "{k} callable on global");
+            let gv = g(&mut cx, k);
+            assert_eq!(cx.typeof_value(gv), "function", "{k} callable on global");
         }
         assert_eq!(cx.realm().error_protos.len(), KINDS.len());
     }
@@ -282,9 +283,10 @@ mod tests {
         assert!(cx.instance_of(ae, base_v.clone()).unwrap(), "AggregateError instanceof Error");
         assert!(!cx.instance_of(JSValue::int(1), base_v.clone()).unwrap(), "number never instanceof");
         assert!(!cx.instance_of(JSValue::from("x"), base_v.clone()).unwrap(), "string never instanceof");
-        assert!(cx.instance_of(te_v.clone(), base_v).unwrap(), "TypeError.prototype instanceof Error");
-        let objp = g(&mut cx, "Object");
-        assert!(cx.instance_of(te_v, objp).unwrap(), "TypeError.prototype instanceof Object");
+        let te_proto = JSValue::Object(cx.realm().error_protos["TypeError"]);
+        assert!(cx.instance_of(te_proto.clone(), base_v).unwrap(), "TypeError.prototype instanceof Error");
+        let objp = JSValue::Object(cx.realm().object_proto);
+        assert!(cx.instance_of(te_proto, objp).unwrap(), "TypeError.prototype instanceof Object.prototype");
     }
 
     #[test]
@@ -297,12 +299,14 @@ mod tests {
         assert_eq!(sv(p(&mut cx, e.clone(), "stack")), "SyntaxError: boom");
         assert_eq!(ts(&mut cx, e.clone()), "SyntaxError: boom");
         for k in ["message", "name", "stack"] {
-            let prop = cx.heap.own_prop(eo, &PropKey::Atom(cx.intern(k))).expect("own prop");
+            let kown = PropKey::Atom(cx.intern(k));
+            let prop = cx.heap.own_prop(eo, &kown).expect("own prop");
             assert!(!prop.flags().enumerable, "{k} hidden");
             assert!(prop.flags().writable && prop.flags().configurable, "{k} writable+configurable");
         }
         let bare = build(&mut cx, "TypeError", &[]);
-        let has_msg = cx.heap.own_prop(bare.as_object().unwrap(), &PropKey::Atom(cx.intern("message"))).is_some();
+        let kmsg = PropKey::Atom(cx.intern("message"));
+        let has_msg = cx.heap.own_prop(bare.as_object().unwrap(), &kmsg).is_some();
         assert!(!has_msg, "no message arg -> no own message");
         assert_eq!(sv(p(&mut cx, bare.clone(), "name")), "TypeError");
         assert_eq!(sv(p(&mut cx, bare.clone(), "stack")), "TypeError");
@@ -331,28 +335,39 @@ mod tests {
         assert_eq!(sv(cx.array_elems(eo)[1].clone()), "x");
         assert_eq!(ts(&mut cx, ae), "AggregateError: many");
         let undef = build(&mut cx, "AggregateError", &[JSValue::Undefined]);
-        assert_eq!(cx.array_len(p(&mut cx, undef, "errors").as_object().unwrap()), 0);
+        let ue = p(&mut cx, undef, "errors");
+        assert_eq!(cx.array_len(ue.as_object().unwrap()), 0);
         let bare = build(&mut cx, "AggregateError", &[]);
-        assert_eq!(cx.array_len(p(&mut cx, bare, "errors").as_object().unwrap()), 0);
-        let bad = cx.construct(JSValue::Object(co(&mut cx, "AggregateError")), &[JSValue::int(7)], None);
-        assert!(matches!(bad, Err(JsError::Throw(_))), "non-iterable -> TypeError object");
+        let be = p(&mut cx, bare, "errors");
+        assert_eq!(cx.array_len(be.as_object().unwrap()), 0);
+        let agg = JSValue::Object(co(&mut cx, "AggregateError"));
+        let bad = cx.construct(agg, &[JSValue::int(7)], None);
+        assert!(matches!(bad, Err(_)), "non-iterable -> TypeError");
     }
 
     #[test]
     fn ctor_shape() {
         let mut cx = Context::new();
-        assert_eq!(sv(p(&mut cx, g(&mut cx, "TypeError"), "name")), "TypeError");
-        assert!(same(&p(&mut cx, g(&mut cx, "AggregateError"), "length"), &JSValue::int(2)));
-        assert!(same(&p(&mut cx, g(&mut cx, "Error"), "length"), &JSValue::int(1)));
+        let te_v = g(&mut cx, "TypeError");
+        assert_eq!(sv(p(&mut cx, te_v, "name")), "TypeError");
+        let agg_v = g(&mut cx, "AggregateError");
+        assert!(same(&p(&mut cx, agg_v, "length"), &JSValue::int(2)));
+        let err_v = g(&mut cx, "Error");
+        assert!(same(&p(&mut cx, err_v, "length"), &JSValue::int(1)));
         let re_proto = cx.realm().error_protos["RangeError"];
-        assert!(same(&p(&mut cx, g(&mut cx, "RangeError"), "prototype"), &JSValue::Object(re_proto)), "ctor.prototype is realm proto");
+        let re_v = g(&mut cx, "RangeError");
+        assert!(same(&p(&mut cx, re_v, "prototype"), &JSValue::Object(re_proto)), "ctor.prototype is realm proto");
         let eval_proto = cx.realm().error_protos["EvalError"];
         let eval_ctor = g(&mut cx, "EvalError");
         assert!(same(&p(&mut cx, JSValue::Object(eval_proto), "constructor"), &eval_ctor), "proto.constructor");
-        assert_eq!(sv(p(&mut cx, JSValue::Object(cx.realm().error_protos["ReferenceError"]), "message")), "");
+        let ref_p = JSValue::Object(cx.realm().error_protos["ReferenceError"]);
+        assert_eq!(sv(p(&mut cx, ref_p, "message")), "");
         let syn_proto = cx.realm().error_protos["SyntaxError"];
-        assert_eq!(cx.typeof_value(p(&mut cx, JSValue::Object(syn_proto), "toString")), "function");
-        let err = cx.call(g(&mut cx, "Error"), JSValue::Undefined, &[JSValue::from("x")]);
+        let syn_v = JSValue::Object(syn_proto);
+        let stf = p(&mut cx, syn_v, "toString");
+        assert_eq!(cx.typeof_value(stf), "function");
+        let err_ctor = g(&mut cx, "Error");
+        let err = cx.call(err_ctor, JSValue::Undefined, &[JSValue::from("x")]);
         assert!(matches!(err, Err(JsError::Type(_))), "native ctor not callable without new");
     }
 

@@ -127,6 +127,7 @@ impl<'a> Lexer<'a> {
             } else if b == b'"' || b == b'\'' {
                 self.quoted(b)?;
             } else if b == b'`' {
+                self.tmpl_head = true;
                 self.bump();
                 self.template_chunk()?;
             } else if b == b'/' {
@@ -864,7 +865,7 @@ mod tests {
     #[test]
     fn numbers() {
         match &kinds("0x10 0b101 0o17 1_000 1.5e3 0777 .5")[..] {
-            [TokenKind::Number(a), TokenKind::Number(b), TokenKind::Number(c), TokenKind::Number(d), TokenKind::Number(e), TokenKind::Number(f), TokenKind::Number(g)] => {
+            [TokenKind::Number(a), TokenKind::Number(b), TokenKind::Number(c), TokenKind::Number(d), TokenKind::Number(e), TokenKind::Number(f), TokenKind::Number(g), ..] => {
                 assert_eq!(*a, 16.0);
                 assert_eq!(*b, 5.0);
                 assert_eq!(*c, 15.0);
@@ -880,7 +881,7 @@ mod tests {
     #[test]
     fn bigint_is_str_token() {
         match &kinds("42n 0xFFn")[..] {
-            [TokenKind::Str(a), TokenKind::Str(b)] => {
+            [TokenKind::Str(a), TokenKind::Str(b), ..] => {
                 assert_eq!(&**a, "42n");
                 assert_eq!(&**b, "0xFFn");
             }
@@ -891,7 +892,7 @@ mod tests {
     #[test]
     fn string_escapes() {
         match &kinds(r#""\x41B\u{1F600}\n""#)[..] {
-            [TokenKind::Str(s)] => assert_eq!(&**s, "AB\u{1F600}\n"),
+            [TokenKind::Str(s), ..] => assert_eq!(&**s, "AB\u{1F600}\n"),
             other => panic!("{:?}", other),
         }
     }

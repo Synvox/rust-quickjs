@@ -25,6 +25,9 @@ pub fn install(cx: &mut Context, realm: &mut Realm) {
     let fproto = realm.function_proto;
 
     let ctor = native(cx, "Number", 1, number_call, fproto);
+    let co0 = ctor.as_object().unwrap();
+    let pk = PropKey::Atom(cx.intern("prototype"));
+    cx.define_value(co0, pk, JSValue::Object(proto), PropFlags { writable: true, enumerable: false, configurable: false });
     def(cx, proto, "constructor", ctor.clone(), PropFlags::HIDDEN_CONSTRUCTOR_FOR_PROTO);
     for (name, len, f) in [
         ("valueOf", 0, value_of as crate::context::NativeFn),
@@ -36,7 +39,7 @@ pub fn install(cx: &mut Context, realm: &mut Realm) {
         def(cx, proto, name, m, METHOD);
     }
     let tp_key = match realm.wks.to_primitive {
-        JSValue::Object(o) => PropKey::Symbol(o),
+        JSValue::Symbol(o) => PropKey::Symbol(o),
         _ => unreachable!("Symbol.toPrimitive is pre-created"),
     };
     let tp = native(cx, "[Symbol.toPrimitive]", 1, number_to_primitive, fproto);
@@ -122,9 +125,10 @@ pub fn heap_wrapper(cx: &mut Context, proto: JSObject, kind: ObjKind, class: &st
 
 /// `Number(x)` → primitive; `new Number(x)` → boxed wrapper.
 fn number_call(cx: &mut Context, this: JSValue, args: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
+    let constructing = is_constructing(cx, this);
     let v = args.first().cloned().unwrap_or(JSValue::number(0.0));
     let n = cx.to_number(v)?;
-    if is_constructing(cx, this) {
+    if constructing {
         let proto = cx.realm().number_proto;
         return Ok(heap_wrapper(cx, proto, ObjKind::Number, "Number", JSValue::number(n)));
     }
@@ -190,19 +194,19 @@ fn to_precision(cx: &mut Context, this: JSValue, args: &[JSValue], _f: JSObject)
 
 // ——— statics ———
 
-fn is_integer(cx: &mut Context, _this: JSValue, args: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
-    Ok(JSValue::Bool(matches!(args.first(), Some(JSValue::Number(n)) if n.is_finite())))
+fn is_integer(_cx: &mut Context, _this: JSValue, args: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
+    Ok(JSValue::Bool(matches!(args.first(), Some(JSValue::Number(n)) if n.is_finite() && n.fract() == 0.0)))
 }
 
-fn is_safe_integer(cx: &mut Context, _this: JSValue, args: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
+fn is_safe_integer(_cx: &mut Context, _this: JSValue, args: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
     Ok(JSValue::Bool(matches!(args.first(), Some(JSValue::Number(n)) if n.is_finite() && n.fract() == 0.0 && n.abs() <= 9007199254740991.0)))
 }
 
-fn is_nan(cx: &mut Context, _this: JSValue, args: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
+fn is_nan(_cx: &mut Context, _this: JSValue, args: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
     Ok(JSValue::Bool(matches!(args.first(), Some(JSValue::Number(n)) if n.is_nan())))
 }
 
-fn is_finite(cx: &mut Context, _this: JSValue, args: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
+fn is_finite(_cx: &mut Context, _this: JSValue, args: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
     Ok(JSValue::Bool(matches!(args.first(), Some(JSValue::Number(n)) if n.is_finite())))
 }
 
@@ -259,7 +263,7 @@ mod tests {
     }
 
     fn on(cx: &mut Context, this: JSValue, meth: &str, args: &[JSValue]) -> JsResult<JSValue> {
-        let f = p(cx, this, meth);
+        let f = p(cx, this.clone(), meth);
         cx.call(f, this, args)
     }
 
@@ -270,13 +274,16 @@ mod tests {
         assert_eq!(cx.typeof_value(n.clone()), "function", "Number is callable");
         assert!(same(&p(&mut cx, n.clone(), "length"), &JSValue::int(1)));
         assert_eq!(sv(p(&mut cx, n.clone(), "name")), "Number");
-        assert!(same(&p(&mut cx, n.clone(), "prototype"), &JSValue::Object(cx.realm().number_proto)));
+        let want_proto = JSValue::Object(cx.realm().number_proto);
+        assert!(same(&p(&mut cx, n.clone(), "prototype"), &want_proto));
         let n2 = g(&mut cx, "Number");
-        assert!(same(&p(&mut cx, JSValue::Object(cx.realm().number_proto), "constructor"), &n2), "proto.constructor");
+        let proto_v = JSValue::Object(cx.realm().number_proto);
+        assert!(same(&p(&mut cx, proto_v, "constructor"), &n2), "proto.constructor");
         assert_eq!(cx.heap.proto_of(cx.realm().number_proto).flatten(), Some(cx.realm().object_proto), "proto chain");
         assert_eq!(cx.heap.proto_of(n.as_object().unwrap()).flatten(), Some(cx.realm().function_proto), "ctor -> Function.prototype");
         assert!(cx.realm().ctors.contains_key("Number"));
-        let no_ts = cx.heap.own_prop(cx.realm().number_proto, &PropKey::Atom(cx.intern("toSource"))).is_none();
+        let k_ts = PropKey::Atom(cx.intern("toSource"));
+        let no_ts = cx.heap.own_prop(cx.realm().number_proto, &k_ts).is_none();
         assert!(no_ts, "toSource skipped");
     }
 
@@ -298,7 +305,8 @@ mod tests {
             assert_eq!(num(p(&mut cx, n.clone(), name)), *want, "{name}");
         }
         assert!(num(p(&mut cx, n.clone(), "NaN")).is_nan(), "Number.NaN");
-        let eps = cx.heap.own_prop(co, &PropKey::Atom(cx.intern("EPSILON"))).expect("EPSILON own");
+        let k_eps = PropKey::Atom(cx.intern("EPSILON"));
+        let eps = cx.heap.own_prop(co, &k_eps).expect("EPSILON own");
         assert!(!eps.flags().writable && !eps.flags().enumerable && !eps.flags().configurable, "statics READ_ONLY");
     }
 
@@ -339,8 +347,9 @@ mod tests {
         }
         let ii = p(&mut cx, n.clone(), "isInteger");
         assert!(same(&cx.call(ii, n.clone(), &[]).unwrap(), &JSValue::FALSE), "isInteger() no arg");
-        let fin = p(&mut cx, n, "isFinite");
-        assert!(same(&cx.call(fin, n, &[]).unwrap(), &JSValue::FALSE), "isFinite() no arg");
+        let fin = p(&mut cx, n.clone(), "isFinite");
+        let got_fin = cx.call(fin, n.clone(), &[]).unwrap();
+        assert!(same(&got_fin, &JSValue::FALSE), "isFinite() no arg");
     }
 
     #[test]
@@ -490,7 +499,8 @@ mod tests {
         assert_eq!(num(cx.call(pi, n.clone(), &[JSValue::from("42px")]).unwrap()), 42.0);
         let pi2 = p(&mut cx, n.clone(), "parseInt");
         assert_eq!(num(cx.call(pi2, n.clone(), &[JSValue::from("ff"), JSValue::uint(16)]).unwrap()), 255.0);
-        let pf = p(&mut cx, n, "parseFloat");
-        assert_eq!(num(cx.call(pf, n, &[JSValue::from("3.14abc")]).unwrap()), 3.14);
+        let pf = p(&mut cx, n.clone(), "parseFloat");
+        let got_pf = cx.call(pf, n.clone(), &[JSValue::from("3.14abc")]).unwrap();
+        assert_eq!(num(got_pf), 3.14);
     }
 }

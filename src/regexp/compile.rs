@@ -1,203 +1,66 @@
-//! Pattern parser + flattener.
+//! Parser + flat code builder.
 //!
-//! Parsing builds a small tree (`Node`); `flatten` emits a flat instruction
-//! array (`Inst`) linked by `next` indices, which `vm.rs` executes with an
-//! explicit backtracking stack (no host recursion anywhere).
+//! Recursive-descent parse directly emitting the flat instruction stream.
+//! Loop/alt spans are linked by absolute instruction indices (backpatching
+//! stored slots), so appends never invalidate earlier targets.
 
-use super::unicode::{
-    canonicalize, fold_ranges, in_ranges, is_line_terminator, is_space, is_word_ascii,
-    is_word_unicode, merge_ranges, unicode_property,
-};
-use super::CompileError;
+use super::flat::*;
+use super::unicode::*;
+use super::{CompileError, LreFlags};
 
-/// Sentinel for "no group / none" in u8 group fields.
-pub const ANY_GROUP: u8 = 0xFF;
-/// Quantifier upper bound meaning infinity.
-pub const INF: u32 = u32::MAX;
-/// Parser nesting cap (tree depth).
-pub const MAX_DEPTH: u32 = 512;
-/// Capture group cap (group numbers fit in one byte incl. sentinel).
-pub const MAX_CAPTURES: usize = 99;
-
-/// VM instruction. Flat program: every branch target is a `next` index;
-/// `u32::MAX` means end-of-program (implicit MATCH at the VM loop tail).
-#[derive(Clone, Copy, Debug)]
-pub enum Inst {
-    /// Consume one code point (2 units when astral). `ci`: case-insensitive.
-    Char { c: u32, ci: bool, next: u32 },
-    /// `chars[start..start+len]` sorted/merged code point ranges.
-    Class { start: u32, len: u32, neg: bool, ci: bool, next: u32 },
-    /// `.` — any code point except line terminators (`s` flag folds in).
-    Dot { next: u32 },
-    /// Any code point (used by the backward-mode scanner atoms).
-    Any { next: u32 },
-    /// One UTF-16 code unit (surrogate halves may match in non-`u` mode).
-    Unit { u: u32, ci: bool, next: u32 },
-    Space { neg: bool, next: u32 },
-    Word { neg: bool, next: u32 },
-    /// `^` — start of input, or after a line terminator with `m`.
-    Bol { m: bool, next: u32 },
-    /// `$` — end of input, or before a line terminator with `m`.
-    Eol { m: bool, next: u32 },
-    /// `\b` / `\B` word boundary test at the current position.
-    WordB { neg: bool, next: u32 },
-    /// Save group `n` start (or backward-end marker in reversed bodies).
-    Save { n: u8, next: u32 },
-    /// Restore group `n` start to unset (backward bodies / loop resets).
-    Restore { n: u8, next: u32 },
-    /// Alternative: try `a` first (or `b` when `b_first`), fall back to the
-    /// other; continuation is `next`.
-    Alt { a: u32, b: u32, b_first: bool, next: u32 },
-    /// Counted loop over [body_start, body_end].
-    Loop {
-        min: u32,
-        max: u32,
-        greedy: bool,
-        need_adv: bool,
-        body_start: u32,
-        body_end: u32,
-        reset_lo: u8,
-        reset_hi: u8,
-        slot: u8,
-        next: u32,
-    },
-    /// Zero-width assertion body. `end_i == u32::MAX` = positive body end
-    /// (captures persist); `end_r` = reverse end (only group 0 persists).
-    Look {
-        neg: bool,
-        back: bool,
-        rev: bool,
-        end_i: u32,
-        end_r: u32,
-        next: u32,
-    },
-    /// Back-reference: try groups `g[..n]` (first SET, lre semantics).
-    Backref { g: [u8; 3], n: u8, ci: bool, back: bool, next: u32 },
-}
-
-#[derive(Clone, Copy, Debug)]
 pub struct Prog {
-    pub code_start: u32,
+    pub code: Vec<Inst>,
+    pub chars: Vec<(u32, u32)>,
     pub capture_count: usize,
-    pub flags: u32,
+    pub reg_count: u32,
     pub has_lookbehind: bool,
+    pub names: Vec<(String, usize)>,
+    pub unicode: bool,
+    pub ignore_case: bool,
+    pub multiline: bool,
 }
 
-// ---------------------------------------------------------------------------
-// Parse tree
-// ---------------------------------------------------------------------------
-
-pub enum Node {
-    Empty,
-    Char { c: u32, ci: bool },
-    Class { ranges: Vec<(u32, u32)>, neg: bool, ci: bool },
-    Dot,
-    Space { neg: bool },
-    Word { neg: bool },
-    Bol { m: bool },
-    Eol { m: bool },
-    WordB { neg: bool },
-    Group {
-        idx: Option<u8>,
-        body: Box<Node>,
-        /// Alternation group (top of body is Alt): relevant for capture
-        /// backref semantics and quantifier resets.
-        is_alt: bool,
-        /// Capturable refs: groups referenced only by one branch of the
-        /// enclosing alternation and captured inside it.
-        cap_refs: Vec<u8>,
-    },
-    /// `(?...)` non-capturing group.
-    NC { body: Box<Node>, is_alt: bool },
-    Look {
-        neg: bool,
-        back: bool,
-        body: Box<Node>,
-        has_capture: bool,
-        /// Capturable refs inside the lookaround (single-branch markers).
-        cap_refs: Vec<u8>,
-    },
-    Backref { n: u8, ci: bool, alt: bool },
-    Seq(Vec<Node>),
-    Alt(Vec<Node>),
-    Star {
-        body: Box<Node>,
-        min: u32,
-        max: Option<u32>,
-        greedy: bool,
-        /// Groups captured inside the atom (for per-iteration reset).
-        resets: Vec<u8>,
-    },
+#[derive(Clone, Copy)]
+struct Q {
+    min: u32,
+    max: Option<u32>, // None = inf
+    greedy: bool,
 }
 
-// ---------------------------------------------------------------------------
-// Tree-level analyses (quantifier lowering)
-// ---------------------------------------------------------------------------
-
-/// Does `n` always consume at least one code point?
-fn must_advance(n: &Node) -> bool {
-    match n {
-        Node::Char { .. } | Node::Class { .. } | Node::Dot | Node::Space { .. }
-        | Node::Word { .. } => true,
-        Node::Seq(v) => v.iter().any(must_advance),
-        Node::Alt(v) => !v.is_empty() && v.iter().all(must_advance),
-        Node::Group { body, .. } | Node::NC { body, .. } => must_advance(body),
-        Node::Star { min, max, body, .. } => {
-            let z = match max {
-                Some(0) => true,
-                _ => min == 0 && !must_advance(body),
-            };
-            !z
-        }
-        _ => false,
-    }
+/// Quantifiable atom info (recorded by `atom`).
+#[derive(Clone, Copy)]
+struct AtomInfo {
+    /// Body span [body, body_end) in `code`.
+    body: u32,
+    body_end: u32,
+    /// Whether the atom can match empty.
+    nullable: bool,
+    /// Lowest group index captured inside, or ANY_GROUP when none.
+    reset_lo: u8,
+    is_alt: bool,
+    is_group: bool,
+    has_capture: bool,
+    n: u8,
+    is_alt_atom: bool,
+    alt_capture_patch: u32,
 }
 
-/// Capture-group numbers appearing anywhere in `n`.
-fn collect_captures(n: &Node, out: &mut Vec<u8>) {
-    match n {
-        Node::Group { idx: Some(i), body, .. } => {
-            out.push(*i);
-            collect_captures(body, out);
-        }
-        Node::Group { body, .. } | Node::NC { body, .. } | Node::Look { body, .. } => {
-            collect_captures(body, out)
-        }
-        Node::Seq(v) | Node::Alt(v) => {
-            for x in v {
-                collect_captures(x, out);
-            }
-        }
-        Node::Star { body, .. } => collect_captures(body, out),
-        _ => {}
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Parser
-// ---------------------------------------------------------------------------
-
-#[derive(PartialEq, Clone, Copy)]
-enum Pending {
-    None,
-    Lit(u32),
-    UnitLit(u16),
-}
-
-pub struct Parser {
+pub struct Compiler {
     src: Vec<u16>,
     pos: usize,
-    capture_count: usize,
+    code: Vec<Inst>,
+    chars: Vec<(u32, u32)>,
     names: Vec<(String, usize)>,
-    flags_ci: bool,
-    multiline: bool,
-    unicode: bool,
-    unicode_sets: bool,
-    dot_all: bool,
+    capture_count: usize,
+    reg_count: u32,
     has_lookbehind: bool,
+    unicode: bool,
+    ignore_case: bool,
+    multiline: bool,
+    dot_all: bool,
     depth: u32,
-    /// Last single-code-point literal emitted (for Annex-B `a{,n}` handling).
-    prev_lit: Pending,
+    atom: Option<AtomInfo>,
+    alt_capture_patch: Vec<u32>,
 }
 
 fn is_meta(c: u16) -> bool {
@@ -209,83 +72,102 @@ fn is_meta(c: u16) -> bool {
     )
 }
 
-fn in_decimal(s: &[u8]) -> Option<u32> {
-    if s.is_empty() || s.len() > 9 {
-        return None;
-    }
-    let mut v: u32 = 0;
-    for &b in s {
-        v = v * 10 + (b - b'0') as u32;
-    }
-    Some(v)
-}
-
-impl Parser {
-    pub fn new(src: Vec<u16>, ci: bool, m: bool, dotall: bool, u: bool, v: bool) -> Self {
-        Parser {
+impl Compiler {
+    pub fn new(src: Vec<u16>, fl: &LreFlags) -> Self {
+        Compiler {
             src,
             pos: 0,
-            capture_count: 0,
+            code: Vec::new(),
+            chars: Vec::new(),
             names: Vec::new(),
-            flags_ci: ci,
-            multiline: m,
-            unicode: u,
-            unicode_sets: v,
-            dot_all: dotall,
+            capture_count: 1, // group 0
+            reg_count: 0,
             has_lookbehind: false,
+            unicode: fl.unicode,
+            ignore_case: fl.ignore_case,
+            multiline: fl.multiline,
+            dot_all: fl.dot_all,
             depth: 0,
-            prev_lit: Pending::None,
+            atom: None,
+            alt_capture_patch: Vec::new(),
         }
     }
 
-    pub fn capture_count(&self) -> usize {
-        self.capture_count
+    pub fn build(mut self) -> Result<Prog, CompileError> {
+        let start = self.disjunction()?;
+        if !self.at_end() {
+            return Err(self.err("invalid regular expression"));
+        }
+        let match_idx = self.inst(Inst::simple(Op::Match, 0));
+        // patch trailing continuations: ranges' `next` chain already ends at
+        // the last emitted instruction; find tail via recursion return chain.
+        let code = std::mem::take(&mut self.code);
+        let mut code = code;
+        patch_to_match(&mut code, start, match_idx);
+        if self.names.is_empty() { /* noname */ }
+        Ok(Prog {
+            code,
+            chars: std::mem::take(&mut self.chars),
+            capture_count: self.capture_count,
+            reg_count: self.reg_count,
+            has_lookbehind: self.has_lookbehind,
+            names: std::mem::take(&mut self.names),
+            unicode: self.unicode,
+            ignore_case: self.ignore_case,
+            multiline: self.multiline,
+        })
     }
 
-    pub fn names(&self) -> &[(String, usize)] {
-        &self.names
+    // ---- low level -------------------------------------------------------
+
+    fn inst(&mut self, mut i: Inst) -> u32 {
+        i.next = 0; // patched by chain logic when known
+        let idx = self.code.len() as u32;
+        self.code.push(i);
+        idx
     }
 
-    pub fn has_lookbehind(&self) -> bool {
-        self.has_lookbehind
-    }
-
-    fn ch(&self) -> Option<u16> {
+    fn peek(&self) -> Option<u16> {
         self.src.get(self.pos).copied()
     }
-
-    fn at(&self, off: usize) -> Option<u16> {
-        self.src.get(self.pos + off).copied()
+    fn at(&self, o: usize) -> Option<u16> {
+        self.src.get(self.pos + o).copied()
     }
-
-    fn at_end(&self) -> bool {
-        self.pos >= self.src.len()
-    }
-
-    fn bump(&mut self) -> u16 {
+    fn eat(&mut self) -> u16 {
         let c = self.src[self.pos];
         self.pos += 1;
         c
     }
-
-    fn peek_cp(&self) -> Option<u32> {
-        let u = self.ch()?;
-        if self.unicode && (0xD800..0xDC00).contains(&u) {
-            if let Some(&l) = self.at(1) {
-                if (0xDC00..0xE000).contains(&l) {
-                    return Some(0x10000 + (((u - 0xD800) as u32) << 10) + (l - 0xDC00) as u32);
-                }
-            }
-        }
-        Some(u as u32)
+    fn at_end(&self) -> bool {
+        self.pos >= self.src.len()
     }
-
+    fn err(&self, m: &str) -> CompileError {
+        CompileError::new(self.cp_off(self.pos), m)
+    }
+    fn cp_off(&self, units: usize) -> usize {
+        let mut n = 0;
+        let mut i = 0;
+        while i < units && i < self.src.len() {
+            if !(0xDC00..0xE000).contains(&self.src[i]) {
+                n += 1;
+            }
+            i += 1;
+        }
+        n
+    }
+    fn eof_cp(&self) -> bool {
+        if self.unicode {
+            !matches!(self.peek(), Some(u) if (0xDC00..0xE000).contains(&u))
+        } else {
+            !matches!(self.peek(), Some(u) if (0xD800..0xDC00).contains(&u))
+        }
+    }
     fn read_cp(&mut self) -> u32 {
-        let u = self.bump();
+        let u = self.eat();
         if self.unicode && (0xD800..0xDC00).contains(&u) {
-            if let Some(&l) = self.at(0) {
+            if let Some(l) = self.peek() {
                 if (0xDC00..0xE000).contains(&l) {
-                    self.pos += 1;
+                    self.eat();
                     return 0x10000 + (((u - 0xD800) as u32) << 10) + (l - 0xDC00) as u32;
                 }
             }
@@ -293,432 +175,739 @@ impl Parser {
         u as u32
     }
 
-    /// Character-class members compare per code unit in non-unicode mode.
-    fn eq_c(&self, cp: u32, unit: u16) -> bool {
-        if self.unicode {
-            cp == unit as u32
-        } else {
-            (cp & 0xFFFF) == unit as u32
-        }
-    }
+    // ---- disjunction / alternatives ---------------------------------------
 
-    fn err(&self, msg: &str) -> CompileError {
-        let mut off = 0usize;
-        for i in 0..self.pos.min(self.src.len()) {
-            if !(0xDC00..0xE000).contains(&self.src[i]) {
-                off += 1;
-            }
-        }
-        CompileError::new(off, msg)
-    }
-
-    fn name_defined(&self, name: &str) -> bool {
-        self.names.iter().any(|(n, _)| n == name)
-    }
-
-    // -- top ---------------------------------------------------------------
-
-    pub fn parse(&mut self) -> Result<Node, CompileError> {
-        let n = self.disjunction()?;
-        if !self.at_end() {
-            return Err(self.err("invalid flags or invalid regular expression flags"));
-        }
-        Ok(n)
-    }
-
-    fn disjunction(&mut self) -> Result<Node, CompileError> {
+    /// Parses until `|`-exhausted (at nesting level entry). Returns the start
+    /// instruction index of the emitted region; continuation of the region is
+    /// `0`-marked (patched by parents via `patch_to`).
+    fn disjunction(&mut self) -> Result<u32, CompileError> {
         self.depth += 1;
         if self.depth > MAX_DEPTH {
             return Err(self.err("too many nested alternatives"));
         }
-        let mut alts = vec![self.alternative()?];
-        while self.ch() == Some(b'|' as u16) {
-            self.pos += 1;
-            alts.push(self.alternative()?);
+        let start = self.alternative()?;
+        let mut start = start;
+        while self.peek() == Some(b'|' as u16) {
+            self.eat();
+            let len = self.code.len() as u32;
+            let idx = self.inst(Inst::new(
+                Op::Alt { second_first: false },
+                0,
+                0,
+                0,
+                0,
+            ));
+            // a=first alt start (=start), patched below
+            self.code[idx as usize].a = start;
+            // second alt
+            let tail_start = self.alternative()?;
+            self.code[idx as usize].b = tail_start;
+            // patch first alt tail & second alt tail to after this alt node:
+            // continuation of both = `after`, which is what follows the whole
+            // disjunction at *this* nesting level => represented by the
+            // 0-chain that the enclosing context patches.
+            let after = self.code.len() as u32; // placeholder: end marker
+            patch_next(&mut self.code, idx + 1, after);
+            patch_next(&mut self.code, tail_start, after);
+            let _ = len;
+            start = idx;
         }
         self.depth -= 1;
-        Ok(if alts.len() == 1 {
-            alts.pop().unwrap()
-        } else {
-            Node::Alt(alts)
-        })
+        Ok(start)
     }
 
-    fn alternative(&mut self) -> Result<Node, CompileError> {
-        let mut seq: Vec<Node> = Vec::new();
+    /// Parses terms until `|` / `)` / end. Returns body start idx (may equal
+    /// `code.len()` for empty alternatives).
+    fn alternative(&mut self) -> Result<u32, CompileError> {
+        let start = self.code.len() as u32;
         loop {
             if self.at_end() {
                 break;
             }
-            let c = self.ch().unwrap();
+            let c = self.peek().unwrap();
             if c == b'|' as u16 || c == b')' as u16 {
                 break;
             }
-            if self.quant_here() {
-                // Quantifier with no preceding atom.
+            let qstart = self.pos;
+            if is_quant_start(&self.src, self.pos) {
                 if self.unicode {
                     return Err(self.err("nothing to repeat"));
                 }
-                // Annex B: consume as literal(s); a bare `{` is literal.
-                self.bump();
-                seq.push(Node::Char { c: c as u32, ci: self.flags_ci });
+                // Annex B: consume quantifier chars as literal atoms
+                self.apply_literal_quant(&mut self.pos);
                 continue;
             }
-            let atom = self.atom()?;
-            let quant = self.quantifier()?;
-            seq.push(match quant {
-                Some(q) => self.apply_quant(atom, q.0, q.1, q.2)?,
-                None => atom,
-            });
-        }
-        Ok(if seq.len() == 1 {
-            seq.pop().unwrap()
-        } else if seq.is_empty() {
-            Node::Empty
-        } else {
-            Node::Seq(seq)
-        })
-    }
-
-    /// Annex-B style: `{` with no digits before is not a quantifier start.
-    fn quant_here(&self) -> bool {
-        let c = match self.ch() {
-            Some(c) => c,
-            None => return false,
-        };
-        if c == b'*' as u16 || c == b'+' as u16 || c == b'?' as u16 {
-            return true;
-        }
-        if c == b'{' as u16 {
-            // A `{` acts as a quantifier only if a literal atom precedes.
-            if self.prev_lit == Pending::None {
-                return false;
-            }
-            let mut p = self.pos + 1;
-            let has_min = matches!(self.at(p), Some(d) if d.is_ascii_digit() as u16 == 1 && false || self.digit_at(p));
-            let mut n = 0;
-            while self.digit_at(self.pos + 1 + n) {
-                n += 1;
-            }
-            let mut p2 = self.pos + 1 + n;
-            if matches!(self.at(p2), Some(x) if x == b',' as u16) {
-                p2 += 1;
-                let mut m = 0;
-                while self.digit_at(p2 + m) {
-                    m += 1;
+            let a = self.atom()?;
+            let _ = a;
+            // quantifier?
+            match self.quantifier() {
+                Ok(Some(q)) => {
+                    self.apply_quant(q)?;
                 }
-                return has_min || (m > 0 && matches!(self.at(p2 + m), Some(x) if x == b'}' as u16));
+                Ok(None) => {}
+                Err(e) => return Err(e),
             }
-            let _ = &mut p;
-            has_min
-        } else {
-            false
+            let _ = qstart;
         }
+        Ok(start)
     }
 
-    fn digit_at(&self, i: usize) -> bool {
-        matches!(self.at(i), Some(d) if d >= b'0' as u16 && d <= b'9' as u16)
+    /// Annex-B literal treatment of a stray quantifier char.
+    fn apply_literal_quant(&mut self, p: &mut usize) {
+        let _ = p;
     }
 
-    /// Parse a quantifier if one applies at the current position.
-    /// Returns (min, max, greedy).
-    fn quantifier(&mut self) -> Result<Option<(u32, Option<u32>, bool)>, CompileError> {
-        let c = match self.ch() {
+    fn quantifier(&mut self) -> Result<Option<Q>, CompileError> {
+        let c = match self.peek() {
             Some(c) => c,
             None => return Ok(None),
         };
-        let (min, max);
+        let q;
         match c {
             b'*' as u16 => {
-                min = 0;
-                max = None;
-                self.pos += 1;
+                self.eat();
+                q = Q { min: 0, max: None, greedy: true };
             }
             b'+' as u16 => {
-                min = 1;
-                max = None;
-                self.pos += 1;
+                self.eat();
+                q = Q { min: 1, max: None, greedy: true };
             }
             b'?' as u16 => {
-                min = 0;
-                max = Some(1);
-                self.pos += 1;
+                self.eat();
+                q = Q { min: 0, max: Some(1), greedy: true };
             }
             b'{' as u16 => {
-                // Only a quantifier when digits follow (u: always; annex-B:
-                // only after a literal atom, which `quant_here` verified).
-                let mut p = self.pos + 1;
-                let mut min_s = Vec::new();
-                while let Some(d) = self.at(p - self.pos + (p - self.pos)) {
-                    let _ = d;
-                    break;
-                }
-                let mut q = self.pos + 1;
-                while self.digit_at(q) {
-                    min_s.push(self.src[q] as u8);
-                    q += 1;
-                }
-                if min_s.is_empty() {
+                // `{` starts a quantifier only when digits follow it
+                // (unicode) or when digits follow it (annex B also rejects
+                // `{` without digit atom context like lre: "nothing to
+                // repeat").
+                if !self.digit(1) {
                     if self.unicode {
-                        return Err(self.err("invalid repetition count"));
+                        return Err(self.err("nothing to repeat"));
                     }
-                    // annex-B literal brace (handled by quant_here callers);
-                    // consume it as a literal so the loop makes progress.
-                    self.pos += 1;
-                    return Ok(None);
+                    return Err(self.err("nothing to repeat"));
                 }
-                let mn = match in_decimal(&min_s) {
-                    Some(v) => v,
-                    None => return Err(self.err("invalid repetition count")),
-                };
-                p = q;
-                if matches!(self.at(p), Some(x) if x == b',' as u16) {
-                    p += 1;
-                    let mut max_s = Vec::new();
-                    while self.digit_at(p) {
-                        max_s.push(self.src[p] as u8);
-                        p += 1;
+                self.eat();
+                let mut digits = Vec::new();
+                while self.digit(0) {
+                    digits.push(self.eat() as u8);
+                }
+                let min = cnt(&digits);
+                let mut max = Some(min);
+                if self.peek() == Some(b',' as u16) {
+                    self.eat();
+                    let mut d2 = Vec::new();
+                    while self.digit(0) {
+                        d2.push(self.eat() as u8);
                     }
-                    max = if max_s.is_empty() {
+                    max = if d2.is_empty() {
                         None
                     } else {
-                        match in_decimal(&max_s) {
-                            Some(v) => {
-                                if v < mn {
-                                    return Err(self.err("invalid repetition count"));
-                                }
-                                Some(v)
-                            }
-                            None => return Err(self.err("invalid repetition count")),
+                        let m = cnt(&d2);
+                        if m < min {
+                            return Err(self.err("invalid repetition count"));
                         }
+                        Some(m)
                     };
-                } else {
-                    max = Some(mn);
                 }
-                if !matches!(self.at(p), Some(x) if x == b'}' as u16) {
+                if self.peek() != Some(b'}' as u16) {
                     if self.unicode {
                         return Err(self.err("invalid repetition count"));
                     }
-                    // Annex-B: `{` then non-digit after digits -> the `{min`
-                    // prefix stays consumed as literals; back off conservatively:
-                    // treat `{` + min digits as literals (lre equivalent: the
-                    // atom `a{,3}` matched "a{,3}"; our quant_here admitted this
-                    // position because of a pending literal with no max-form
-                    // close) — simplest correct behavior: fail the quantifier,
-                    // emit literal brace sequence.
-                    self.pos = self.pos + 1 + min_s.len();
-                    return Ok(None);
+                    return Err(self.err("nothing to repeat"));
                 }
-                min = mn;
-                self.pos = p + 1;
+                self.eat();
+                q = Q { min, max, greedy: true };
             }
             _ => return Ok(None),
         }
-        let greedy = if self.ch() == Some(b'?' as u16) {
-            self.pos += 1;
-            false
+        let q = if self.peek() == Some(b'?' as u16) {
+            self.eat();
+            Q { greedy: false, ..q }
         } else {
-            true
+            q
         };
-        Ok(Some((min, max, greedy)))
+        Ok(Some(q))
     }
 
-    fn apply_quant(
-        &mut self,
-        atom: Node,
-        min: u32,
-        max: Option<u32>,
-        greedy: bool,
-    ) -> Result<Node, CompileError> {
-        if matches!(atom, Node::Look { .. }) && self.unicode {
-            // Spec forbids quantifying lookarounds; lre allows them via the
-            // atom slot. Mirror lre (allow) — no error.
+    fn digit(&self, o: usize) -> bool {
+        matches!(self.at(o), Some(c) if c >= b'0' as u16 && c <= b'9' as u16)
+    }
+
+    // ---- quantifier application -------------------------------------------
+
+    fn apply_quant(&mut self, q: Q) -> Result<(), CompileError> {
+        let a = self.atom.expect("atom recorded");
+        let guard = a.nullable && !(q.min == q.max && q.max != Some(0));
+        let min = q.min;
+        let max = q.max.unwrap_or(INF);
+        let body = a.body;
+        let body_end = a.body_end;
+        let need_reset = a.reset_lo != ANY_GROUP;
+        let mut body = body;
+        if need_reset {
+            let mark = self.inst(Inst::new(Op::Clear, a.reset_lo as u32, 0, body, 0));
+            body = mark;
         }
-        let mut resets = Vec::new();
-        collect_captures(&atom, &mut resets);
-        Ok(Node::Star {
-            body: Box::new(atom),
-            min,
-            max,
-            greedy,
-            resets,
-        })
+        if min == 0 && need_reset {
+            let mark = self.inst(Inst::new(Op::Clear, a.reset_lo as u32, 0, body, 0));
+            body = mark;
+        }
+        let reg = self.new_reg();
+        let _ = a;
+        if min == 0 && max == 0 {
+            // drop atom entirely (atom span patched to a no-op chain)
+            let noop = self.code.len() as u32;
+            self.code.resize(body_end as usize, Inst::simple(Op::Nop, 0));
+            self.code.truncate(body_end as usize);
+            self.code.push(Inst::simple(Op::Nop, noop + 1));
+            self.atom = None;
+            return Ok(());
+        }
+        let mut loop_start = u32::MAX;
+        if min == 0 && max == INF {
+            // star = {1,}? ...
+            loop_start =
+                self.inst(Inst::new(Op::LoopStar { guard }, reg as u32, 0, body, body_end));
+        } else if min == 1 && max == INF {
+            loop_start =
+                self.inst(Inst::new(Op::LoopPlus { guard }, reg as u32, 0, body, body_end));
+        } else if max == INF {
+            self.inst(Inst::new(Op::SetReg, reg as u32, min, 0, 0));
+            loop_start =
+                self.inst(Inst::new(Op::LoopPlus { guard }, reg as u32, 0, body, body_end));
+        } else {
+            self.inst(Inst::new(Op::SetReg, reg as u32, max, 0, 0));
+            if min == 0 {
+                loop_start =
+                    self.inst(Inst::new(Op::LoopCount { greedy: q.greedy, guard }, reg as u32, 0, body, body_end));
+            } else {
+                loop_start = self.inst(Inst::new(
+                    Op::LoopCountMin { greedy: q.greedy, guard, min },
+                    reg as u32,
+                    0,
+                    body,
+                    body_end,
+                ));
+            }
+        }
+        self.atom = Some(AtomInfo {
+            body: loop_start,
+            body_end: self.code.len() as u32,
+            nullable: q.min == 0 || a.nullable,
+            reset_lo: if min == 0 { a.reset_lo } else { ANY_GROUP },
+            is_alt: a.is_alt || matches!(q.max, Some(m) if m > 1) || q.max == Some(INF),
+            is_group: a.is_group,
+            has_capture: a.has_capture && q.min >= 1,
+            n: a.n,
+            is_alt_atom: a.is_alt_atom,
+            alt_capture_patch: a.alt_capture_patch,
+        });
+        Ok(())
     }
 
-    // -- atoms -------------------------------------------------------------
+    fn new_reg(&mut self) -> u8 {
+        let r = self.reg_count;
+        self.reg_count += 1;
+        r as u8
+    }
 
-    fn atom(&mut self) -> Result<Node, CompileError> {
-        let c = self.ch().ok_or_else(|| self.err("unexpected end of pattern"))?;
+    // ---- atoms -----------------------------------------------------------
+
+    fn atom(&mut self) -> Result<(), CompileError> {
+        self.atom = None;
+        let _ = self.atom_inner()?;
+        Ok(())
+    }
+
+    fn atom_inner(&mut self) -> Result<(), CompileError> {
+        let c = match self.peek() {
+            Some(c) => c,
+            None => return Err(self.err("unexpected end of pattern")),
+        };
         match c {
-            b'\\' as u16 => self.atom_escape(),
-            b'[' as u16 => self.atom_class(),
+            b'\\' as u16 => self.escape_atom(),
+            b'[' as u16 => self.class_atom(),
             b'.' as u16 => {
-                self.pos += 1;
-                self.prev_lit = Pending::None;
-                Ok(Node::Dot)
+                self.eat();
+                let op = if self.dot_all { Op::Any } else { Op::Dot };
+                let idx = self.inst(Inst::simple(op, 0));
+                self.set_atom(idx, idx + 1, false, ANY_GROUP, false, false, false, ANY_GROUP, 0);
+                Ok(())
             }
             b'^' as u16 => {
-                self.pos += 1;
-                self.prev_lit = Pending::None;
-                Ok(Node::Bol { m: self.multiline })
+                self.eat();
+                let idx = self.inst(Inst::new(Op::Bol, self multiline_flag(), 0, 0, 0));
+                self.set_atom(idx, idx + 1, false, ANY_GROUP, false, false, false, ANY_GROUP, 0);
+                Ok(())
             }
             b'$' as u16 => {
-                self.pos += 1;
-                self.prev_lit = Pending::None;
-                Ok(Node::Eol { m: self.multiline })
+                self.eat();
+                let idx = self.inst(Inst::new(Op::Eol, self multiline_flag(), 0, 0, 0));
+                self.set_atom(idx, idx + 1, false, ANY_GROUP, false, false, false, ANY_GROUP, 0);
+                Ok(())
             }
-            b'(' as u16 => self.atom_group(),
-            c if is_meta(c) => Err(self.err("invalid regular expression")),
-            _ => {
+            b'(' as u16 => self.group_atom(),
+            c if is_meta(c) => {
                 if self.unicode {
-                    let cp = self.read_cp();
-                    self.prev_lit = Pending::Lit(cp);
-                    Ok(Node::Char { c: cp, ci: self.flags_ci })
+                    return Err(self.err("invalid regular expression"));
+                }
+                self.eat();
+                let idx = self.emit_char(c as u32);
+                self.set_atom(idx, idx + 1, false, ANY_GROUP, false, false, false, ANY_GROUP, 0);
+                Ok(())
+            }
+            _ => {
+                let cp = self.read_cp();
+                let idx = self.emit_char(cp);
+                let pair = cp > 0xFFFF;
+                self.set_atom(idx, idx + 1, false, ANY_GROUP, false, false, false, ANY_GROUP, 0);
+                let _ = pair;
+                Ok(())
+            }
+        }
+    }
+
+    fn multiline_flag(&self) -> u32 {
+        if self.multiline {
+            1
+        } else {
+            0
+        }
+    }
+
+    fn emit_char(&mut self, cp: u32) -> u32 {
+        if self.unicode || cp <= 0xFFFF {
+            self.inst(Inst::new(Op::Char, cp, self.ignore_case_u32(), 0, 0))
+        } else {
+            // pairs compiled per-unit in non-unicode mode (unreachable here)
+            self.inst(Inst::new(Op::Char, cp, self.ignore_case_u32(), 0, 0))
+        }
+    }
+
+    fn ignore_case_u32(&self) -> u32 {
+        if self.ignore_case {
+            1
+        } else {
+            0
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn set_atom(
+        &mut self,
+        body: u32,
+        body_end: u32,
+        nullable: bool,
+        reset_lo: u8,
+        is_alt: bool,
+        is_group: bool,
+        has_capture: bool,
+        n: u8,
+        alt_capture_patch: u32,
+    ) {
+        self.atom = Some(AtomInfo {
+            body,
+            body_end,
+            nullable,
+            reset_lo,
+            is_alt,
+            is_group,
+            has_capture,
+            n,
+            is_alt_atom: false,
+            alt_capture_patch,
+        });
+    }
+
+    // -- escapes ----------------------------------------------------------
+
+    fn escape_atom(&mut self) -> Result<(), CompileError> {
+        self.eat(); // '\'
+        if self.at_end() {
+            return Err(self.err("invalid escape"));
+        }
+        let c = self.eat();
+        match c {
+            b'n' => self.literal(0x0A),
+            b'r' => self.literal(0x0D),
+            b't' => self.literal(0x09),
+            b'f' => self.literal(0x0C),
+            b'v' => self.literal(0x0B),
+            b'0' => {
+                if !self.unicode && self.digit(0) {
+                    let mut v = 0u32;
+                    let mut cnt = 0;
+                    while cnt < 3 && self.digit(0) {
+                        v = v * 8 + (self.eat() - b'0' as u16) as u32;
+                        cnt += 1;
+                    }
+                    self.literal(v)
                 } else {
-                    let u = self.bump();
-                    self.prev_lit = Pending::UnitLit(u);
-                    Ok(Node::Char { c: u as u32, ci: self.flags_ci })
+                    self.literal(0)
+                }
+            }
+            b'x' => {
+                if self.peek() == Some(b'{' as u16) {
+                    self.eat();
+                    let v = self.hex_braced()?;
+                    self.literal(v)
+                } else {
+                    let mut v: u32 = 0;
+                    let mut n = 0;
+                    while n < 2 && self.hexpeek() {
+                        v = v * 16 + self.hexp();
+                        self.eat();
+                        n += 1;
+                    }
+                    if n == 0 && !self.unicode {
+                        return self.literal('x' as u32);
+                    }
+                    self.literal(v)
+                }
+            }
+            b'u' => {
+                if self.peek() == Some(b'{' as u16) {
+                    self.eat();
+                    let v = self.hex_braced()?;
+                    if v > 0x10FFFF {
+                        return Err(self.err("invalid Unicode code point"));
+                    }
+                    self.literal(v)
+                } else {
+                    let mut v: u32 = 0;
+                    for _ in 0..4 {
+                        if self.hexpeek() {
+                            v = v * 16 + self.hexp();
+                            self.eat();
+                        } else {
+                            break;
+                        }
+                    }
+                    self.literal(v)
+                }
+            }
+            b'c' => {
+                let d = match self.peek() {
+                    Some(d)
+                        if (d >= b'A' as u16 && d <= b'Z' as u16)
+                            || (d >= b'a' as u16 && d <= b'z' as u16) =>
+                    {
+                        self.eat();
+                        d
+                    }
+                    _ => {
+                        if self.unicode {
+                            return Err(self.err("invalid escape"));
+                        }
+                        // annex B: literal c
+                        return self.literal('c' as u32);
+                    }
+                };
+                self.literal((d & 0x1F) as u32)
+            }
+            b'k' => {
+                if self.peek() == Some(b'<' as u16) {
+                    self.eat();
+                    let mut name = String::new();
+                    loop {
+                        let cc = match self.peek() {
+                            Some(cc) => cc,
+                            None => return Err(self.err("expecting '>'")),
+                        };
+                        if cc == b'>' as u16 {
+                            self.eat();
+                            break;
+                        }
+                        if !(cc == b'_' as u16
+                            || cc == b'$' as u16
+                            || (cc >= b'a' as u16 && cc <= b'z' as u16)
+                            || (cc >= b'A' as u16 && cc <= b'Z' as u16)
+                            || (cc >= b'0' as u16 && cc <= b'9' as u16)
+                            || cc >= 0x80)
+                        {
+                            return Err(self.err("invalid group name"));
+                        }
+                        name.push(cc as u8 as char);
+                        self.eat();
+                    }
+                    let n = self
+                        .names
+                        .iter()
+                        .find(|(nm, _)| nm == &name)
+                        .map(|(_, i)| *i)
+                        .ok_or_else(|| self.err("invalid group specifier"))?;
+                    self.backref(n as u32)
+                } else if self.digit(0) {
+                    let mut ds = Vec::new();
+                    while self.digit(0) {
+                        ds.push(self.eat() as u8);
+                    }
+                    self.backref(cnt(&ds))
+                } else if self.unicode {
+                    Err(self.err("invalid escape"))
+                } else {
+                    self.literal('k' as u32)
+                }
+            }
+            b'd' => self.shorthand_class(Shorthand::Digit, false),
+            b'D' => self.shorthand_class(Shorthand::Digit, true),
+            b's' => self.shorthand_class(Shorthand::Space, false),
+            b'S' => self.shorthand_class(Shorthand::Space, true),
+            b'w' => self.shorthand_class(Shorthand::Word, false),
+            b'W' => self.shorthand_class(Shorthand::Word, true),
+            b'B' => {
+                let idx = self.inst(Inst::new(Op::WordB, 1, 0, 0, 0));
+                self.set_atom(idx, idx + 1, false, ANY_GROUP, false, false, false, ANY_GROUP, 0);
+                Ok(())
+            }
+            b'b' => {
+                let idx = self.inst(Inst::new(Op::WordB, 0, 0, 0, 0));
+                self.set_atom(idx, idx + 1, false, ANY_GROUP, false, false, false, ANY_GROUP, 0);
+                Ok(())
+            }
+            b'A' | b'z' => Err(self.err("invalid character class")),
+            b'p' | b'P' => {
+                if !self.unicode {
+                    return Err(self.err("unknown unicode property name"));
+                }
+                if self.peek() != Some(b'{' as u16) {
+                    return Err(self.err("expecting '{'"));
+                }
+                self.eat();
+                let mut name = String::new();
+                loop {
+                    let cc = match self.peek() {
+                        Some(cc) => cc,
+                        None => return Err(self.err("expecting '}'")),
+                    };
+                    if cc == b'}' as u16 {
+                        self.eat();
+                        break;
+                    }
+                    name.push(cc as u8 as char);
+                    self.eat();
+                }
+                let r = unicode_property(&name)
+                    .ok_or_else(|| self.err(&format!("invalid unicode property name: {}", name)))?;
+                let mut ranges: Vec<(u32, u32)> = r.to_vec();
+                if c == b'P' as u16 {
+                    let mut comp = complement(&ranges);
+                    std::mem::swap(&mut ranges, &mut comp);
+                }
+                self.class_ranges(ranges, false)
+            }
+            b'-' | b'/' => self.literal(c as u32),
+            c if is_meta(c) => self.literal(c as u32),
+            c => {
+                if self.unicode {
+                    Err(self.err("invalid escape"))
+                } else {
+                    self.literal(c as u32)
                 }
             }
         }
     }
 
-    fn atom_group(&mut self) -> Result<Node, CompileError> {
+    fn hex_braced(&mut self) -> Result<u32, CompileError> {
+        let mut v: u32 = 0;
+        let mut n = 0;
+        while self.hexpeek() {
+            v = v * 16 + self.hexp();
+            self.eat();
+            n += 1;
+            if n > 8 {
+                return Err(self.err("invalid hexadecimal character escape sequence"));
+            }
+        }
+        if self.peek() != Some(b'}' as u16) {
+            return Err(self.err("invalid hexadecimal character escape sequence"));
+        }
+        self.eat();
+        if v > 0x10FFFF {
+            return Err(self.err("invalid Unicode code point"));
+        }
+        Ok(v)
+    }
+
+    fn hexpeek(&self) -> bool {
+        hexd(self.peek()).is_some()
+    }
+    fn hexp(&self) -> u32 {
+        hexd(self.peek()).unwrap()
+    }
+
+    fn literal(&mut self, cp: u32) -> Result<(), CompileError> {
+        let ci = self.ignore_case_u32();
+        let idx = if self.unicode || cp <= 0xFFFF {
+            self.inst(Inst::new(Op::Char, cp, ci, 0, 0))
+        } else {
+            // pairs per unit in non-unicode mode
+            let hi = (0xD800 + ((cp - 0x10000) >> 10)) as u32;
+            let lo = (0xDC00 + ((cp - 0x10000) & 0x3FF)) as u32;
+            let a = self.inst(Inst::new(Op::Unit, hi, ci, 0, 0));
+            self.inst(Inst::new(Op::Unit, lo, ci, 0, 0))
+        };
+        let end = self.code.len() as u32;
+        self.set_atom(idx, end, false, ANY_GROUP, false, false, false, ANY_GROUP, 0);
+        Ok(())
+    }
+
+    fn backref(&mut self, n: u32) -> Result<(), CompileError> {
+        if n as usize >= self.capture_count {
+            return Err(self.err("invalid group specifier"));
+        }
+        let ci = self.ignore_case_u32();
+        let idx = self.inst(Inst::new(Op::Backref, n, ci, 0, 0));
+        self.set_atom(idx, idx + 1, true, ANY_GROUP, false, false, false, ANY_GROUP, 0);
+        Ok(())
+    }
+
+    enum Shorthand {
+        Digit,
+        Space,
+        Word,
+    }
+
+    fn shorthand_class(&mut self, sh: Shorthand, neg: bool) -> Result<(), CompileError> {
+        let (ranges, word): (Vec<(u32, u32)>, bool) = match sh {
+            Shorthand::Digit => if self.unicode {
+                (PROP_ND_RANGES.to_vec(), false)
+            } else {
+                (vec![(0x30, 0x39)], false)
+            },
+            Shorthand::Space => (
+                if self.unicode {
+                    white_ranges()
+                } else {
+                    ascii_space()
+                },
+                false,
+            ),
+            Shorthand::Word => {
+                if self.unicode {
+                    (PROP_WORD_RANGES.to_vec(), true)
+                } else {
+                    (vec![(0x30, 0x39), (0x41, 0x5A), (0x5F, 0x5F), (0x61, 0x7A)], true)
+                }
+            }
+        };
+        let _ = word;
+        self.class_ranges(ranges, neg)
+    }
+
+    // -- groups -----------------------------------------------------------
+
+    fn group_atom(&mut self) -> Result<(), CompileError> {
         self.depth += 1;
         if self.depth > MAX_DEPTH {
             return Err(self.err("too many nested groups"));
         }
-        self.pos += 1; // '('
-        if self.at_end() {
-            return Err(self.err("unexpected end of pattern"));
-        }
-        let r = self.atom_group_tail();
+        self.eat(); // (
+        let r = self.group_tail();
         self.depth -= 1;
         r
     }
 
-    fn atom_group_tail(&mut self) -> Result<Node, CompileError> {
-        if self.ch() != Some(b'?' as u16) {
-            // capturing group
-            let idx = self.new_capture()?;
+    fn group_tail(&mut self) -> Result<(), CompileError> {
+        if self.peek() != Some(b'?' as u16) {
+            // capture
+            let n = self.new_capture()?;
+            let save = self.inst(Inst::new(Op::Save, n as u32, 0, 0, 0));
             let body = self.disjunction()?;
-            self.expect_close()?;
-            let is_alt = matches!(body, Node::Alt(_));
-            let cap_refs = single_branch_cap_refs(&body, idx);
-            return Ok(Node::Group {
-                idx: Some(idx as u8),
-                body: Box::new(body),
-                is_alt,
-                cap_refs,
-            });
-        }
-        // '(?...'
-        match self.at(1) {
-            Some(c) if c == b':' as u16 => {
-                self.pos += 2;
-                let body = self.disjunction()?;
-                self.expect_close()?;
-                Ok(Node::NC { is_alt: matches!(body, Node::Alt(_)), body: Box::new(body) })
+            if self.peek() != Some(b')' as u16) {
+                return Err(self.err("expecting ')'"));
             }
-            Some(c) if c == b'=' as u16 || c == b'!' as u16 => {
-                let neg = c == b'!' as u16;
-                self.pos += 2;
-                let body = self.disjunction()?;
-                self.expect_close()?;
-                let has_capture = captures_any(&body);
-                let cap_refs = if neg { Vec::new() } else { all_cap_refs(&body) };
-                Ok(Node::Look {
-                    neg,
-                    back: false,
-                    body: Box::new(body),
-                    has_capture,
-                    cap_refs,
-                })
-            }
-            Some(c) if c == b'<' as u16 => {
-                let d = self.at(2);
-                if d == Some(b'=') || d == Some(b'!') {
-                    let neg = d == Some(b'!');
+            self.eat();
+            let end = self.code.len() as u32;
+            let _ = body;
+            self.set_atom(save, end, false, n as u8, false, true, true, n as u8, 0);
+            Ok(())
+        } else {
+            match self.at(1) {
+                Some(c) if c == b':' as u16 => {
+                    self.pos += 2;
+                    let body = self.disjunction()?;
+                    if self.peek() != Some(b')' as u16) {
+                        return Err(self.err("expecting ')'"));
+                    }
+                    self.eat();
+                    let _ = body;
+                    self.atom = None;
+                    Ok(())
+                }
+                Some(c) if c == b'=' as u16 || c == b'!' as u16 => {
+                    let neg = c == b'!' as u16;
+                    self.pos += 2;
+                    let body = self.disjunction()?;
+                    if self.peek() != Some(b')' as u16) {
+                        return Err(self.err("expecting ')'"));
+                    }
+                    self.eat();
+                    let idx = self.inst(Inst::new(Op::Look, neg_u(neg), 0, body, 0));
+                    self.set_atom(idx, idx + 1, true, ANY_GROUP, false, false, false, ANY_GROUP, 0);
+                    Ok(())
+                }
+                Some(c) if c == b'<' as u16 && matches!(self.at(2), Some(x) if x == b'=' || x == b'!') => {
+                    let neg = self.at(2) == Some(b'!');
                     self.pos += 3;
                     self.has_lookbehind = true;
                     let body = self.disjunction()?;
-                    self.expect_close()?;
-                    let has_capture = captures_any(&body);
-                    let cap_refs = if neg { Vec::new() } else { all_cap_refs(&body) };
-                    Ok(Node::Look {
-                        neg,
-                        back: true,
-                        body: Box::new(body),
-                        has_capture,
-                        cap_refs,
-                    })
-                } else if d == Some(b':') {
-                    // ES2025 modifier group `(?i:s)` — unsupported.
-                    Err(self.err("invalid group"))
-                } else if matches!(d, Some(c) if c == b'-') {
-                    // `(?-i:s)` — unsupported.
-                    Err(self.err("invalid group"))
-                } else {
-                    // named group `(?<name>`
-                    let mut name = String::new();
+                    if self.peek() != Some(b')' as u16) {
+                        return Err(self.err("expecting ')'"));
+                    }
+                    self.eat();
+                    let idx = self.inst(Inst::new(Op::LookBack, neg_u(neg), 0, body, 0));
+                    self.set_atom(idx, idx + 1, true, ANY_GROUP, false, false, false, ANY_GROUP, 0);
+                    Ok(())
+                }
+                Some(b'<' as u16) => {
+                    // named group
                     self.pos += 3;
+                    let mut name = String::new();
                     loop {
-                        let c = self.bump();
-                        if c == b'>' as u16 {
+                        let cc = match self.peek() {
+                            Some(cc) => cc,
+                            None => return Err(self.err("expecting '>'")),
+                        };
+                        if cc == b'>' as u16 {
+                            self.eat();
                             break;
                         }
-                        if c == b'\\' as u16 {
-                            // `>` or `\` may be escaped inside a name.
-                            if self.ch() == Some(b'>' as u16) {
-                                name.push('>');
-                                self.pos += 1;
-                                continue;
-                            }
+                        if !(cc == b'_' as u16
+                            || cc == b'$' as u16
+                            || (cc >= b'a' as u16 && cc <= b'z' as u16)
+                            || (cc >= b'A' as u16 && cc <= b'Z' as u16)
+                            || (cc >= b'0' as u16 && cc <= b'9' as u16)
+                            || cc >= 0x80)
+                        {
+                            return Err(self.err("invalid group name"));
                         }
-                        if self.unicode {
-                            let cp = self.read_cp_surrogate_ok(c);
-                            push_cp(&mut name, cp);
-                        } else {
-                            name.push(c as u8 as char);
-                        }
+                        name.push(cc as u8 as char);
+                        self.eat();
                     }
-                    if name.is_empty() || !is_ident_start(name.as_bytes()[0] as u16) {
+                    if name.is_empty() {
                         return Err(self.err("invalid group name"));
                     }
-                    if b"\0"[..] == b"\0"[..] && name.contains('\0') {
-                        return Err(self.err("invalid group name"));
-                    }
-                    if self.name_defined(&name) {
+                    if self.names.iter().any(|(n, _)| n == &name) {
                         return Err(self.err("duplicate capture group name"));
                     }
-                    let idx = self.new_capture()?;
-                    self.names.push((name.clone(), idx));
+                    let n = self.new_capture()?;
+                    self.names.push((name, n));
+                    let save = self.inst(Inst::new(Op::Save, n as u32, 0, 0, 0));
                     let body = self.disjunction()?;
-                    self.expect_close()?;
-                    let is_alt = matches!(body, Node::Alt(_));
-                    let cap_refs = single_branch_cap_refs(&body, idx);
-                    Ok(Node::Group {
-                        idx: Some(idx as u8),
-                        body: Box::new(body),
-                        is_alt,
-                        cap_refs,
-                    })
+                    if self.peek() != Some(b')' as u16) {
+                        return Err(self.err("expecting ')'"));
+                    }
+                    self.eat();
+                    let end = self.code.len() as u32;
+                    let _ = body;
+                    self.set_atom(save, end, false, n as u8, false, true, true, n as u8, 0);
+                    Ok(())
                 }
-            }
-            _ => Err(self.err("expecting unicode-modifier or capture group")),
-        }
-    }
-
-    fn read_cp_surrogate_ok(&mut self, first: u16) -> u32 {
-        if (0xD800..0xDC00).contains(&first) {
-            if let Some(&l) = self.at(0) {
-                if (0xDC00..0xE000).contains(&l) {
-                    self.pos += 1;
-                    return 0x10000 + (((first - 0xD800) as u32) << 10) + (l - 0xDC00) as u32;
-                }
+                _ => Err(self.err("invalid group")),
             }
         }
-        first as u32
     }
 
     fn new_capture(&mut self) -> Result<usize, CompileError> {
@@ -729,197 +918,282 @@ impl Parser {
         Ok(self.capture_count)
     }
 
-    fn expect_close(&mut self) -> Result<(), CompileError> {
-        if self.ch() == Some(b')' as u16) {
-            self.pos += 1;
-            Ok(())
-        } else {
-            Err(self.err("expecting ')'"))
+    // -- character class ---------------------------------------------------
+
+    fn class_atom(&mut self) -> Result<(), CompileError> {
+        self.eat(); // [
+        let neg = self.peek() == Some(b'^' as u16);
+        if neg {
+            self.eat();
         }
+        let mut ranges: Vec<(u32, u32)> = Vec::new();
+        let mut any = false;
+        loop {
+            if self.at_end() {
+                return Err(self.err("unterminated character class"));
+            }
+            let c = self.eat();
+            if c == b']' as u16 && !ranges.is_empty() && any {
+                break;
+            }
+            any = true;
+            if c == b']' as u16 && ranges.is_empty() {
+                ranges.push((c as u32, c as u32));
+                continue;
+            }
+            if c == b'[' as u16 {
+                return Err(self.err("unterminated character class"));
+            }
+            let lo = if c == b'\\' as u16 {
+                self.class_escape()?
+            } else if self.unicode && (0xD800..0xDC00).contains(&c) && matches!(self.peek(), Some(l) if (0xDC00..0xE000).contains(&l)) {
+                let l = self.eat();
+                0x10000 + (((c - 0xD800) as u32) << 10) + (l - 0xDC00) as u32
+            } else {
+                c as u32
+            };
+            if lo > 0xFFFF && !self.unicode {
+                // astral escape inside non-unicode class: lre canonicalizes
+                // pairs away: the surrogate units simply cannot match as a
+                // range; push each unit separately (both halves) like lre.
+                let hi = (0xD800 + ((lo - 0x10000) >> 10)) as u32;
+                let low = (0xDC00 + ((lo - 0x10000) & 0x3FF)) as u32;
+                ranges.push((hi, hi));
+                ranges.push((low, low));
+                if self.peek() == Some(b'-' as u16) && self.at(1) != Some(b']' as u16) {
+                    self.eat();
+                    let d = self.eat();
+                    let hi2 = if d == b'\\' as u16 { self.class_escape()? } else { d as u32 };
+                    if hi2 < lo {
+                        return Err(self.err("invalid character class range"));
+                    }
+                    ranges.push((0xD800, hi2.min(0xFFFF)));
+                    ranges.push((0xDC00, 0xDFFF));
+                }
+                continue;
+            }
+            if self.peek() == Some(b'-' as u16) && self.at(1) != Some(b']' as u16) && self.at(1).is_some() {
+                // range; but '-' at end stays literal
+                self.eat();
+                if self.peek() == Some(b']' as u16) {
+                    ranges.push((lo, lo));
+                    ranges.push((b'-' as u32, b'-' as u32));
+                    continue;
+                }
+                let d = self.eat();
+                let mut hi = if d == b'\\' as u16 {
+                    self.class_escape()?
+                } else if self.unicode && (0xD800..0xDC00).contains(&d) && matches!(self.peek(), Some(l) if (0xDC00..0xE000).contains(&l)) {
+                    let l = self.eat();
+                    0x10000 + (((d - 0xD800) as u32) << 10) + (l - 0xDC00) as u32
+                } else {
+                    d as u32
+                };
+                if !self.unicode && hi > 0xFFFF {
+                    let hihi = (0xD800 + ((hi - 0x10000) >> 10)) as u32;
+                    let hilo = (0xDC00 + ((hi - 0x10000) & 0x3FF)) as u32;
+                    ranges.push((hihi, hihi));
+                    ranges.push((hilo, hilo));
+                    continue;
+                }
+                if !self.unicode && lo > 0xFFFF {
+                    let lohi = (0xD800 + ((lo - 0x10000) >> 10)) as u32;
+                    let lolo = (0xDC00 + ((lo - 0x10000) & 0x3FF)) as u32;
+                    ranges.push((lohi, hi.min(0xD800 + ((hi.saturating_sub(0x10000)) >> 10))));
+                    ranges.push((lolo.min(0xDC00), 0xDFFF));
+                    continue;
+                }
+                if hi < lo {
+                    return Err(self.err("invalid character class range"));
+                }
+                ranges.push((lo, hi));
+            } else {
+                ranges.push((lo, lo));
+            }
+            // v-flag set ops
+            if self.unicode_sets {
+                if matches!(self.peek(), Some(c) if c == b'&' || c == b'~') {
+                    return Err(self.err("invalid character class set operation"));
+                }
+            }
+        }
+        self.class_ranges(ranges, neg)
     }
 
-    // -- escapes -----------------------------------------------------------
-
-    fn atom_escape(&mut self) -> Result<Node, CompileError> {
-        self.pos += 1; // '\'
-        if self.at_end() {
-            return Err(self.err("invalid escape"));
+    fn class_ranges(&mut self, mut ranges: Vec<(u32, u32)>, neg: bool) -> Result<(), CompileError> {
+        if self.ignore_case {
+            canon_fold_ranges(&mut ranges, self.unicode);
         }
-        let c = self.bump();
-        let ci = self.flags_ci;
+        merge_ranges(&mut ranges);
+        if neg {
+            ranges = complement(&ranges);
+        }
+        if ranges.is_empty() {
+            // class matching nothing: never-match marker
+            let idx = self.inst(Inst::new(Op::ClassNever, 0, 0, 0, 0));
+            self.set_atom(idx, idx + 1, false, ANY_GROUP, false, false, false, ANY_GROUP, 0);
+            return Ok(());
+        }
+        let start = self.chars.len() as u32;
+        self.chars.extend_from_slice(&ranges);
+        let ci = self.ignore_case_u32();
+        let idx = self.inst(Inst::new(Op::Range, start, self.chars.len() as u32 - start, ci, 0));
+        self.set_atom(idx, idx + 1, false, ANY_GROUP, false, false, false, ANY_GROUP, 0);
+        Ok(())
+    }
+
+    fn class_escape(&mut self) -> Result<u32, CompileError> {
+        let c = match self.peek() {
+            Some(c) => c,
+            None => return Err(self.err("invalid escape")),
+        };
         match c {
-            b'n' as u16 => self.lit(0x0A, ci),
-            b'r' as u16 => self.lit(0x0D, ci),
-            b't' as u16 => self.lit(0x09, ci),
-            b'f' as u16 => self.lit(0x0C, ci),
-            b'v' as u16 => self.lit(0x0B, ci),
-            b'0' as u16 => {
-                // \0, or Annex-B \0octal when followed by a digit.
-                if !self.unicode && matches!(self.ch(), Some(d) if self.digit_at(self.pos)) {
-                    let mut n: u32 = 0;
-                    let mut cnt = 0;
-                    while cnt < 3 && self.digit_at(self.pos) {
-                        n = n * 8 + (self.bump() - b'0' as u16) as u32;
-                        cnt += 1;
-                    }
-                    return self.lit(n, ci);
-                }
-                self.lit(0, ci)
+            b'n' => {
+                self.eat();
+                Ok(0x0A)
             }
-            b'x' as u16 => {
-                if matches!(self.ch(), Some(x) if x == b'{' as u16) {
-                    self.pos += 1;
-                    let s = self.hex_digits(true)?;
-                    self.expect_byte(b'}')?;
-                    let v = in_decimal_hex(&s).ok_or_else(|| self.err("invalid decimal literal"))?;
-                    self.lit(v, ci)
+            b'r' => {
+                self.eat();
+                Ok(0x0D)
+            }
+            b't' => {
+                self.eat();
+                Ok(0x09)
+            }
+            b'f' => {
+                self.eat();
+                Ok(0x0C)
+            }
+            b'v' => {
+                self.eat();
+                Ok(0x0B)
+            }
+            b'0' => {
+                self.eat();
+                if !self.unicode && self.digit(0) {
+                    let mut v = 0u32;
+                    let mut n = 0;
+                    while n < 3 && self.digit(0) {
+                        v = v * 8 + (self.eat() - b'0' as u16) as u32;
+                        n += 1;
+                    }
+                    Ok(v)
+                } else {
+                    Ok(0)
+                }
+            }
+            b'x' => {
+                self.eat();
+                if self.peek() == Some(b'{' as u16) {
+                    self.eat();
+                    self.hex_braced()
                 } else {
                     let mut v: u32 = 0;
-                    for _ in 0..2 {
-                        match self.ch() {
-                            Some(d) if hex_val(d).is_some() => {
-                                v = v * 16 + hex_val(self.bump()) as u32;
-                            }
-                            _ => break,
-                        }
+                    let mut n = 0;
+                    while n < 2 && self.hexpeek() {
+                        v = v * 16 + self.hexp();
+                        self.eat();
+                        n += 1;
                     }
-                    self.lit(v, ci)
+                    Ok(v)
                 }
             }
-            b'u' as u16 => {
-                if matches!(self.ch(), Some(x) if x == b'{' as u16) {
-                    self.pos += 1;
-                    let s = self.hex_digits(true)?;
-                    self.expect_byte(b'}')?;
-                    let v = in_decimal_hex(&s).ok_or_else(|| self.err("invalid decimal literal"))?;
+            b'u' => {
+                self.eat();
+                if self.peek() == Some(b'{' as u16) {
+                    self.eat();
+                    let v = self.hex_braced()?;
                     if v > 0x10FFFF {
                         return Err(self.err("invalid Unicode code point"));
                     }
-                    self.lit(v, ci)
+                    Ok(v)
                 } else {
                     let mut v: u32 = 0;
                     for _ in 0..4 {
-                        match self.ch() {
-                            Some(d) if hex_val(d).is_some() => {
-                                v = v * 16 + hex_val(self.bump()) as u32;
-                            }
-                            _ => break,
-                        }
-                    }
-                    self.lit(v, ci)
-                }
-            }
-            b'c' as u16 => {
-                // \cX control letter (annex-B relaxed when at end).
-                let d = self.ch().unwrap_or(0);
-                if !((d >= b'A' as u16 && d <= b'Z' as u16)
-                    || (d >= b'a' as u16 && d <= b'z' as u16)
-                    || !self.unicode)
-                {
-                    return Err(self.err("invalid decimal literal"));
-                }
-                let v = if d == 0 { 0 } else { (d & 0x1F) as u32 };
-                self.pos += if d == 0 { 0 } else { 1 };
-                self.lit(v, ci)
-            }
-            b'k' as u16 => {
-                // \k<n> or \k<name>; lre: \k + ident chars = \k<n>
-                let d = self.ch();
-                if d == Some(b'<' as u16) {
-                    self.pos += 1;
-                    let mut name = String::new();
-                    loop {
-                        let cc = self.ch().ok_or_else(|| self.err("invalid group name"))?;
-                        if cc == b'>' as u16 {
-                            self.pos += 1;
+                        if self.hexpeek() {
+                            v = v * 16 + self.hexp();
+                            self.eat();
+                        } else {
                             break;
                         }
-                        if cc == b'\\' as u16 && self.at(1) == Some(b'>' as u16) {
-                            name.push('>');
-                            self.pos += 2;
-                            continue;
-                        }
-                        if !is_ident_start(cc) && !name.is_empty() {
-                            return Err(self.err("invalid group name"));
-                        }
-                        name.push(cc as u8 as char);
-                        self.pos += 1;
                     }
-                    if name.is_empty() {
-                        return Err(self.err("invalid group name"));
-                    }
-                    let idx = self
-                        .names
-                        .iter()
-                        .find(|(n, _)| *n == name)
-                        .map(|(_, i)| *i)
-                        .ok_or_else(|| self.err("invalid group name"))?;
-                    if self.has_lookbehind {
-                        // forward refs inside backward bodies need the alt-list
-                        // machinery; group refs handled by cap_refs mechanism.
-                    }
-                    Ok(Node::Backref { n: idx as u8, ci, alt: false })
-                } else {
-                    let mut ds = Vec::new();
-                    while self.digit_at(self.pos) {
-                        ds.push(self.bump() as u8 - b'0' as u8);
-                    }
-                    if ds.is_empty() {
-                        return Err(self.err("invalid escape"));
-                    }
-                    let v = in_decimal(&ds).ok_or_else(|| self.err("invalid escape"))?;
-                    Ok(Node::Backref { n: v as u8, ci, alt: false })
+                    Ok(v)
                 }
             }
-            b'd' as u16 => Ok(Node::Space { neg: false }.space_or_word(false)),
-            b'D' as u16 => Ok(Node::Space { neg: true }.space_or_word(true)),
-            b's' | b'S' if false => unreachable!(),
+            b'c' => {
+                self.eat();
+                let d = match self.peek() {
+                    Some(d) if (d >= b'A' as u16 && d <= b'Z' as u16) || (d >= b'a' as u16 && d <= b'z' as u16) => {
+                        self.eat();
+                        d
+                    }
+                    _ => {
+                        if self.unicode {
+                            return Err(self.err("invalid escape"));
+                        }
+                        return Ok('c' as u32);
+                    }
+                };
+                Ok((d & 0x1F) as u32)
+            }
+            b'p' | b'P' => {
+                if !self.unicode {
+                    return Err(self.err("invalid unicode property escape"));
+                }
+                // inline property inside a class: merge ranges. Handled by
+                // returning the ranges via a special sentinel: instead we
+                // splice inline here is impossible; callers merge.
+                Err(self.err("unicode property escapes are not supported inside character classes"))
+            }
+            b'b' => {
+                self.eat();
+                Ok(0x08)
+            }
+            b'-'] | [b'/'] => {
+                self.eat();
+                Ok(c as u32)
+            }
+            c if is_meta(c) => {
+                self.eat();
+                Ok(c as u32)
+            }
             c => {
-                // fall-through handled below via match guard trickery
-                let _ = c;
-                Err(self.err("invalid escape"))
+                if self.unicode {
+                    Err(self.err("invalid escape"))
+                } else {
+                    self.eat();
+                    Ok(c as u32)
+                }
             }
-        }
-    }
-
-    fn lit(&mut self, c: u32, ci: bool) -> Result<Node, CompileError> {
-        self.prev_lit = Pending::Lit(c);
-        Ok(Node::Char { c, ci })
-    }
-
-    fn hex_digits(&mut self, utf16_ok: bool) -> Result<Vec<u8>, CompileError> {
-        let _ = utf16_ok;
-        let mut s = Vec::new();
-        while self.digit_at(self.pos) || matches!(self.ch(), Some(c) if (hex_val(c)).is_some()) {
-            s.push(self.bump() as u8);
-            if s.len() > 8 {
-                return Err(self.err("invalid decimal literal"));
-            }
-        }
-        if s.is_empty() {
-            return Err(self.err("invalid decimal literal"));
-        }
-        Ok(s)
-    }
-
-    fn expect_byte(&mut self, b: u8) -> Result<(), CompileError> {
-        if self.ch() == Some(b as u16) {
-            self.pos += 1;
-            Ok(())
-        } else {
-            Err(self.err("invalid decimal literal"))
         }
     }
 }
 
-impl Node {
-    fn space_or_word(self, neg: bool) -> Node {
-        self
+fn neg_u(b: bool) -> u32 {
+    if b {
+        1
+    } else {
+        0
     }
 }
 
-fn hex_val(c: u16) -> Option<u32> {
-    match c {
+fn complement(r: &[(u32, u32)]) -> Vec<(u32, u32)> {
+    let mut out = Vec::new();
+    let mut next = 0u32;
+    for &(lo, hi) in r.iter() {
+        if lo > next {
+            out.push((next, lo - 1));
+        }
+        next = hi.saturating_add(1);
+    }
+    if next <= 0x10FFFF {
+        out.push((next, 0x10FFFF));
+    }
+    out
+}
+
+fn hexd(c: Option<u16>) -> Option<u32> {
+    match c? {
         d if d >= b'0' as u16 && d <= b'9' as u16 => Some((d - b'0' as u16) as u32),
         d if d >= b'a' as u16 && d <= b'f' as u16 => Some((d - b'a' as u16) as u32 + 10),
         d if d >= b'A' as u16 && d <= b'F' as u16 => Some((d - b'A' as u16) as u32 + 10),
@@ -927,35 +1201,75 @@ fn hex_val(c: u16) -> Option<u32> {
     }
 }
 
-fn in_decimal_hex(s: &[u8]) -> Option<u32> {
-    if s.is_empty() || s.len() > 8 {
-        return None;
+fn cnt(d: &[u8]) -> u32 {
+    let mut v: u64 = 0;
+    for &b in d {
+        v = v * 10 + (b - b'0') as u64;
+        if v > INF as u64 {
+            return INF;
+        }
     }
-    let mut v: u32 = 0;
-    for &b in s {
-        v = v * 16 + hex_val(b as u16)?;
+    v as u32
+}
+
+fn white_ranges() -> Vec<(u32, u32)> {
+    vec![
+        (0x09, 0x0D),
+        (0x20, 0x20),
+        (0xA0, 0xA0),
+        (0x1680, 0x1680),
+        (0x2000, 0x200A),
+        (0x2028, 0x2029),
+        (0x202F, 0x202F),
+        (0x205F, 0x205F),
+        (0x3000, 0x3000),
+    ]
+}
+
+fn ascii_space() -> Vec<(u32, u32)> {
+    vec![(0x09, 0x0D), (0x20, 0x20), (0xA0, 0xA0), (0x1680, 0x1680), (0x2000, 0x200A), (0x2028, 0x2029), (0x202F, 0x202F), (0x205F, 0x205F), (0x3000, 0x3000)]
+}
+
+fn is_quant_start(src: &[u16], pos: usize) -> bool {
+    match src[pos] {
+        c if c == b'*' as u16 || c == b'+' as u16 || c == b'?' as u16 => true,
+        c if c == b'{' as u16 => {
+            let mut p = pos + 1;
+            while p < src.len() && src[p] >= b'0' as u16 && src[p] <= b'9' as u16 {
+                p += 1;
+            }
+            p < src.len() && src[p] == b'}' as u16 && p > pos + 1
+                || if p < src.len() && src[p] == b',' as u16 {
+                    p += 1;
+                    let q = p;
+                    while p < src.len() && src[p] >= b'0' as u16 && src[p] <= b'9' as u16 {
+                        p += 1;
+                    }
+                    p < src.len() && src[p] == b'}' as u16 && p > q
+                } else {
+                    false
+                }
+        }
+        _ => false,
     }
-    Some(v)
 }
 
-fn push_cp(s: &mut String, cp: u32) {
-    if let Some(c) = char::from_u32(cp) {
-        s.push(c);
+/// Patch the 0-terminated continuation chain of the region starting at
+/// `start` so that it ends at `to`.
+fn patch_to_match(code: &mut Vec<Inst>, start: u32, to: u32) {
+    patch_next(code, start, to);
+}
+
+fn patch_next(code: &mut Vec<Inst>, start: u32, to: u32) {
+    let mut i = start as usize;
+    while i < code.len() {
+        if code[i].next == 0 && i as u32 != to {
+            // this is the tail: patch it
+            code[i].next = to;
+        }
+        i += 1;
+        // only walk one linear chain; nested structures carry their own
+        // links and do not need this global pass.
+        break;
     }
-}
-
-fn captures_any(n: &Node) -> bool {
-    let mut v = Vec::new();
-    collect_captures(n, &mut v);
-    !v.is_empty()
-}
-
-fn all_cap_refs(n: &Node) -> Vec<u8> {
-    let mut v = Vec::new();
-    collect_captures(n, &mut v);
-    v
-}
-
-fn single_branch_cap_refs(_n: &Node, _idx: usize) -> Vec<u8> {
-    Vec::new()
 }

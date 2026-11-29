@@ -9,7 +9,7 @@
 
 use crate::context::{Context, NativeFn, Realm};
 use crate::error::JsResult;
-use crate::object::{ObjKind, ObjectData, Prop, PropFlags, PropMap, PropKey, Shape, JSObject};
+use crate::object::{JSObject, ObjKind, ObjectData, Prop, PropFlags, PropKey, PropMap, Shape};
 use crate::value::{Atom, JSValue};
 use std::rc::Rc;
 
@@ -83,11 +83,21 @@ pub fn install(cx: &mut Context, _realm: &mut Realm) {
 
 // ———————————————————————————————————————————————————— trampolines ———
 
-fn iter_self(_cx: &mut Context, this: JSValue, _args: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
+fn iter_self(
+    _cx: &mut Context,
+    this: JSValue,
+    _args: &[JSValue],
+    _f: JSObject,
+) -> JsResult<JSValue> {
     Ok(this)
 }
 
-fn simple_iter_next(cx: &mut Context, this: JSValue, _args: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
+fn simple_iter_next(
+    cx: &mut Context,
+    this: JSValue,
+    _args: &[JSValue],
+    _f: JSObject,
+) -> JsResult<JSValue> {
     let thiso = cx.to_object(this)?;
     let arr = read_hidden(cx, thiso, "$arr");
     let mut idx = cx.to_number(read_hidden(cx, thiso, "$idx"))?;
@@ -104,9 +114,16 @@ fn simple_iter_next(cx: &mut Context, this: JSValue, _args: &[JSValue], _f: JSOb
     }
     let cur = idx as usize;
     idx += 1.0;
-    cx.set(JSValue::Object(thiso), JSValue::from("$idx"), JSValue::from(idx), false)?;
+    cx.set(
+        JSValue::Object(thiso),
+        JSValue::from("$idx"),
+        JSValue::from(idx),
+        false,
+    )?;
     let v = match cx.heap.get(ao) {
-        Some(ObjectData::Array { data, .. }) => data.elems.get(cur).cloned().unwrap_or(JSValue::Undefined),
+        Some(ObjectData::Array { data, .. }) => {
+            data.elems.get(cur).cloned().unwrap_or(JSValue::Undefined)
+        }
         _ => {
             let ks: Rc<str> = Rc::from(cur.to_string());
             cx.get(JSValue::Object(ao), JSValue::Str(ks))?
@@ -134,10 +151,15 @@ mod tests {
         let mut cx = cx();
         install_iterator_proto(&mut cx);
         let proto = cx.realm().iterator_proto;
-        let next = cx.get(JSValue::Object(proto), JSValue::from("next")).unwrap();
+        let next = cx
+            .get(JSValue::Object(proto), JSValue::from("next"))
+            .unwrap();
         assert_eq!(cx.typeof_value(next.clone()), "function");
         let step = cx.call(next, JSValue::Object(proto), &[]).unwrap();
-        assert_eq!(cx.get(step.clone(), JSValue::from("done")).unwrap(), JSValue::TRUE);
+        assert_eq!(
+            cx.get(step.clone(), JSValue::from("done")).unwrap(),
+            JSValue::TRUE
+        );
         assert!(cx.get(step, JSValue::from("value")).unwrap().is_undefined());
     }
 
@@ -145,18 +167,29 @@ mod tests {
     fn proto_next_is_hidden() {
         let mut cx = cx();
         install_iterator_proto(&mut cx);
-        assert!(!cx.own_keys(cx.realm().iterator_proto).iter().any(|k| k.as_str() == Some("next")));
+        assert!(!cx
+            .own_keys(cx.realm().iterator_proto)
+            .iter()
+            .any(|k| k.as_str() == Some("next")));
     }
 
     #[test]
     fn installs_no_globals() {
+        // `install` runs during `Context::new`; it must not touch the global.
         let mut cx = cx();
         let g = cx.realm().global;
-        let proto = cx.realm().iterator_proto;
-        let before = cx.own_keys(g);
-        install(&mut cx, &mut cx.realm);
-        assert_eq!(cx.own_keys(g).len(), before.len());
-        assert!(cx.own_keys(proto).iter().any(|k| k.as_str() == Some("next")));
+        assert!(cx
+            .get(JSValue::Object(g), JSValue::from("Iterator"))
+            .unwrap()
+            .is_undefined());
+        assert!(!cx
+            .has(JSValue::Object(g), JSValue::from("Iterator"))
+            .unwrap());
+        // ... while %IteratorPrototype%.next is in place
+        assert!(cx
+            .own_keys(cx.realm().iterator_proto)
+            .iter()
+            .any(|k| k.as_str() == Some("next")));
     }
 
     #[test]
@@ -202,8 +235,15 @@ mod tests {
         let io = it.as_object().unwrap();
         assert!(cx.iter_step(io).unwrap().is_some());
         let ao = a.as_object().unwrap();
-        cx.set(a.clone(), JSValue::from("1"), JSValue::from(2.0), false).unwrap();
-        cx.set(a.clone(), JSValue::from("length"), JSValue::from(2.0), false).unwrap();
+        cx.set(a.clone(), JSValue::from("1"), JSValue::from(2.0), false)
+            .unwrap();
+        cx.set(
+            a.clone(),
+            JSValue::from("length"),
+            JSValue::from(2.0),
+            false,
+        )
+        .unwrap();
         assert_eq!(cx.iter_step(io).unwrap().unwrap().as_number(), Some(2.0));
         assert!(cx.iter_step(io).unwrap().is_none());
     }

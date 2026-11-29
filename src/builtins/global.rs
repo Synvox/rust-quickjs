@@ -51,12 +51,12 @@ pub fn install(cx: &mut Context, realm: &mut Realm) {
     // console: log/debug/info -> stdout, warn/error -> stderr
     let console = cx.new_object(Some(obj_proto));
     let co = console.as_object().unwrap();
-    for (name, f) in [
-        ("log", console_log as crate::context::NativeFn),
-        ("debug", console_log),
-        ("info", console_log),
-        ("warn", console_warn),
-        ("error", console_error),
+    for (name, len, f) in [
+        ("log", 1, console_log as crate::context::NativeFn),
+        ("debug", 1, console_log),
+        ("info", 1, console_log),
+        ("warn", 1, console_warn),
+        ("error", 1, console_error),
     ] {
         let fun = native(cx, name, len, f, fproto);
         def(cx, co, name, fun, HIDDEN);
@@ -135,12 +135,15 @@ pub fn parse_int_str(s: &str, radix: Option<f64>) -> f64 {
     if let Some(r) = radix {
         if !r.is_nan() {
             let ri = num::to_integer(r);
-            if !(2.0..=36.0).contains(&ri) {
-                return f64::NAN;
-            }
-            if ri != 0.0 {
+            // radix 0 (and NaN) means "autodetecting base 10"; everything else
+            // outside 2..=36 is NaN
+            if ri == 0.0 {
+                // keep autodetect default
+            } else if (2.0..=36.0).contains(&ri) {
                 explicit = true;
                 radix_u = ri as u32;
+            } else {
+                return f64::NAN;
             }
         }
     }
@@ -344,6 +347,9 @@ fn decode(s: &str, keep_reserved: bool) -> Result<String, ()> {
                 i += 1;
             }
             out.push_str(std::str::from_utf8(&b[start..i]).map_err(|_| ())?);
+            if i >= b.len() {
+                break; // plain run can end the string
+            }
         }
         let mut group: Vec<u8> = Vec::with_capacity(4);
         while i < b.len() && b[i] == b'%' && group.len() < 4 {
@@ -680,7 +686,7 @@ mod tests {
             ("3.9", 3.0),
             ("1_", 1.0),
             ("4294967296", 4294967296.0),
-            ("0x1FFFFFFFFFFFFF", 4503599627370495.0),
+            ("0x1FFFFFFFFFFFFF", 9007199254740991.0),
             ("\u{00A0}5", 5.0),
             ("---5", f64::NAN),
         ];
@@ -826,14 +832,17 @@ mod tests {
         assert!(same(&und, &JSValue::Undefined));
         let go = g.as_object().unwrap();
         for k in ["undefined", "NaN", "Infinity"] {
-            let p = cx.heap.own_prop(go, &PropKey::Atom(cx.intern(k))).expect("own");
+            let kown = PropKey::Atom(cx.intern(k));
+            let p = cx.heap.own_prop(go, &kown).expect("own");
             assert!(!p.flags().writable, "{k} readonly");
             assert!(!p.flags().enumerable, "{k} hidden");
             assert!(!p.flags().configurable, "{k} non-configurable");
         }
-        let gth = cx.heap.own_prop(go, &PropKey::Atom(cx.intern("globalThis"))).expect("globalThis own");
+        let kgt = PropKey::Atom(cx.intern("globalThis"));
+        let gth = cx.heap.own_prop(go, &kgt).expect("globalThis own");
         assert!(gth.flags().writable && gth.flags().configurable && !gth.flags().enumerable, "globalThis hidden but writable");
-        assert_eq!(cx.typeof_value(cx.get(g.clone(), JSValue::from("globalThis")).unwrap()), "object");
+        let gt2 = cx.get(g.clone(), JSValue::from("globalThis")).unwrap();
+        assert_eq!(cx.typeof_value(gt2), "object");
         let _ = cx.set(g.clone(), JSValue::from("Infinity"), JSValue::int(0), true);
         let inf2 = cx.get(g.clone(), JSValue::from("Infinity")).unwrap();
         assert!(same(&inf2, &JSValue::number(f64::INFINITY)), "Infinity cannot be clobbered");
@@ -1047,7 +1056,7 @@ mod tests {
         let l2 = cx.new_array_of(vec![l1]);
         let l3 = cx.new_array_of(vec![l2]);
         let deep = cx.new_array_of(vec![l3]);
-        assert_eq!(format(&mut cx, deep, 0), "[[[Array]]]", "depth capped at 3");
+        assert_eq!(format(&mut cx, deep, 0), "[[[[Array]]]]", "depth capped at 3");
         let bo = g(&mut cx, "Boolean");
         let boxed = cx.construct(bo, &[JSValue::TRUE], None).unwrap();
         assert_eq!(format(&mut cx, boxed, 0), "[Boolean: true]");
@@ -1106,13 +1115,21 @@ mod tests {
         for name in ["parseInt", "parseFloat", "isNaN", "isFinite", "eval", "encodeURI", "encodeURIComponent", "decodeURI", "decodeURIComponent", "queueMicrotask", "console", "performance", "globalThis", "NaN", "Infinity", "undefined"] {
             assert!(cx.has(cx.global_value(), JSValue::from(name)).unwrap(), "{name} present on global");
         }
-        let il = cx.get(g(&mut cx, "parseInt"), JSValue::from("length")).unwrap();
+        let pi_v = g(&mut cx, "parseInt");
+        let il = cx.get(pi_v, JSValue::from("length")).unwrap();
         assert!(same(&il, &JSValue::int(2)));
-        let fl = cx.get(g(&mut cx, "parseFloat"), JSValue::from("length")).unwrap();
+        let pf_v = g(&mut cx, "parseFloat");
+        let fl = cx.get(pf_v, JSValue::from("length")).unwrap();
         assert!(same(&fl, &JSValue::int(1)));
-        assert_eq!(sv(cx.get(g(&mut cx, "decodeURIComponent"), JSValue::from("name")).unwrap()), "decodeURIComponent");
-        assert_eq!(cx.heap.proto_of(g(&mut cx, "isNaN").as_object().unwrap()).flatten(), Some(cx.realm().function_proto), "helpers on Function.prototype");
-        assert_eq!(cx.heap.proto_of(g(&mut cx, "console").as_object().unwrap()).flatten(), Some(cx.realm().object_proto), "console has Object.prototype");
-        assert_eq!(cx.heap.proto_of(g(&mut cx, "performance").as_object().unwrap()).flatten(), Some(cx.realm().object_proto));
+        let dc_v = g(&mut cx, "decodeURIComponent");
+        assert_eq!(sv(cx.get(dc_v, JSValue::from("name")).unwrap()), "decodeURIComponent");
+        let isnan_o = g(&mut cx, "isNaN").as_object().unwrap();
+        let fp = cx.realm().function_proto;
+        assert_eq!(cx.heap.proto_of(isnan_o).flatten(), Some(fp), "helpers on Function.prototype");
+        let con_o = g(&mut cx, "console").as_object().unwrap();
+        let op = cx.realm().object_proto;
+        assert_eq!(cx.heap.proto_of(con_o).flatten(), Some(op), "console has Object.prototype");
+        let per_o = g(&mut cx, "performance").as_object().unwrap();
+        assert_eq!(cx.heap.proto_of(per_o).flatten(), Some(cx.realm().object_proto));
     }
 }

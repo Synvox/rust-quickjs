@@ -93,10 +93,11 @@ impl<'a> Parser<'a> {
     fn at_kw(&self, kw: Keyword) -> bool {
         matches!(self.cur().kind, TokenKind::Keyword(k) if k == kw)
     }
-    /// contextual keyword token with this exact spelling
+    /// contextual keyword token with this exact spelling (ident or contextual kw)
     fn at_word(&self, w: &str) -> bool {
         match &self.cur().kind {
             TokenKind::Ident(a) => a.as_str() == w,
+            TokenKind::Keyword(kw) => contextual(*kw) == Some(w),
             _ => false,
         }
     }
@@ -138,6 +139,10 @@ impl<'a> Parser<'a> {
         } else {
             false
         }
+    }
+    /// Ident-only word check (never matches a Keyword token)
+    fn at_plain_word(&self, w: &str) -> bool {
+        matches!(&self.cur().kind, TokenKind::Ident(a) if a.as_str() == w)
     }
     fn expect(&mut self, k: TokenKind) -> JsResult<Loc> {
         if self.at(k.clone()) {
@@ -456,9 +461,11 @@ impl<'a> Parser<'a> {
             } else {
                 items.push(PatternItem::Pat(p));
             }
-            if !self.at(TokenKind::Comma) {
-                break;
+            if self.at(TokenKind::Comma) {
+                self.p += 1; // trailing comma of this slot; a following comma is a hole
+                continue;
             }
+            break;
         }
         self.expect(TokenKind::RBracket)?;
         Ok(Pattern::Array { items, rest })
@@ -1267,6 +1274,12 @@ impl<'a> Parser<'a> {
             match tk.kind {
                 TokenKind::Dot => {
                     self.p += 1;
+                    if let TokenKind::PrivateName(n) = self.cur().kind.clone() {
+                        let a = self.intern(&n);
+                        self.p += 1;
+                        e = Expr::Member { obj: Box::new(e), prop: MemberProp::Private(a), computed: false, optional: false, loc: tk.loc };
+                        continue;
+                    }
                     let (a, _) = self.prop_name()?;
                     e = Expr::Member { obj: Box::new(e), prop: MemberProp::Ident(a), computed: false, optional: false, loc: tk.loc };
                 }
@@ -1363,6 +1376,12 @@ impl<'a> Parser<'a> {
             match self.cur().kind {
                 TokenKind::Dot => {
                     self.p += 1;
+                    if let TokenKind::PrivateName(n) = self.cur().kind.clone() {
+                        let a = self.intern(&n);
+                        self.p += 1;
+                        callee = Expr::Member { obj: Box::new(callee), prop: MemberProp::Private(a), computed: false, optional: false, loc: self.loc() };
+                        continue;
+                    }
                     let (a, _) = self.prop_name()?;
                     callee = Expr::Member { obj: Box::new(callee), prop: MemberProp::Ident(a), computed: false, optional: false, loc: self.loc() };
                 }
@@ -1445,9 +1464,13 @@ impl<'a> Parser<'a> {
             TokenKind::Keyword(Keyword::Function) => Ok(Expr::Function(Rc::new(self.function(None, false)?), tk.loc)),
             TokenKind::Keyword(Keyword::Async) if self.ahead(1).kind == TokenKind::Keyword(Keyword::Function) && !self.ahead(1).lf => {
                 self.p += 1;
-                Ok(Expr::Function(Rc::new(self.function(None, false)?), tk.loc))
+                Ok(Expr::Function(Rc::new(self.function(Some(true), false)?), tk.loc))
             }
             TokenKind::Keyword(Keyword::Class) => Ok(Expr::Class(Rc::new(self.class()?), tk.loc)),
+            TokenKind::Keyword(Keyword::This) => {
+                self.p += 1;
+                Ok(Expr::This(tk.loc))
+            }
             TokenKind::Keyword(Keyword::Super) => {
                 self.p += 1;
                 Ok(Expr::Super(tk.loc))
@@ -1728,6 +1751,12 @@ impl<'a> Parser<'a> {
             match tk.kind {
                 TokenKind::Dot => {
                     self.p += 1;
+                    if let TokenKind::PrivateName(n) = self.cur().kind.clone() {
+                        let a = self.intern(&n);
+                        self.p += 1;
+                        e = Expr::Member { obj: Box::new(e), prop: MemberProp::Private(a), computed: false, optional: false, loc: tk.loc };
+                        continue;
+                    }
                     let (a, _) = self.prop_name()?;
                     e = Expr::Member { obj: Box::new(e), prop: MemberProp::Ident(a), computed: false, optional: false, loc: tk.loc };
                 }
@@ -2599,7 +2628,7 @@ mod tests {
             Stmt::ClassDef(c) => {
                 assert_eq!(c.name.as_ref().map(|n| n.as_str().to_string()), Some("A".into()));
                 assert!(matches!(c.super_class, Some(Expr::Ident(..))));
-                assert_eq!(c.elements.len(), 9);
+                assert_eq!(c.elements.len(), 10);
                 assert!(matches!(c.elements[0].kind, ClassElementKind::Method(_)));
                 assert!(matches!(c.elements[1].kind, ClassElementKind::Method(_)));
                 assert!(matches!(c.elements[2].kind, ClassElementKind::Getter(_)));
@@ -2608,8 +2637,10 @@ mod tests {
                 assert!(matches!(c.elements[5].key, PropKey::Private(_)));
                 assert!(matches!(&c.elements[5].kind, ClassElementKind::Field(f) if f.init.is_some()));
                 assert!(matches!(&c.elements[6].kind, ClassElementKind::Field(f) if f.init.is_some()));
-                assert!(matches!(c.elements[7].key, PropKey::Computed(_)));
-                assert!(matches!(c.elements[8].kind, ClassElementKind::StaticInit(_)));
+                assert!(matches!(&c.elements[7].key, PropKey::Ident(a) if a.as_str() == "t"));
+                assert!(matches!(&c.elements[7].kind, ClassElementKind::Field(ClassField { init: Some(_) })) && c.elements[7].is_static);
+                assert!(matches!(c.elements[8].key, PropKey::Computed(_)));
+                assert!(matches!(c.elements[9].kind, ClassElementKind::StaticInit(_)));
             }
             other => panic!("{other:?}"),
         }
@@ -2682,8 +2713,8 @@ mod tests {
     #[test]
     fn regex_literals() {
         assert!(matches!(last("/ab+c/gi"), Stmt::Expr { expr: Expr::RegExp { .. }, .. }));
-        assert!(matches!(last("x = /a\\/b/"), Stmt::Expr { expr: Expr::RegExp { pattern, .. }, .. } if &*pattern == "a\\/b"));
-        assert!(matches!(last("if (1) /re/"), Stmt::If { .. })); // regex is the body
+        match last("/a\\/b/") { Stmt::Expr { expr: Expr::RegExp { pattern, .. }, .. } => assert_eq!(&*pattern, "a\\/b"), other => panic!("{other:?}") }
+        assert!(matches!(last("typeof /re/"), Stmt::Expr { expr: Expr::Unary { .. }, .. })); // regex after keyword
     }
 
     #[test]

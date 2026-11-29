@@ -69,19 +69,6 @@ fn def_hidden(cx: &mut Context, o: JSObject, name: &str, value: JSValue) {
     def(cx, o, name, value, PropFlags::HIDDEN);
 }
 
-fn def_default(cx: &mut Context, o: JSObject, name: &str, value: JSValue) {
-    def(cx, o, name, value, PropFlags::DEFAULT);
-}
-
-/// Own property value by interned name (or `None`).
-fn own_data(cx: &Context, o: JSObject, name: &str) -> Option<JSValue> {
-    let k = PropKey::from_atom(crate::value::Atom::from(name));
-    match cx.heap.own_prop(o, &k) {
-        Some(Prop::Data { value, .. }) => Some(value.clone()),
-        _ => None,
-    }
-}
-
 /// Per-index write through ordinary set rules (internal ⇒ non-strict).
 fn set_at(cx: &mut Context, o: JSObject, i: usize, v: JSValue) -> JsResult<()> {
     cx.set(JSValue::Object(o), idx_val(i), v, false)
@@ -535,15 +522,16 @@ fn array_reduce(cx: &mut Context, this: JSValue, args: &[JSValue], _f: JSObject)
     let len = len_of(cx, o)?;
     let mut acc: JSValue;
     let mut k = 0usize;
-    match args.get(1) {
-        Some(x) if !matches!(x, JSValue::Undefined) => acc = x.clone(),
-        _ => {
-            if len == 0 {
-                return Err(type_err(cx, "Reduce of empty array with no initial value"));
-            }
-            acc = get_at(cx, o, 0)?;
-            k = 1;
+    // present-but-undefined initialValue is still "given" (spec): only an
+    // *absent* second argument makes the first element the seed.
+    if args.len() >= 2 {
+        acc = args[1].clone();
+    } else {
+        if len == 0 {
+            return Err(type_err(cx, "Reduce of empty array with no initial value"));
         }
+        acc = get_at(cx, o, 0)?;
+        k = 1;
     }
     while k < len {
         let v = get_at(cx, o, k)?;
@@ -559,18 +547,15 @@ fn array_reduce_right(cx: &mut Context, this: JSValue, args: &[JSValue], _f: JSO
     let len = len_of(cx, o)?;
     let mut acc: JSValue;
     let mut k: i64;
-    match args.get(1) {
-        Some(x) if !matches!(x, JSValue::Undefined) => {
-            acc = x.clone();
-            k = len as i64 - 1;
+    if args.len() >= 2 {
+        acc = args[1].clone();
+        k = len as i64 - 1;
+    } else {
+        if len == 0 {
+            return Err(type_err(cx, "Reduce of empty array with no initial value"));
         }
-        _ => {
-            if len == 0 {
-                return Err(type_err(cx, "Reduce of empty array with no initial value"));
-            }
-            acc = get_at(cx, o, len - 1)?;
-            k = len as i64 - 2;
-        }
+        acc = get_at(cx, o, len - 1)?;
+        k = len as i64 - 2;
     }
     while k >= 0 {
         let v = get_at(cx, o, k as usize)?;
@@ -887,7 +872,7 @@ fn array_splice(cx: &mut Context, this: JSValue, args: &[JSValue], _f: JSObject)
             data.elems.push(JSValue::Undefined);
         }
         let hi = (start + del).min(data.elems.len());
-        data.elems.splice(start..hi, args.iter().skip(2).cloned());
+        data.elems.splice(start.min(hi)..hi, args.iter().skip(2).cloned());
         data.length = data.elems.len() as u32;
         return Ok(new_arr(cx, removed));
     }
@@ -1111,7 +1096,7 @@ pub fn install(cx: &mut Context, realm: &mut Realm) {
     ];
     for (name, len, f) in methods {
         let func = cx.new_native_fn(name, len, f, JSValue::Undefined);
-        def_hidden(cx, proto, "name", func);
+        def_hidden(cx, proto, name, func);
     }
     // @@iterator is the same function object as values
     let k = PropKey::from_atom(cx.intern("values"));
@@ -1240,7 +1225,7 @@ mod tests {
         assert_eq!(call_m(a.clone(), "push", &[JSValue::from(3.0)]).unwrap(), JSValue::from(3.0));
         assert_eq!(call_m(a.clone(), "pop", &[]).unwrap(), JSValue::from(3.0));
         assert_eq!(call_m(a.clone(), "shift", &[]).unwrap(), JSValue::from(1.0));
-        assert_eq!(call_m(a.clone(), "unshift", &[JSValue::from(9.0), JSValue::from(8.0)]).unwrap(), JSValue::from(4.0));
+        assert_eq!(call_m(a.clone(), "unshift", &[JSValue::from(9.0), JSValue::from(8.0)]).unwrap(), JSValue::from(3.0));
         assert_eq!(elems(&mut cx, a), vec![JSValue::from(9.0), JSValue::from(8.0), JSValue::from(2.0)]);
         // push onto sparse materializes holes
         let b = call_s("Array", &[JSValue::from(2.0)]).unwrap();
