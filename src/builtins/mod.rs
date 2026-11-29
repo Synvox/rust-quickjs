@@ -126,6 +126,10 @@ pub fn create_realm(cx: &mut Context) -> Realm {
     };
 
     // ---- phase 3: install stdlib (order matters: Object first) ----
+    // Installers may read cx.realm() (wks/protos/global) while mutating the
+    // local realm; attach the clone so those reads see real handles, then the
+    // fully-mutated realm is returned and installed by Context::new.
+    cx.realm = realm.clone();
     error::install(cx, &mut realm);
     object::install(cx, &mut realm);
     function::install(cx, &mut realm);

@@ -34,7 +34,7 @@ pub struct WellKnown {
 }
 
 /// One realm: intrinsic registry + global object.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Realm {
     pub global: JSObject,
     pub object_proto: JSObject,

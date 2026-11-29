@@ -845,8 +845,9 @@ mod tests {
 
     fn call_static(cx: &mut Context, name: &str, args: &[&JSValue]) -> JsResult<JSValue> {
         let ctor = cx.get(cx.global_value(), JSValue::from("Object")).unwrap();
+        let f = cx.get(ctor.clone(), JSValue::from(name)).unwrap();
         let args: Vec<JSValue> = args.iter().map(|v| (*v).clone()).collect();
-        cx.call(ctor.clone(), ctor, &args)
+        cx.call(f, ctor, &args)
     }
 
     fn same(a: &JSValue, b: &JSValue) -> bool {
@@ -982,20 +983,28 @@ mod tests {
         assert!(same(&call_static(&mut cx, "isSealed", &[&s]).unwrap(), &JSValue::TRUE));
         assert!(same(&call_static(&mut cx, "isFrozen", &[&s]).unwrap(), &JSValue::FALSE));
 
+        // preventExtensions: existing keys stay writable, adds blocked
         let e = plain(&mut cx);
+        set_v(&mut cx, &e, "a", &JSValue::from(1.0));
         call_static(&mut cx, "preventExtensions", &[&e]).unwrap();
         assert!(same(&call_static(&mut cx, "isExtensible", &[&e]).unwrap(), &JSValue::FALSE));
-        // non-configurable redefine violations
+        cx.set(e.clone(), JSValue::from("a"), JSValue::from(2.0), true).unwrap();
+        assert!(same(&get_v(&mut cx, &e, "a"), &JSValue::from(2.0)));
+        assert!(matches!(cx.set(e.clone(), JSValue::from("b"), JSValue::from(3.0), true), Err(JsError::Type(_))));
+        // non-configurable redefine violations on a plain extensible object
+        let g = plain(&mut cx);
         let d = plain(&mut cx);
         set_v(&mut cx, &d, "value", &JSValue::from(1.0));
         set_v(&mut cx, &d, "configurable", &JSValue::FALSE);
-        call_static(&mut cx, "defineProperty", &[&e, &JSValue::from("k"), &d]).unwrap();
+        call_static(&mut cx, "defineProperty", &[&g, &JSValue::from("k"), &d]).unwrap();
         let d2 = plain(&mut cx);
         set_v(&mut cx, &d2, "configurable", &JSValue::TRUE);
         assert!(matches!(
-            call_static(&mut cx, "defineProperty", &[&e, &JSValue::from("k"), &d2]),
+            call_static(&mut cx, "defineProperty", &[&g, &JSValue::from("k"), &d2]),
             Err(JsError::Type(_))
         ));
+        set_v(&mut cx, &g, "k", &JSValue::from(9.0));
+        assert!(same(&get_v(&mut cx, &g, "k"), &JSValue::from(9.0)));
     }
 
     #[test]
@@ -1072,8 +1081,9 @@ mod tests {
         assert!(same(&cx.call(vo.clone(), JSValue::from("abc"), &[]).unwrap(), &JSValue::from("abc")));
         assert!(matches!(cx.call(vo.clone(), JSValue::Null, &[]), Err(JsError::Type(_))));
         assert!(matches!(cx.call(vo.clone(), JSValue::Undefined, &[]), Err(JsError::Type(_))));
+        // Object.prototype.valueOf only requires non-nullish; symbols pass through
         let sym = cx.new_symbol(Some("x"));
-        assert!(matches!(cx.call(vo, sym, &[]), Err(JsError::Type(_))));
+        assert!(same(&cx.call(vo, sym.clone(), &[]).unwrap(), &sym));
     }
 
     #[test]
@@ -1105,8 +1115,8 @@ mod tests {
         // toStringTag via Symbol.toStringTag on plain receiver
         let tagged = plain(&mut cx);
         let tag = cx.realm().wks.to_string_tag.clone();
-        cx.define_value(tagged.as_object().unwrap(), PropKey::Atom(Atom::from("x")), JSValue::Undefined, PropFlags::DEFAULT);
-        cx.set_obj(tagged.as_object().unwrap(), JSValue::Object(match &tag { JSValue::Symbol(s) => *s, _ => unreachable!() }), JSValue::from("Tagged"), true).unwrap();
+        let sym_o = match &tag { JSValue::Symbol(s) => *s, _ => unreachable!() };
+        cx.define_value(tagged.as_object().unwrap(), PropKey::Symbol(sym_o), JSValue::from("Tagged"), PropFlags::DEFAULT);
         let ts = obj_proto_method(&mut cx, "toString");
         assert!(same(&cx.call(ts, tagged, &[]).unwrap(), &JSValue::from("[object Tagged]")));
     }
