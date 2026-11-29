@@ -1236,7 +1236,55 @@ fn eval_call(cx: &mut Context, ec: &mut ExecCtx, callee: &Expr, args: &[CallArg]
         return Ok(JSValue::Undefined);
     }
     let argv = eval_args(cx, ec, args)?;
+    // direct eval: runs in the caller's scope (var/function leak into it)
+    if let Expr::Ident(a, _) = callee {
+        if a.as_str() == "eval" && !optional && is_realm_eval(cx, &f) {
+            let src = argv.first().cloned().unwrap_or(JSValue::Undefined);
+            if let Some(s) = src.as_str() {
+                return direct_eval(cx, ec, s);
+            }
+            return Ok(src);
+        }
+    }
     cx.call(f, this, &argv)
+}
+
+fn is_realm_eval(cx: &mut Context, f: &JSValue) -> bool {
+    // true until user code overwrites globalThis.eval
+    match cx.get(JSValue::Object(cx.realm().global), JSValue::from("eval")) {
+        Ok(ev) => ev.same_value(f),
+        Err(_) => false,
+    }
+}
+
+/// Direct eval: parse and run `src` with the caller's environment visible;
+/// `var`/function declarations leak into the caller's var scope (sloppy),
+/// lexical bindings live in a fresh eval scope. Completion value semantics.
+fn direct_eval(cx: &mut Context, ec: &mut ExecCtx, src: &str) -> JsResult<JSValue> {
+    let program = crate::parser::parse_script(cx, src)?;
+    let strict = program.strict || ec.in_strict;
+    // sloppy: child of caller, non-var-scope so `var` finds the caller scope;
+    // strict: isolated fresh var scope
+    let eval_env = if strict {
+        Environment::new(Some(ec.env.clone()), true)
+    } else {
+        Environment::new(Some(ec.env.clone()), false)
+    };
+    if strict {
+        hoist_var_scope(cx, &program.stmts, &eval_env);
+    }
+    let mut ec2 = ExecCtx::new(eval_env, ec.this.clone());
+    ec2.in_strict = strict;
+    ec2.new_target = ec.new_target.clone();
+    let mut result = JSValue::Undefined;
+    for st in &program.stmts {
+        match eval_stmt(cx, &mut ec2, st) {
+            Ok(v) => result = v,
+            Err(JsError::Flow(Flow::Throw(v))) => return Err(JsError::Throw(crate::error::Thrown(v))),
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(result)
 }
 
 /// `super.m` / `super[k]`: OrdinaryGet on the home object's prototype, with

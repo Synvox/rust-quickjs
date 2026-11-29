@@ -34,6 +34,7 @@ pub fn install(cx: &mut Context, realm: &mut Realm) {
 
     for (name, len, f) in [
         ("eval", 1, eval_fn as crate::context::NativeFn),
+        ("print", 0, print_fn as crate::context::NativeFn),
         ("parseInt", 2, parse_int),
         ("parseFloat", 1, parse_float),
         ("isNaN", 1, is_nan),
@@ -89,6 +90,13 @@ fn native(cx: &mut Context, name: &str, length: usize, call: crate::context::Nat
 
 /// `eval(src)` — global-scope eval. A non-string argument is returned unchanged
 /// (ECMA-262 §19.2.1.1 step 1).
+/// quickjs-libc `print`: console.log to stdout.
+fn print_fn(cx: &mut Context, _this: JSValue, args: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
+    let line = format_line(cx, args);
+    println!("{line}");
+    Ok(JSValue::Undefined)
+}
+
 fn eval_fn(cx: &mut Context, _this: JSValue, args: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
     match args.first() {
         Some(v @ JSValue::Str(_)) => {

@@ -23,6 +23,9 @@ pub mod json;
 pub mod regexp;
 pub mod date;
 pub mod promise;
+pub mod reflect;
+pub mod proxy;
+pub mod stdlib;
 pub mod typedarray;
 pub mod iterator;
 
@@ -145,6 +148,9 @@ pub fn create_realm(cx: &mut Context) -> Realm {
     promise::install(cx, &mut realm);
     typedarray::install(cx, &mut realm);
     iterator::install(cx, &mut realm);
+    reflect::install(cx, &mut realm);
+    proxy::install(cx, &mut realm);
+    stdlib::install(cx, &mut realm);
     global::install(cx, &mut realm);
 
     realm

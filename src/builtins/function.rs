@@ -109,7 +109,7 @@ fn bind(cx: &mut Context, this: JSValue, args: &[JSValue], _f: JSObject) -> JsRe
         return Err(JsError::type_err("Bind must be called on a function"));
     }
     let this_arg = arg(args, 0);
-    let bound_args: Vec<JSValue> = args[1..].to_vec();
+    let bound_args: Vec<JSValue> = if args.is_empty() { Vec::new() } else { args[1..].to_vec() };
 
     let target_name = match cx.get(this.clone(), JSValue::from("name"))? {
         JSValue::Str(s) => s.as_ref().to_string(),
