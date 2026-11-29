@@ -15,7 +15,7 @@ use std::rc::Rc;
 
 /// Tokenize a full source into tokens (contract used by the parser).
 pub fn tokenize(src: &str) -> JsResult<Vec<Token>> {
-    Lexer { s: src.as_bytes(), i: 0, line: 1, col: 1, lf: false, toks: Vec::new(), start_line: 1, start_col: 1, tmpl_head: true, interp: 0, brace_depth: 0 }.run()
+    Lexer { s: src.as_bytes(), i: 0, line: 1, col: 1, lf: false, toks: Vec::new(), start_line: 1, start_col: 1, tmpl_head: true, interp: 0, brace_depth: 0, brace_stack: Vec::new() }.run()
 }
 
 pub fn keyword_of(s: &str) -> Option<Keyword> {
@@ -57,6 +57,8 @@ struct Lexer<'a> {
     /// number of open `${ ... }` interpolations (nesting-aware)
     interp: u32,
     /// `{` depth of ordinary blocks inside the current interpolation
+    /// saved outer brace depths at each open `${` (restored when it closes)
+    brace_stack: Vec<usize>,
     brace_depth: usize,
 }
 
@@ -520,6 +522,10 @@ impl<'a> Lexer<'a> {
         self.mk(TokenKind::Template { raw: raw_rc, cooked: cooked_rc, head, tail: !interp });
         if interp {
             self.tmpl_head = false;
+            // interpolation braces count from a fresh depth; the enclosing
+            // block depth (e.g. `try {`) is restored when the `${}` closes
+            self.brace_stack.push(self.brace_depth);
+            self.brace_depth = 0;
             self.interp += 1;
         }
         Ok(())
@@ -575,6 +581,7 @@ impl<'a> Lexer<'a> {
                 if self.interp > 0 && self.brace_depth == 0 {
                     // closes a `${` interpolation: resume the template
                     self.interp -= 1;
+                    self.brace_depth = self.brace_stack.pop().unwrap_or(0);
                     self.template_chunk()?;
                     return Ok(());
                 }
