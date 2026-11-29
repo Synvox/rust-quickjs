@@ -203,6 +203,7 @@ impl JSValue {
             (JSValue::Number(x), JSValue::Number(y)) => *x == *y,
             (JSValue::Str(x), JSValue::Str(y)) => x == y,
             (JSValue::Symbol(s), JSValue::Symbol(t)) => s == t,
+            (JSValue::Object(s), JSValue::Object(t)) => s == t,
             _ => false,
         }
     }

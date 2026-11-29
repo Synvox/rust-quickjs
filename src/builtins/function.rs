@@ -259,9 +259,10 @@ mod tests {
         let this_get = native(&mut cx, "that", |_cx, this, _a, _f| Ok(this));
         let call = proto_method(&mut cx, "call");
         let o = cx.new_plain();
-        assert!(ident(&cx.call(call, this_get, &[o.clone()]).unwrap(), &o));
+        assert!(ident(&cx.call(call.clone(), this_get.clone(), &[o.clone()]).unwrap(), &o));
         // primitive this passes through untouched
-        assert!(same(&cx.call(proto_method(&mut cx, "call"), this_get, &[JSValue::from("T")]).unwrap(), &JSValue::from("T")));
+        let call2 = proto_method(&mut cx, "call");
+        assert!(same(&cx.call(call2, this_get, &[JSValue::from("T")]).unwrap(), &JSValue::from("T")));
     }
 
     #[test]
@@ -284,7 +285,8 @@ mod tests {
             &proto_method(&mut cx, "toString")
         ));
         // bind of a non-callable throws
-        assert!(matches!(cx.call(bind, cx.new_plain(), &[JSValue::Null]), Err(JsError::Type(_))));
+        let bad = cx.new_plain();
+        assert!(matches!(cx.call(bind, bad, &[JSValue::Null]), Err(JsError::Type(_))));
     }
 
     #[test]
@@ -311,7 +313,8 @@ mod tests {
         let s = cx.call(to_string.clone(), f.clone(), &[]).unwrap();
         assert_eq!(s.as_str().unwrap(), "function greet() { [native code] }");
         // toString of a non-function is a TypeError
-        assert!(matches!(cx.call(to_string.clone(), cx.new_plain(), &[]), Err(JsError::Type(_))));
+        let bad = cx.new_plain();
+        assert!(matches!(cx.call(to_string.clone(), bad, &[]), Err(JsError::Type(_))));
         assert!(matches!(cx.call(to_string, JSValue::Null, &[]), Err(JsError::Type(_))));
     }
 
