@@ -54,8 +54,10 @@ pub fn install(cx: &mut Context, realm: &mut Realm) {
     let ctor = cx.new_native_ctor("Date", 7, date_ctor, JSValue::Undefined, Some((ObjKind::Date, "Date.prototype")));
     let co = ctor.as_object().unwrap();
     // new_native_ctor allocated a fresh proto: swap in the realm's own.
-    cx.define_value(co, atom(cx, "prototype"), JSValue::Object(proto), PropFlags { writable: true, enumerable: false, configurable: false });
-    cx.define_value(proto, atom(cx, "constructor"), ctor.clone(), PropFlags::HIDDEN_CONSTRUCTOR_FOR_PROTO);
+    let k_proto = atom(cx, "prototype");
+    let k_ctor = atom(cx, "constructor");
+    cx.define_value(co, k_proto, JSValue::Object(proto), PropFlags { writable: true, enumerable: false, configurable: false });
+    cx.define_value(proto, k_ctor, ctor.clone(), PropFlags::HIDDEN_CONSTRUCTOR_FOR_PROTO);
 
     // statics
     crate::builtins::def_method(cx, co, "now", 0, date_now_m);
@@ -88,8 +90,9 @@ pub fn install(cx: &mut Context, realm: &mut Realm) {
         ("toJSON", 1, TO_JSON),
     ];
     for (name, len, magic) in methods {
+        let k = atom(cx, name);
         let m = cx.new_native_fn(name, len, date_dispatch, JSValue::number(magic as f64));
-        cx.define_value(proto, atom(cx, name), m, PropFlags { writable: true, enumerable: false, configurable: true });
+        cx.define_value(proto, k, m, PropFlags { writable: true, enumerable: false, configurable: true });
     }
 
     let setters: [(&str, usize, u32); 16] = [
@@ -111,8 +114,9 @@ pub fn install(cx: &mut Context, realm: &mut Realm) {
         ("setYear", 1, S_YEAR),
     ];
     for (name, len, magic) in setters {
+        let k = atom(cx, name);
         let m = cx.new_native_fn(name, len, set_date_native, JSValue::number(magic as f64));
-        cx.define_value(proto, atom(cx, name), m, PropFlags { writable: true, enumerable: false, configurable: true });
+        cx.define_value(proto, k, m, PropFlags { writable: true, enumerable: false, configurable: true });
     }
 
     // string formatters
@@ -126,8 +130,9 @@ pub fn install(cx: &mut Context, realm: &mut Realm) {
         ("toLocaleDateString", fmt(3, 1)),
         ("toLocaleTimeString", fmt(3, 2)),
     ] {
+        let k = atom(cx, name);
         let m = cx.new_native_fn(name, 0, date_string_native, JSValue::number(magic as f64));
-        cx.define_value(proto, atom(cx, name), m, PropFlags { writable: true, enumerable: false, configurable: true });
+        cx.define_value(proto, k, m, PropFlags { writable: true, enumerable: false, configurable: true });
     }
 
     // Date.prototype@@toPrimitive: number/integer → number,
@@ -358,7 +363,7 @@ fn date_make(cx: &mut Context, args: &[JSValue]) -> JsResult<f64> {
     }
 }
 
-fn date_now_m(cx: &mut Context, _this: JSValue, _args: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
+fn date_now_m(_cx: &mut Context, _this: JSValue, _args: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
     Ok(JSValue::number(date_now_ms()))
 }
 
@@ -428,7 +433,7 @@ fn set_date_native(cx: &mut Context, this: JSValue, args: &[JSValue], f: JSObjec
         JSValue::Number(n) => n as u32,
         _ => 0,
     };
-    let t = this_time(cx, this)?;
+    let t = this_time(cx, this.clone())?;
     if magic == S_TIME {
         let v = cx.to_number(args.first().cloned().unwrap_or(JSValue::Undefined))?;
         return Ok(JSValue::number(set_this_time(cx, this, time_clip(v))?));

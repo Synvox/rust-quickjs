@@ -139,6 +139,7 @@ fn simple_iter_next(
     Ok(iterator_result(cx, false, v))
 }
 
+
 // ——————————————————————————————————————————————————————— tests ———
 
 #[cfg(test)]
@@ -158,26 +159,22 @@ mod tests {
         let mut cx = cx();
         install_iterator_proto(&mut cx);
         let proto = cx.realm().iterator_proto;
-        let next = cx
-            .get(JSValue::Object(proto), JSValue::from("next"))
-            .unwrap();
+        let next_name = JSValue::from("next");
+        let next = cx.get(JSValue::Object(proto), next_name).unwrap();
         assert_eq!(cx.typeof_value(next.clone()), "function");
         let step = cx.call(next, JSValue::Object(proto), &[]).unwrap();
-        assert_eq!(
-            cx.get(step.clone(), JSValue::from("done")).unwrap(),
-            JSValue::TRUE
-        );
-        assert!(cx.get(step, JSValue::from("value")).unwrap().is_undefined());
+        let done = cx.get(step.clone(), JSValue::from("done")).unwrap();
+        assert!(done.is_bool() && Context::to_boolean(done));
+        let value = cx.get(step, JSValue::from("value")).unwrap();
+        assert!(value.is_undefined());
     }
 
     #[test]
     fn proto_next_is_hidden() {
         let mut cx = cx();
         install_iterator_proto(&mut cx);
-        assert!(!cx
-            .own_keys(cx.realm().iterator_proto)
-            .iter()
-            .any(|k| k.as_str() == Some("next")));
+        let proto = cx.realm().iterator_proto;
+        assert!(!cx.own_keys(proto).iter().any(|k| k.as_str() == Some("next")));
     }
 
     #[test]
@@ -185,24 +182,19 @@ mod tests {
         // `install` runs during `Context::new`; it must not touch the global.
         let mut cx = cx();
         let g = cx.realm().global;
-        assert!(cx
-            .get(JSValue::Object(g), JSValue::from("Iterator"))
-            .unwrap()
-            .is_undefined());
-        assert!(!cx
-            .has(JSValue::Object(g), JSValue::from("Iterator"))
-            .unwrap());
+        let iter_ns = JSValue::from("Iterator");
+        assert!(cx.get(JSValue::Object(g), iter_ns.clone()).unwrap().is_undefined());
+        assert!(!cx.has(JSValue::Object(g), iter_ns).unwrap());
         // ... while %IteratorPrototype%.next is in place
-        assert!(cx
-            .own_keys(cx.realm().iterator_proto)
-            .iter()
-            .any(|k| k.as_str() == Some("next")));
+        let proto = cx.realm().iterator_proto;
+        assert!(cx.own_keys(proto).iter().any(|k| k.as_str() == Some("next")));
     }
 
     #[test]
     fn iterator_walks_values_in_order() {
         let mut cx = cx();
-        let it = make_simple_array_iterator(&mut cx, nums(&mut cx, &[1.0, 2.0, 3.0]));
+        let a = nums(&mut cx, &[1.0, 2.0, 3.0]);
+        let it = make_simple_array_iterator(&mut cx, a);
         let io = it.as_object().unwrap();
         let mut seen = Vec::new();
         while let Some(v) = cx.iter_step(io).unwrap() {
@@ -214,14 +206,16 @@ mod tests {
     #[test]
     fn iterator_of_empty_is_immediately_done() {
         let mut cx = cx();
-        let it = make_simple_array_iterator(&mut cx, nums(&mut cx, &[]));
+        let a = nums(&mut cx, &[]);
+        let it = make_simple_array_iterator(&mut cx, a);
         assert!(cx.iter_step(it.as_object().unwrap()).unwrap().is_none());
     }
 
     #[test]
     fn iterator_prototype_is_iterator_proto() {
-        let cx = cx();
-        let it = make_simple_array_iterator(&mut cx, nums(&mut cx, &[]));
+        let mut cx = cx();
+        let a = nums(&mut cx, &[]);
+        let it = make_simple_array_iterator(&mut cx, a);
         let p = cx.heap.proto_of(it.as_object().unwrap()).flatten().unwrap();
         assert_eq!(p, cx.realm().iterator_proto);
     }
@@ -229,9 +223,18 @@ mod tests {
     #[test]
     fn symbol_iterator_returns_itself() {
         let mut cx = cx();
-        let it = make_simple_array_iterator(&mut cx, nums(&mut cx, &[7.0]));
+        let a = nums(&mut cx, &[7.0]);
+        let it = make_simple_array_iterator(&mut cx, a);
         let again = cx.get(it.clone(), cx.realm().wks.iterator.clone()).unwrap();
-        assert!(matches!((it.as_object(), again.as_object()), (Some(a), Some(b)) if a == b));
+        assert!(same_obj(&it, &again));
+    }
+
+    /// Handle identity for objects appearing in tests.
+    fn same_obj(a: &JSValue, b: &JSValue) -> bool {
+        match (a.as_object(), b.as_object()) {
+            (Some(x), Some(y)) => x == y,
+            _ => false,
+        }
     }
 
     #[test]
@@ -241,16 +244,9 @@ mod tests {
         let it = make_simple_array_iterator(&mut cx, a.clone());
         let io = it.as_object().unwrap();
         assert!(cx.iter_step(io).unwrap().is_some());
-        let ao = a.as_object().unwrap();
-        cx.set(a.clone(), JSValue::from("1"), JSValue::from(2.0), false)
-            .unwrap();
-        cx.set(
-            a.clone(),
-            JSValue::from("length"),
-            JSValue::from(2.0),
-            false,
-        )
-        .unwrap();
+        // grow the source array: length grows -> the next() sees the new item
+        cx.set(a.clone(), JSValue::from("1"), JSValue::from(2.0), false).unwrap();
+        cx.set(a.clone(), JSValue::from("length"), JSValue::from(2.0), false).unwrap();
         assert_eq!(cx.iter_step(io).unwrap().unwrap().as_number(), Some(2.0));
         assert!(cx.iter_step(io).unwrap().is_none());
     }
@@ -258,7 +254,8 @@ mod tests {
     #[test]
     fn exhausted_iterator_stays_done() {
         let mut cx = cx();
-        let it = make_simple_array_iterator(&mut cx, nums(&mut cx, &[1.0]));
+        let a = nums(&mut cx, &[1.0]);
+        let it = make_simple_array_iterator(&mut cx, a);
         let io = it.as_object().unwrap();
         assert!(cx.iter_step(io).unwrap().is_some());
         assert!(cx.iter_step(io).unwrap().is_none());
@@ -266,9 +263,23 @@ mod tests {
     }
 
     #[test]
-    fn detached_receiver_yields_done() {
+    fn non_object_receiver_yields_done() {
         let mut cx = cx();
         let it = make_simple_array_iterator(&mut cx, JSValue::Undefined);
         assert!(cx.iter_step(it.as_object().unwrap()).unwrap().is_none());
+    }
+
+    #[test]
+    fn iterator_result_shape() {
+        let mut cx = cx();
+        let r = iterator_result(&mut cx, false, num(1.0));
+        let done = cx.get(r.clone(), JSValue::from("done")).unwrap();
+        assert!(!Context::to_boolean(done));
+        let value = cx.get(r, JSValue::from("value")).unwrap();
+        assert_eq!(value.as_number(), Some(1.0));
+    }
+
+    fn num(n: f64) -> JSValue {
+        JSValue::Number(n)
     }
 }

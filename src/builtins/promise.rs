@@ -1010,7 +1010,8 @@ mod tests {
         let mut cx = cx();
         let proto = JSValue::Object(cx.realm().promise_proto);
         for m in ["then", "catch", "finally", "constructor"] {
-            assert_eq!(cx.typeof_value(cx.get(proto.clone(), txt(m)).unwrap()), "function", "{m}");
+            let got = cx.get(proto.clone(), txt(m)).unwrap();
+            assert_eq!(cx.typeof_value(got), "function", "{m}");
         }
     }
 

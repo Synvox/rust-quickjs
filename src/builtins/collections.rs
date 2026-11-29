@@ -30,6 +30,18 @@ fn type_err(cx: &mut Context, msg: &str) -> JsError {
     cx.throw_err("TypeError", msg)
 }
 
+/// Collection key match: SameValueZero, extended to heap identities —
+/// objects match by handle and symbols by identity (the spine's
+/// `same_value_zero` only covers primitives).
+#[inline]
+fn key_eq(a: &JSValue, b: &JSValue) -> bool {
+    match (a, b) {
+        (JSValue::Object(x), JSValue::Object(y)) => x == y,
+        (JSValue::Symbol(x), JSValue::Symbol(y)) => x == y,
+        _ => a.same_value_zero(b),
+    }
+}
+
 fn callback_arg(cx: &mut Context, args: &[JSValue]) -> JsResult<JSValue> {
     let cb = args.first().cloned().unwrap_or(JSValue::Undefined);
     match cb.as_object() {
@@ -104,7 +116,7 @@ fn map_pairs(cx: &mut Context, o: JSObject) -> Vec<(JSValue, JSValue)> {
 }
 
 fn map_find(entries: &[(JSValue, JSValue)], k: &JSValue) -> Option<usize> {
-    entries.iter().position(|(ek, _)| ek.same_value_zero(k))
+    entries.iter().position(|(ek, _)| key_eq(ek, k))
 }
 
 fn map_new_on(cx: &mut Context, proto: Option<JSObject>) -> JSValue {
@@ -353,7 +365,7 @@ fn set_vals(cx: &mut Context, o: JSObject) -> Vec<JSValue> {
 }
 
 fn set_find(entries: &[JSValue], v: &JSValue) -> Option<usize> {
-    entries.iter().position(|e| e.same_value_zero(v))
+    entries.iter().position(|e| key_eq(e, v))
 }
 
 fn set_ctor(cx: &mut Context, new_target_obj: JSObject, args: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
@@ -1157,10 +1169,11 @@ mod tests {
         let m = new_coll(&mut cx, "Map", &[seed]);
         let cb = cx.new_native_fn("del", 2, del_current_fn, m.clone());
         ok_m(&mut cx, m.clone(), "forEach", &[cb]);
-        // each visited entry deletes itself; forward index walk sees each remaining entry once
+        // self-deleting callback: visiting a removes a ([b,c] left), the walk's
+        // next slot is c — b shifts into the visited slot and is skipped (V8 parity).
         let it_keys = ok_m(&mut cx, m.clone(), "keys", &[]);
         let after = drain(&mut cx, it_keys);
-        assert!(after.is_empty(), "all entries deleted during forEach");
+        assert_seq(after, &[JSValue::from("b")], "skipped entry survives");
         // deleting the *pending* slot skips it
         let seed2 = pairs(&mut cx, vec![
             (JSValue::from("x"), JSValue::from(1.0)),

@@ -612,7 +612,8 @@ fn emit_prim(v: &JSValue, out: &mut String) -> JsResult<Emit> {
             Ok(Emit::Done)
         }
         JSValue::Number(n) => {
-            out.push_str(if n.is_finite() { &crate::number::to_js_string(*n) } else { "null" });
+            let text = if n.is_finite() { crate::number::to_js_string(*n) } else { "null".to_string() };
+            out.push_str(&text);
             Ok(Emit::Done)
         }
         JSValue::Bool(b) => {
