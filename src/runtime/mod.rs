@@ -1,7 +1,7 @@
 //! Interpreter runtime: environments, preferred-type hint, control-flow signals,
 //! and the tree-walking evaluator entry points.
 
-use crate::ast::{AssignTarget, Block, Expr, Program, Stmt, VarKind};
+use crate::ast::{AssignTarget, Expr, Program, Stmt, VarKind};
 use crate::context::Context;
 use crate::error::{JsError, JsResult};
 use crate::object::{FnBody, JSObject};
@@ -269,7 +269,7 @@ fn nested_var_hoist(cx: &mut Context, st: &Stmt, env: &Rc<Environment>) {
             nested_stmt_hoist(cx, &f.body, env);
         }
         Stmt::While { body, .. } | Stmt::DoWhile { body, .. } | Stmt::Labeled { body, .. } => nested_stmt_hoist(cx, body, env),
-        Stmt::Try { body, catch, finally } => {
+        Stmt::Try { body, catch, finally, .. } => {
             hoist_var_scope(cx, &body.stmts, env);
             if let Some(c) = catch {
                 hoist_var_scope(cx, &c.body.stmts, env);
@@ -306,7 +306,6 @@ pub fn bind_names(t: &AssignTarget) -> Vec<Atom> {
 fn pattern_names(p: &crate::ast::Pattern) -> Vec<Atom> {
     use crate::ast::Pattern;
     match p {
-        Pattern::Assign { target, .. } => pattern_names(target),
         Pattern::Ident(a) => vec![a.clone()],
         Pattern::Array { items, rest } => {
             let mut v = Vec::new();
@@ -327,10 +326,8 @@ fn pattern_names(p: &crate::ast::Pattern) -> Vec<Atom> {
             for pp in props {
                 if let Some(e) = &pp.value {
                     v.extend(expr_names(e));
-                } else {
-                    if let Some(a) = key_atom(&pp.key) {
-                        v.push(a.clone());
-                    }
+                } else if let Some(a) = key_atom(&pp.key) {
+                    v.push(a.clone());
                 }
             }
             if let Some(r) = rest {
@@ -365,6 +362,7 @@ pub fn make_function(cx: &mut Context, def: &crate::ast::FunctionDef, env: Rc<En
         is_generator: def.is_generator,
         is_expr_body: def.is_expr_body,
     };
+
     cx.new_function_js(body, Some(env), def.name.clone())
 }
 

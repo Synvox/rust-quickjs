@@ -21,7 +21,6 @@ pub mod lexer;
 pub mod number;
 pub mod object;
 pub mod parser;
-pub mod property;
 pub mod regexp;
 pub mod runtime;
 pub mod token;

@@ -17,7 +17,7 @@ pub struct JSObject {
     pub gen: u32,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
 pub enum PropKey {
     Atom(Atom),
     /// canonical array index (stored numerically, sorted first in key order)
@@ -47,10 +47,10 @@ impl PropKey {
     }
 
     /// Text of this key for error messages / atom fallbacks.
-    pub fn display<'a>(&self, cx: &'a crate::context::Context) -> std::borrow::Cow<'a, str> {
+    pub fn display(&self) -> std::borrow::Cow<'_, str> {
         match self {
             PropKey::Atom(a) => a.as_str().into(),
-            PropKey::Index(i) => itoa(*i).into(),
+            PropKey::Index(i) => std::borrow::Cow::Owned(i.to_string()),
             PropKey::Symbol(_) => "Symbol()".into(),
         }
     }
@@ -80,10 +80,6 @@ pub fn canonical_index(s: &str) -> Option<u32> {
     } else {
         None
     }
-}
-
-fn itoa(n: u32) -> String {
-    n.to_string()
 }
 
 /// Property flags (ES [[Writable]], [[Enumerable]], [[Configurable]]).
@@ -133,28 +129,7 @@ impl Prop {
 #[derive(Clone, Default, Debug)]
 pub struct PropMap {
     entries: Vec<(PropKey, Prop)>,
-    index: HashMap<PropSlot, usize>,
-}
-
-/// Hashable key mirror (indices only).
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
-enum PropSlot {
-    Atom(u64),
-    Index(u32),
-    Symbol(u64),
-}
-
-#[inline]
-fn slot_of(k: &PropKey) -> PropSlot {
-    match k {
-        PropKey::Atom(a) => PropSlot::Atom(atom_tag(a)),
-        PropKey::Index(i) => PropSlot::Index(*i),
-        PropKey::Symbol(o) => PropSlot::Symbol((o.idx as u64) << 32 | o.gen as u64),
-    }
-}
-
-fn atom_tag(a: &Atom) -> u64 {
-    Rc::as_ptr(&a.0) as *const () as u64 >> 4
+    index: HashMap<PropKey, usize>,
 }
 
 impl PropMap {
@@ -173,26 +148,26 @@ impl PropMap {
     }
 
     #[inline]
-    pub fn has(&self, k: PropKey) -> bool {
-        self.index.contains_key(&slot_of(&k))
+    pub fn has(&self, k: &PropKey) -> bool {
+        self.index.contains_key(k)
     }
 
-    pub fn get(&self, k: PropKey) -> Option<&Prop> {
-        self.index.get(&slot_of(&k)).map(|&i| &self.entries[i].1)
+    pub fn get(&self, k: &PropKey) -> Option<&Prop> {
+        self.index.get(k).map(|&i| &self.entries[i].1)
     }
 
     pub fn set(&mut self, k: PropKey, p: Prop) {
-        match self.index.get(&slot_of(&k)).copied() {
+        match self.index.get(&k).copied() {
             Some(i) => self.entries[i].1 = p,
             None => {
-                self.entries.push((k, p));
-                self.index.insert(slot_of(&k), self.entries.len() - 1);
+                self.entries.push((k.clone(), p));
+                self.index.insert(k, self.entries.len() - 1);
             }
         }
     }
 
-    pub fn remove(&mut self, k: PropKey) -> Option<Prop> {
-        let i = self.index.remove(&slot_of(&k))?;
+    pub fn remove(&mut self, k: &PropKey) -> Option<Prop> {
+        let i = self.index.remove(k)?;
         let (_, p) = self.entries.remove(i);
         for idx in self.index.values_mut() {
             if *idx > i {
@@ -217,14 +192,14 @@ impl PropMap {
         }
         ints.sort_unstable_by_key(|(n, _)| *n);
         let mut out = Vec::with_capacity(self.entries.len());
-        out.extend(ints.into_iter().map(|(_, i)| self.entries[i].0));
-        out.extend(strs.into_iter().map(|i| self.entries[i].0));
-        out.extend(syms.into_iter().map(|i| self.entries[i].0));
+        out.extend(ints.into_iter().map(|(_, i)| self.entries[i].0.clone()));
+        out.extend(strs.into_iter().map(|i| self.entries[i].0.clone()));
+        out.extend(syms.into_iter().map(|i| self.entries[i].0.clone()));
         out
     }
 
     pub fn iter(&self) -> impl Iterator<Item = (PropKey, &Prop)> {
-        self.entries.iter().map(|(k, p)| (*k, p))
+        self.entries.iter().map(|(k, p)| (k.clone(), p))
     }
 }
 
@@ -265,7 +240,6 @@ pub struct FnBody {
     pub is_async: bool,
     pub is_generator: bool,
     pub is_expr_body: bool,
-    pub scope: Rc<crate::ast::FunctionScope>,
 }
 
 /// Function payload flavors.
@@ -353,7 +327,7 @@ impl ElementType {
             ElementType::Uint8 | ElementType::Int8 | ElementType::Uint8Clamped => 1,
             ElementType::Uint16 | ElementType::Int16 => 2,
             ElementType::Uint32 | ElementType::Int32 | ElementType::Float32 => 4,
-            ElementType::BigInt64 | ElementType::BigUint64 => 8,
+            ElementType::Float64 => 8,
         }
     }
 
@@ -514,13 +488,13 @@ impl Heap {
             | ObjectData::TypedArray { proto, .. }
             | ObjectData::DataView { proto, .. }
             | ObjectData::Promise { proto, .. } => Some(*proto),
-            ObjectData::Proxy { target, .. } => Some(self.proto_of(*target)),
+            ObjectData::Proxy { target, .. } => self.proto_of(*target),
             ObjectData::SymbolObj { .. } | ObjectData::Dead => Some(None),
         }
     }
 
     /// own-prop lookup without walking the chain.
-    pub fn own_prop(&self, o: JSObject, k: PropKey) -> Option<&Prop> {
+    pub fn own_prop(&self, o: JSObject, k: &PropKey) -> Option<&Prop> {
         match self.get(o)? {
             ObjectData::Ordinary { props, .. }
             | ObjectData::Array { props, .. }

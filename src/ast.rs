@@ -173,7 +173,7 @@ pub enum AssignTarget {
 #[derive(Clone, Debug)]
 pub enum MemberProp {
     Ident(Atom),
-    Expr(Expr),
+    Expr(Box<Expr>),
     Private(Atom),
 }
 

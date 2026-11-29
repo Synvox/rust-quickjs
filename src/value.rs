@@ -36,9 +36,18 @@ impl PartialEq for Atom {
 }
 impl Eq for Atom {}
 
+// Hash exactly like `str` so HashSet<Atom> can be queried with &str
+// (see `impl Borrow<str>`).
 impl std::hash::Hash for Atom {
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        state.write(self.0.as_bytes());
+        (*self.0).hash(state);
+    }
+}
+
+impl std::borrow::Borrow<str> for Atom {
+    #[inline]
+    fn borrow(&self) -> &str {
+        &self.0
     }
 }
 
@@ -188,22 +197,20 @@ impl JSValue {
     /// `===` between two primitives (caller handles object unwrapping).
     pub fn strict_eq_prim(a: &JSValue, b: &JSValue) -> bool {
         match (a, b) {
-            (JSValue::Number(x), JSValue::Number(y)) => x == y,
+            (JSValue::Undefined, JSValue::Undefined) => true,
+            (JSValue::Null, JSValue::Null) => true,
+            (JSValue::Bool(p), JSValue::Bool(q)) => p == q,
+            (JSValue::Number(x), JSValue::Number(y)) => *x == *y,
             (JSValue::Str(x), JSValue::Str(y)) => x == y,
-            (x, y) => std::mem::discriminant(x) == std::mem::discriminant(y)
-                && matches!(
-                    (x, y),
-                    (JSValue::Undefined, JSValue::Undefined)
-                        | (JSValue::Null, JSValue::Null)
-                        | (JSValue::Bool(p), JSValue::Bool(q)) if p == q
-                ),
+            (JSValue::Symbol(s), JSValue::Symbol(t)) => s == t,
+            _ => false,
         }
     }
 
     /// SameValueZero (collections, includes).
     pub fn same_value_zero(&self, other: &JSValue) -> bool {
         match (self, other) {
-            (JSValue::Number(x), JSValue::Number(y)) => x == y || (x.is_nan() && y.is_nan()),
+            (JSValue::Number(x), JSValue::Number(y)) => *x == *y || (x.is_nan() && y.is_nan()),
             _ => Self::strict_eq_prim(self, other),
         }
     }
@@ -212,7 +219,7 @@ impl JSValue {
     pub fn same_value(&self, other: &JSValue) -> bool {
         match (self, other) {
             (JSValue::Number(x), JSValue::Number(y)) => {
-                (x == y && (x != 0.0 || x.is_sign_negative() == y.is_sign_negative()))
+                (*x == *y && (*x != 0.0 || x.is_sign_negative() == y.is_sign_negative()))
                     || (x.is_nan() && y.is_nan())
             }
             _ => Self::strict_eq_prim(self, other),

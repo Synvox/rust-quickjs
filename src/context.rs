@@ -242,6 +242,8 @@ impl Context {
 
     pub fn new_function_js(&mut self, body: crate::object::FnBody, env: Option<Rc<Environment>>, name: Option<Atom>) -> JSValue {
         let length = body.params.iter().filter(|p| !p.rest && p.default.is_none()).count();
+        let is_arrow = body.is_arrow;
+        let is_gen = body.is_generator;
         let proto_obj = self.new_plain();
         let po = proto_obj.as_object().unwrap();
         let fproto = self.realm.function_proto;
@@ -255,12 +257,12 @@ impl Context {
                 proto_obj: Some(po),
                 home: None,
                 length,
-                name,
+                name: name.clone(),
                 class_ctor: false,
                 fields: Rc::new(Vec::new()),
             },
         });
-        if !body.is_arrow && !body.is_generator {
+        if !is_arrow && !is_gen {
             let ctor_key = PropKey::Atom(self.intern("constructor"));
             self.define(po, ctor_key, Prop::data(JSValue::Object(func), PropFlags::HIDDEN_CONSTRUCTOR_FOR_PROTO));
             let proto_key = PropKey::Atom(self.intern("prototype"));
@@ -342,7 +344,7 @@ impl Context {
     /// Read the hidden `$data` of a native fn (identity magic).
     pub fn fn_data(&self, func: JSObject) -> JSValue {
         let k = PropKey::Atom(Atom::from("$data"));
-        match self.heap.own_prop(func, k) {
+        match self.heap.own_prop(func, &k) {
             Some(Prop::Data { value, .. }) => value.clone(),
             _ => JSValue::Undefined,
         }
@@ -361,10 +363,10 @@ impl Context {
 
     // ——— property algorithms ———
 
-    pub fn find_own(&self, start: JSObject, k: PropKey) -> Option<(JSObject, Prop)> {
+    pub fn find_own(&self, start: JSObject, k: &PropKey) -> Option<(JSObject, Prop)> {
         let mut cur = Some(start);
         while let Some(o) = cur {
-            if let Some(p) = self.heap.own_prop(o, k) {
+            if let Some(p) = self.heap.own_prop(o, &k) {
                 return Some((o, p.clone()));
             }
             cur = self.heap.proto_of(o).flatten();
@@ -403,7 +405,7 @@ impl Context {
                         }
                     }
                 }
-                match self.find_own(proto, k) {
+                match self.find_own(proto, &k) {
                     None => Ok(JSValue::Undefined),
                     Some((_, Prop::Data { value, .. })) => Ok(value),
                     Some((_, Prop::Accessor { get, .. })) => {
@@ -421,26 +423,26 @@ impl Context {
     pub fn get_obj(&mut self, o: JSObject, key: JSValue) -> JsResult<JSValue> {
         let k = self.to_property_key(key)?;
         if let Some(ObjectData::Array { data, .. }) = self.heap.get(o) {
-            if let PropKey::Index(i) = k {
-                return Ok(data.elems.get(i as usize).cloned().unwrap_or(JSValue::Undefined));
+            if let PropKey::Index(i) = &k {
+                return Ok(data.elems.get(*i as usize).cloned().unwrap_or(JSValue::Undefined));
             }
-            if let PropKey::Atom(ref a) = k {
+            if let PropKey::Atom(a) = &k {
                 if a.as_str() == "length" {
                     return Ok(JSValue::uint(data.length));
                 }
             }
         }
         if let Some(ObjectData::TypedArray { view, .. }) = self.heap.get(o) {
-            if let PropKey::Index(i) = k {
-                return self.ta_get(o, i);
+            if let PropKey::Index(i) = &k {
+                return self.ta_get(o, *i);
             }
-            if let PropKey::Atom(ref a) = k {
+            if let PropKey::Atom(a) = &k {
                 if a.as_str() == "length" {
                     return Ok(JSValue::uint(view.length as u32));
                 }
             }
         }
-        match self.find_own(o, k) {
+        match self.find_own(o, &k) {
             None => Ok(JSValue::Undefined),
             Some((_rec, Prop::Data { value, .. })) => Ok(value),
             Some((_, Prop::Accessor { get, .. })) => {
@@ -462,17 +464,18 @@ impl Context {
                 if let PropKey::Index(i) = k {
                     return Ok((i as usize) < utf16_len(s));
                 }
-                return Ok(self.find_own(self.realm.string_proto, k).is_some());
+                return Ok(self.find_own(self.realm.string_proto, &k).is_some());
             }
             _ => return Err(JsError::type_err("Cannot use 'in' operator")),
         };
         let k = self.to_property_key(key)?;
         if let Some(ObjectData::Array { data, .. }) = self.heap.get(o) {
-            if let PropKey::Index(i) = k {
-                return Ok((i as usize) < data.elems.len() && (i as usize) < data.length as usize || matches!(data.elems.get(i as usize), Some(x) if !x.is_undefined()));
+            if let PropKey::Index(i) = &k {
+                let i = *i as usize;
+                return Ok(i < data.elems.len());
             }
         }
-        Ok(self.find_own(o, k).is_some())
+        Ok(self.find_own(o, &k).is_some())
     }
 
     /// OrdinarySet incl. dense arrays, length, strict rules.
@@ -489,10 +492,10 @@ impl Context {
         let k = self.to_property_key(key)?;
         let is_array = matches!(self.heap.get(o), Some(ObjectData::Array { .. }));
         if is_array {
-            match k {
+            match &k {
                 PropKey::Index(i) => {
                     if let Some(ObjectData::Array { data, .. }) = self.heap.get_mut(o) {
-                        let i = i as usize;
+                        let i = *i as usize;
                         if i < data.elems.len() {
                             data.elems[i] = value;
                             return Ok(());
@@ -507,26 +510,26 @@ impl Context {
                         return Ok(());
                     }
                 }
-                PropKey::Atom(ref a) if a.as_str() == "length" => return self.set_array_length(o, value, strict),
+                PropKey::Atom(a) if a.as_str() == "length" => return self.set_array_length(o, value, strict),
                 _ => {}
             }
         }
-        let own = self.heap.own_prop(o, k).cloned();
+        let own = self.heap.own_prop(o, &k).cloned();
         if let Some(Prop::Data { flags, .. }) = &own {
             if !flags.writable {
                 return if strict { Err(JsError::type_err("Cannot assign to read only property")) } else { Ok(()) };
             }
-            self.define(o, k, Prop::data(value, flags));
+            self.define(o, k, Prop::data(value, *flags));
             return Ok(());
         }
         if let Some(Prop::Accessor { set, .. }) = &own {
             if set.is_undefined() {
                 return if strict { Err(JsError::type_err("Cannot set property with no setter")) } else { Ok(()) };
             }
-            self.call(set, JSValue::Object(o), &[value])?;
+            self.call(set.clone(), JSValue::Object(o), &[value])?;
             return Ok(());
         }
-        if let Some((_po, pp)) = self.proto_excluding(o, k) {
+        if let Some((_po, pp)) = self.proto_excluding(o, &k) {
             match pp {
                 Prop::Accessor { set, .. } => {
                     if set.is_undefined() {
@@ -569,7 +572,7 @@ impl Context {
         }
     }
 
-    fn proto_excluding(&self, o: JSObject, k: PropKey) -> Option<(JSObject, Prop)> {
+    fn proto_excluding(&self, o: JSObject, k: &PropKey) -> Option<(JSObject, Prop)> {
         let mut cur = self.heap.proto_of(o).flatten();
         while let Some(po) = cur {
             if let Some(p) = self.heap.own_prop(po, k) {
@@ -617,12 +620,12 @@ impl Context {
             },
             None => return Ok(true),
         };
-        if let Some(p) = props.get(k) {
+        if let Some(p) = props.get(&k) {
             if !p.flags().configurable {
                 return if strict { Err(JsError::type_err("Cannot delete property")) } else { Ok(false) };
             }
         }
-        Ok(props.remove(k).is_some())
+        Ok(props.remove(&k).is_some())
     }
 
     // ——— conversions ———
@@ -842,7 +845,7 @@ impl Context {
         if self.call_depth >= self.stack_limit {
             return Err(JsError::StackOverflow);
         }
-        let is_native_ctor = matches!(self.heap.get(o), Some(ObjectData::Function { func: FnData { flavor: FnFlavor::NativeCtor { .. }, .. } }));
+        let is_native_ctor = matches!(self.heap.get(o), Some(ObjectData::Function { func, .. }) if matches!(func.flavor, FnFlavor::NativeCtor { .. }));
         if is_native_ctor {
             let proto = match self.get(nt.clone(), JSValue::from("prototype"))? {
                 JSValue::Object(p) => p,
@@ -851,10 +854,13 @@ impl Context {
             let inst = self.new_object(Some(proto));
             self.call_depth += 1;
             let r = match self.heap.get(o) {
-                Some(ObjectData::Function { func: FnData { flavor: FnFlavor::NativeCtor { construct, .. }, .. } }) => {
-                    let c = *construct;
-                    c(self, inst.as_object().unwrap(), args, o)
-                }
+                Some(ObjectData::Function { func, .. }) => match &func.flavor {
+                    FnFlavor::NativeCtor { construct, .. } => {
+                        let c = *construct;
+                        c(self, inst.as_object().unwrap(), args, o)
+                    }
+                    _ => Err(JsError::type_err("not a constructor")),
+                },
                 _ => Err(JsError::type_err("not a constructor")),
             };
             self.call_depth -= 1;

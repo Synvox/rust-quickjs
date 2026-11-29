@@ -62,9 +62,9 @@ impl JsError {
             JsError::Type(m)
             | JsError::Range(m)
             | JsError::Reference(m)
-            | JsError::Syntax(m, _)
-            | JsError::StackOverflow
-            | JsError::OutOfMemory => JSValue::Str(std::rc::Rc::from(m.as_str())),
+            | JsError::Syntax(m, _) => JSValue::Str(std::rc::Rc::from(m.as_str())),
+            JsError::StackOverflow => JSValue::Str(std::rc::Rc::from("stack overflow")),
+            JsError::OutOfMemory => JSValue::Str(std::rc::Rc::from("out of memory")),
             JsError::Flow(_) => JSValue::Undefined,
         }
     }
