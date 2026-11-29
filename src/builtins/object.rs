@@ -114,28 +114,27 @@ fn arg_obj(cx: &mut Context, v: JSValue) -> JsResult<JSObject> {
     cx.to_object(v)
 }
 
-/// Own enumerable property keys in ES order (integer keys ascending, then
-/// strings, then symbols), as string/symbol *values*.
+/// Own *string* keys in ES order (integer indices ascending, then the rest in
+/// insertion order), as string values. `keys`/`values`/`entries`/
+/// `getOwnPropertyNames` all exclude symbols, which travel separately via
+/// `own_props`.
 fn own_key_values(cx: &mut Context, o: JSObject, enumerable_only: bool) -> Vec<JSValue> {
     let raw = if enumerable_only { cx.own_keys(o) } else { cx.own_property_names(o) };
     let mut ints: Vec<(u32, JSValue)> = Vec::new();
     let mut strs: Vec<JSValue> = Vec::new();
-    let mut syms: Vec<JSValue> = Vec::new();
     for k in raw {
         match k {
             JSValue::Str(s) => match canonical_index(&s) {
                 Some(i) => ints.push((i, JSValue::Str(s))),
                 None => strs.push(JSValue::Str(s)),
             },
-            JSValue::Symbol(s) => syms.push(JSValue::Object(s)),
             _ => {}
         }
     }
     ints.sort_unstable_by_key(|(i, _)| *i);
-    let mut out = Vec::with_capacity(ints.len() + strs.len() + syms.len());
+    let mut out = Vec::with_capacity(ints.len() + strs.len());
     out.extend(ints.into_iter().map(|(_, v)| v));
     out.extend(strs);
-    out.extend(syms);
     out
 }
 
@@ -417,7 +416,7 @@ fn define_from_descriptor(cx: &mut Context, o: JSObject, key: PropKey, desc: JSV
     Ok(JSValue::Object(o))
 }
 
-fn same_fn(cx: &Context, a: &JSValue, b: &JSValue) -> bool {
+fn same_fn(_cx: &Context, a: &JSValue, b: &JSValue) -> bool {
     match (a, b) {
         (JSValue::Object(x), JSValue::Object(y)) => x == y,
         (x, y) => x.same_value(y),
@@ -570,7 +569,8 @@ fn set_prototype_of(cx: &mut Context, _this: JSValue, args: &[JSValue], _f: JSOb
 
 fn keys(cx: &mut Context, _this: JSValue, args: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
     let o = arg_obj(cx, arg(args, 0))?;
-    Ok(cx.new_array_of(own_key_values(cx, o, true)))
+    let ks = own_key_values(cx, o, true);
+    Ok(cx.new_array_of(ks))
 }
 
 fn values(cx: &mut Context, _this: JSValue, args: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
@@ -596,7 +596,23 @@ fn entries(cx: &mut Context, _this: JSValue, args: &[JSValue], _f: JSObject) -> 
 
 fn get_own_property_names(cx: &mut Context, _this: JSValue, args: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
     let o = arg_obj(cx, arg(args, 0))?;
-    Ok(cx.new_array_of(own_key_values(cx, o, false)))
+    let mut ks = own_key_values(cx, o, false);
+    // exotic `length` lives outside `props`; expose it per ES ordering: after
+    // the integer indices, before the remaining string keys.
+    let exotic_len = matches!(
+        cx.heap.get(o),
+        Some(ObjectData::Array { .. })
+            | Some(ObjectData::TypedArray { .. })
+            | Some(ObjectData::Wrapper { prim: JSValue::Str(_), .. })
+    );
+    if exotic_len && !ks.iter().any(|k| matches!(k, JSValue::Str(s) if s.as_ref() == "length")) {
+        let at = ks.iter().position(|k| !matches!(k, JSValue::Str(s) if crate::object::canonical_index(s.as_str()).is_some()));
+        match at {
+            Some(i) => ks.insert(i, JSValue::from("length")),
+            None => ks.push(JSValue::from("length")),
+        }
+    }
+    Ok(cx.new_array_of(ks))
 }
 
 fn get_own_property_symbols(cx: &mut Context, _this: JSValue, args: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
@@ -784,7 +800,7 @@ fn has_own(cx: &mut Context, _this: JSValue, args: &[JSValue], _f: JSObject) -> 
     Ok(bool_v(has_own_key(cx, o, &k)))
 }
 
-fn is_(cx: &mut Context, _this: JSValue, args: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
+fn is_(_cx: &mut Context, _this: JSValue, args: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
     Ok(bool_v(arg(args, 0).same_value(&arg(args, 1))))
 }
 
@@ -805,4 +821,271 @@ fn assign(cx: &mut Context, _this: JSValue, args: &[JSValue], _f: JSObject) -> J
         }
     }
     Ok(JSValue::Object(to))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn cx() -> Context {
+        Context::new()
+    }
+
+    fn plain(cx: &mut Context) -> JSValue {
+        cx.new_plain()
+    }
+
+    fn set_v(cx: &mut Context, o: JSValue, k: &str, v: JSValue) {
+        cx.set_obj(o.as_object().unwrap(), JSValue::from(k), v, true).unwrap();
+    }
+
+    fn get_v(cx: &mut Context, o: JSValue, k: &str) -> JSValue {
+        cx.get(o, JSValue::from(k)).unwrap()
+    }
+
+    fn call_static(cx: &mut Context, name: &str, args: &[JSValue]) -> JsResult<JSValue> {
+        let o = cx.get(cx.global_value(), JSValue::from("Object")).unwrap();
+        cx.call(o, o, args)
+    }
+
+    fn strs(cx: &mut Context, arr: JSValue) -> Vec<String> {
+        cx.array_elems(arr.as_object().unwrap())
+            .iter()
+            .map(|e| e.as_str().unwrap().to_string())
+            .collect()
+    }
+
+    #[test]
+    fn keys_ordering_integer_then_string_then_symbol() {
+        let mut cx = cx();
+        let o = plain(&mut cx);
+        let oo = o.as_object().unwrap();
+        set_v(&mut cx, o, "b", JSValue::from("B"));
+        set_v(&mut cx, o, "10", JSValue::from(10.0));
+        set_v(&mut cx, o, "a", JSValue::from("A"));
+        set_v(&mut cx, o, "2", JSValue::from(2.0));
+        let s = cx.new_symbol(Some("sym"));
+        let so = match &s {
+            JSValue::Symbol(x) => *x,
+            _ => unreachable!(),
+        };
+        cx.define_value(oo, PropKey::Symbol(so), JSValue::from("S"), PropFlags::DEFAULT);
+        let k = call_static(&mut cx, "keys", &[o]).unwrap();
+        let ks = strs(&mut cx, k);
+        assert_eq!(ks[0], "2");
+        assert_eq!(ks[1], "10");
+        assert_eq!(ks[2], "b");
+        assert_eq!(ks[3], "a");
+        assert_eq!(ks.len(), 4);
+        let syms = call_static(&mut cx, "getOwnPropertySymbols", &[o]).unwrap();
+        assert_eq!(cx.array_elems(syms.as_object().unwrap()), vec![s]);
+    }
+
+    #[test]
+    fn descriptor_roundtrip() {
+        let mut cx = cx();
+        let o = plain(&mut cx);
+        set_v(&mut cx, o, "x", JSValue::from(7.0));
+        let d = call_static(&mut cx, "getOwnPropertyDescriptor", &[o, JSValue::from("x")]).unwrap();
+        assert_eq!(get_v(&mut cx, d, "value"), JSValue::from(7.0));
+        assert_eq!(get_v(&mut cx, d, "writable"), JSValue::TRUE);
+        assert_eq!(get_v(&mut cx, d, "enumerable"), JSValue::TRUE);
+        assert_eq!(get_v(&mut cx, d, "configurable"), JSValue::TRUE);
+        // accessor descriptor roundtrip
+        let g = cx.new_native_fn("g", 0, |_cx, _this, _a, _f| Ok(JSValue::from(1.0)), JSValue::Undefined);
+        cx.define_accessor(o.as_object().unwrap(), pk("acc"), g.clone(), JSValue::Undefined, PropFlags::ACCESSOR);
+        let d2 = call_static(&mut cx, "getOwnPropertyDescriptor", &[o, JSValue::from("acc")]).unwrap();
+        assert_eq!(get_v(&mut cx, d2, "get"), g);
+        assert_eq!(get_v(&mut cx, d2, "set"), JSValue::Undefined);
+        assert_eq!(get_v(&mut cx, d2, "enumerable"), JSValue::TRUE);
+        // defineProperty + re-read
+        let d3 = plain(&mut cx);
+        set_v(&mut cx, d3, "value", JSValue::from("v"));
+        set_v(&mut cx, d3, "writable", JSValue::FALSE);
+        set_v(&mut cx, d3, "enumerable", JSValue::FALSE);
+        call_static(&mut cx, "defineProperty", &[o, JSValue::from("y"), d3]).unwrap();
+        let rd = call_static(&mut cx, "getOwnPropertyDescriptor", &[o, JSValue::from("y")]).unwrap();
+        assert_eq!(get_v(&mut cx, rd, "value"), JSValue::from("v"));
+        assert_eq!(get_v(&mut cx, rd, "writable"), JSValue::FALSE);
+        assert_eq!(get_v(&mut cx, rd, "enumerable"), JSValue::FALSE);
+        assert_eq!(get_v(&mut cx, rd, "configurable"), JSValue::FALSE);
+        assert!(matches!(
+            call_static(&mut cx, "getOwnPropertyDescriptor", &[o, JSValue::from("nope")]).unwrap(),
+            JSValue::Undefined
+        ));
+    }
+
+    #[test]
+    fn create_null_and_with_proto() {
+        let mut cx = cx();
+        let o = call_static(&mut cx, "create", &[JSValue::Null]).unwrap();
+        assert!(matches!(cx.heap.proto_of(o.as_object().unwrap()), Some(None)));
+        set_v(&mut cx, o, "a", JSValue::from(1.0));
+        assert_eq!(get_v(&mut cx, o, "a"), JSValue::from(1.0));
+        assert_eq!(get_v(&mut cx, o, "toString"), JSValue::Undefined);
+        // create(proto, { key: descriptor })
+        let p = plain(&mut cx);
+        set_v(&mut cx, p, "shared", JSValue::from("P"));
+        let d = plain(&mut cx);
+        set_v(&mut cx, d, "value", JSValue::from(2.0));
+        set_v(&mut cx, d, "enumerable", JSValue::TRUE);
+        let props = plain(&mut cx);
+        cx.set_obj(props.as_object().unwrap(), JSValue::from("value"), d, true).unwrap();
+        let o2 = call_static(&mut cx, "create", &[p, props]).unwrap();
+        assert_eq!(get_v(&mut cx, o2, "shared"), JSValue::from("P"));
+        assert_eq!(get_v(&mut cx, o2, "value_missing"), JSValue::Undefined);
+        let eo = call_static(&mut cx, "keys", &[o2]).unwrap();
+        assert_eq!(strs(&mut cx, eo), vec!["value"]);
+        assert!(matches!(
+            call_static(&mut cx, "create", &[JSValue::from(3.0)]),
+            Err(JsError::Type(_))
+        ));
+    }
+
+    #[test]
+    fn freeze_seal_prevent_block_writes() {
+        let mut cx = cx();
+        let o = plain(&mut cx);
+        set_v(&mut cx, o, "a", JSValue::from(1.0));
+        let f = call_static(&mut cx, "freeze", &[o]).unwrap();
+        assert_eq!(f, o);
+        assert_eq!(get_v(&mut cx, o, "a"), JSValue::from(1.0));
+        assert!(matches!(cx.set(o, JSValue::from("a"), JSValue::from(2.0), true), Err(JsError::Type(_))));
+        assert!(matches!(cx.set(o, JSValue::from("b"), JSValue::from(3.0), true), Err(JsError::Type(_))));
+        assert_eq!(call_static(&mut cx, "isFrozen", &[o]).unwrap(), JSValue::TRUE);
+        assert_eq!(call_static(&mut cx, "isSealed", &[o]).unwrap(), JSValue::TRUE);
+        assert_eq!(call_static(&mut cx, "isExtensible", &[o]).unwrap(), JSValue::FALSE);
+        assert_eq!(call_static(&mut cx, "isFrozen", &[JSValue::from(1.0)]).unwrap(), JSValue::FALSE);
+
+        let s = plain(&mut cx);
+        set_v(&mut cx, s, "a", JSValue::from(1.0));
+        call_static(&mut cx, "seal", &[s]).unwrap();
+        cx.set(s, JSValue::from("a"), JSValue::from(2.0), true).unwrap();
+        assert_eq!(get_v(&mut cx, s, "a"), JSValue::from(2.0));
+        assert!(matches!(cx.set(s, JSValue::from("b"), JSValue::from(3.0), true), Err(JsError::Type(_))));
+        assert_eq!(call_static(&mut cx, "isSealed", &[s]).unwrap(), JSValue::TRUE);
+        assert_eq!(call_static(&mut cx, "isFrozen", &[s]).unwrap(), JSValue::FALSE);
+
+        let e = plain(&mut cx);
+        call_static(&mut cx, "preventExtensions", &[e]).unwrap();
+        assert_eq!(call_static(&mut cx, "isExtensible", &[e]).unwrap(), JSValue::FALSE);
+        // non-configurable redefine violations
+        let d = plain(&mut cx);
+        set_v(&mut cx, d, "value", JSValue::from(1.0));
+        set_v(&mut cx, d, "configurable", JSValue::FALSE);
+        call_static(&mut cx, "defineProperty", &[e, JSValue::from("k"), d]).unwrap();
+        let d2 = plain(&mut cx);
+        set_v(&mut cx, d2, "configurable", JSValue::TRUE);
+        assert!(matches!(
+            call_static(&mut cx, "defineProperty", &[e, JSValue::from("k"), d2]),
+            Err(JsError::Type(_))
+        ));
+    }
+
+    #[test]
+    fn assign_copies_own_enumerable() {
+        let mut cx = cx();
+        let t = plain(&mut cx);
+        let src = plain(&mut cx);
+        set_v(&mut cx, src, "b", JSValue::from(2.0));
+        cx.define_value(src.as_object().unwrap(), pk("hidden"), JSValue::from(0.0), PropFlags::HIDDEN);
+        let src2 = plain(&mut cx);
+        set_v(&mut cx, src2, "c", JSValue::from(3.0));
+        let r = call_static(&mut cx, "assign", &[t, JSValue::Null, src, JSValue::Undefined, src2]).unwrap();
+        assert_eq!(r, t);
+        assert_eq!(get_v(&mut cx, t, "b"), JSValue::from(2.0));
+        assert_eq!(get_v(&mut cx, t, "c"), JSValue::from(3.0));
+        assert_eq!(get_v(&mut cx, t, "hidden"), JSValue::Undefined);
+        // string source: indices copy
+        let t2 = call_static(&mut cx, "assign", &[plain(&mut cx), JSValue::from("ab")]).unwrap();
+        assert_eq!(get_v(&mut cx, t2, "0"), JSValue::from("a"));
+        assert_eq!(get_v(&mut cx, t2, "1"), JSValue::from("b"));
+    }
+
+    #[test]
+    fn has_own_and_proto() {
+        let mut cx = cx();
+        let proto = plain(&mut cx);
+        set_v(&mut cx, proto, "inherited", JSValue::from(1.0));
+        let o = call_static(&mut cx, "create", &[proto]).unwrap();
+        set_v(&mut cx, o, "own", JSValue::from(2.0));
+        let hop = |cx: &mut Context, this: JSValue, k: &str| -> JSValue {
+            let f = cx.get(this.clone(), JSValue::from("hasOwnProperty")).unwrap();
+            cx.call(f, this, &[JSValue::from(k)]).unwrap()
+        };
+        assert_eq!(hop(&mut cx, o, "own"), JSValue::TRUE);
+        assert_eq!(hop(&mut cx, o, "inherited"), JSValue::FALSE);
+        assert_eq!(get_v(&mut cx, o, "inherited"), JSValue::from(1.0));
+        assert_eq!(call_static(&mut cx, "hasOwn", &[o, JSValue::from("own")]).unwrap(), JSValue::TRUE);
+        assert_eq!(call_static(&mut cx, "hasOwn", &[o, JSValue::from("inherited")]).unwrap(), JSValue::FALSE);
+        // isPrototypeOf + __proto__ accessor
+        let ipo = cx.get(o.clone(), JSValue::from("isPrototypeOf")).unwrap();
+        assert_eq!(cx.call(ipo.clone(), proto.clone(), &[JSValue::Undefined]).unwrap(), JSValue::FALSE);
+        assert_eq!(cx.call(ipo, proto.clone(), &[o.clone()]).unwrap(), JSValue::TRUE);
+        assert_eq!(get_v(&mut cx, o, "__proto__"), proto);
+        let p2 = plain(&mut cx);
+        cx.set(o, JSValue::from("__proto__"), p2, true).unwrap();
+        assert_eq!(get_v(&mut cx, o, "__proto__"), p2);
+        assert_eq!(call_static(&mut cx, "getPrototypeOf", &[o]).unwrap(), p2);
+        call_static(&mut cx, "setPrototypeOf", &[o, JSValue::Null]).unwrap();
+        assert!(matches!(call_static(&mut cx, "getPrototypeOf", &[o]).unwrap(), JSValue::Null));
+        // cycle rejected
+        let a = plain(&mut cx);
+        assert!(matches!(
+            call_static(&mut cx, "setPrototypeOf", &[a, a]),
+            Err(JsError::Type(_))
+        ));
+    }
+
+    #[test]
+    fn proto_to_string_value_of() {
+        let mut cx = cx();
+        let ts = |cx: &mut Context, this: JSValue| -> JSValue {
+            let f = cx.get(this.clone(), JSValue::from("toString")).unwrap();
+            cx.call(f, this, &[]).unwrap()
+        };
+        assert_eq!(ts(&mut cx, plain(&mut cx)), JSValue::from("[object Object]"));
+        let arr = cx.new_array_of(vec![JSValue::from(1.0)]);
+        // array proto installed by a sibling module owns Array#toString; call
+        // Object.prototype.toString directly:
+        let opts = cx.get(cx.realm().object_proto, JSValue::from("toString")).unwrap();
+        assert_eq!(cx.call(opts.clone(), arr, &[]).unwrap(), JSValue::from("[object Array]"));
+        assert_eq!(ts(&mut cx, JSValue::Null), JSValue::from("[object Null]"));
+        assert_eq!(ts(&mut cx, JSValue::Undefined), JSValue::from("[object Undefined]"));
+        assert_eq!(ts(&mut cx, JSValue::from("s")), JSValue::from("[object String]"));
+        assert_eq!(ts(&mut cx, JSValue::from(1.0)), JSValue::from("[object Number]"));
+        let sym = cx.new_symbol(Some("x"));
+        assert_eq!(ts(&mut cx, sym.clone()), JSValue::from("[object Symbol]"));
+        let vo = cx.get(sym.clone(), JSValue::from("valueOf")).unwrap();
+        assert!(matches!(cx.call(vo, sym, &[]), Err(JsError::Type(_))));
+    }
+
+    #[test]
+    fn statics_misc() {
+        let mut cx = cx();
+        // getOwnPropertyNames includes hidden keys but the receiver check applies
+        let o = plain(&mut cx);
+        set_v(&mut cx, o, "a", JSValue::from(1.0));
+        cx.define_value(o.as_object().unwrap(), pk("hidden"), JSValue::from(0.0), PropFlags::HIDDEN);
+        let n = call_static(&mut cx, "getOwnPropertyNames", &[o]).unwrap();
+        assert_eq!(strs(&mut cx, n), vec!["a", "hidden"]);
+        let vs = call_static(&mut cx, "values", &[o]).unwrap();
+        assert_eq!(cx.array_elems(vs.as_object().unwrap()), vec![JSValue::from(1.0)]);
+        let es = call_static(&mut cx, "entries", &[o]).unwrap();
+        let e0 = cx.array_elems(es.as_object().unwrap());
+        assert_eq!(e0.len(), 2);
+        let pair = e0[0].as_object().unwrap();
+        assert_eq!(cx.array_elems(pair), vec![JSValue::from("a"), JSValue::from(1.0)]);
+        // is
+        assert_eq!(call_static(&mut cx, "is", &[JSValue::from(0.0), JSValue::from(-0.0)]).unwrap(), JSValue::FALSE);
+        assert_eq!(call_static(&mut cx, "is", &[JSValue::NAN, JSValue::NAN]).unwrap(), JSValue::TRUE);
+        // constructor identity + proto backlink
+        let ctor = cx.get(cx.global_value(), JSValue::from("Object")).unwrap();
+        assert_eq!(get_v(&mut cx, ctor, "prototype"), JSValue::Object(cx.realm().object_proto));
+        assert_eq!(get_v(&mut cx, o, "constructor"), ctor);
+        // Object(v) semantics
+        assert_eq!(cx.call(ctor.clone(), ctor, &[o.clone()]).unwrap(), o);
+        let fresh = cx.call(ctor, ctor, &[JSValue::Null]).unwrap();
+        assert!(matches!(fresh, JSValue::Object(_)));
+    }
 }

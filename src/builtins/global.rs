@@ -334,6 +334,17 @@ fn decode_seq(bytes: &[u8]) -> Result<char, ()> {
     }
 }
 
+/// Expected UTF-8 sequence length signalled by `lead` (0 for invalid leads).
+fn seq_len(lead: u8) -> usize {
+    match lead {
+        0x00..=0x7F => 1,
+        0xC0..=0xDF => 2,
+        0xE0..=0xEF => 3,
+        0xF0..=0xF7 => 4,
+        _ => 0,
+    }
+}
+
 /// `decodeURI` / `decodeURIComponent`. With `keep_reserved`, escapes decoding to
 /// reserved characters stay escaped (hex normalised to uppercase).
 fn decode(s: &str, keep_reserved: bool) -> Result<String, ()> {
@@ -352,7 +363,12 @@ fn decode(s: &str, keep_reserved: bool) -> Result<String, ()> {
             }
         }
         let mut group: Vec<u8> = Vec::with_capacity(4);
-        while i < b.len() && b[i] == b'%' && group.len() < 4 {
+        // read the lead escape, then consume exactly as many continuation
+        // escapes as the UTF-8 sequence needs (so "%41%42" decodes to "AB")
+        while i + 2 < b.len() || group.is_empty() {
+            if b.get(i) != Some(&b'%') {
+                return Err(());
+            }
             let hi = hex_val(*b.get(i + 1).ok_or(())?);
             let lo = hex_val(*b.get(i + 2).ok_or(())?);
             match (hi, lo) {
@@ -361,6 +377,12 @@ fn decode(s: &str, keep_reserved: bool) -> Result<String, ()> {
                     i += 3;
                 }
                 _ => return Err(()),
+            }
+            if group.len() == seq_len(group[0]) {
+                break;
+            }
+            if group.len() == 4 {
+                break;
             }
         }
         let c = decode_seq(&group)?;
@@ -722,7 +744,7 @@ mod tests {
             ("0x10", 10.0, 0.0),
             ("8", 8.0, f64::NAN),
             ("3", 2.0, f64::NAN),
-            ("2", 2.0, 2.0),
+            ("2", 2.0, f64::NAN),
             ("-ff", 16.0, -255.0),
             ("  1f  ", 16.0, 31.0),
             ("0b11", 2.0, 0.0),
@@ -886,7 +908,7 @@ mod tests {
         assert_eq!(decode("%25", false).unwrap(), "%");
         assert_eq!(decode("plain", true).unwrap(), "plain");
         assert_eq!(decode("", false).unwrap(), "");
-        assert_eq!(decode("%3Ca%3E", true).unwrap(), "<>");
+        assert_eq!(decode("%3Ca%3E", true).unwrap(), "<a>", "literal between escapes");
         assert_eq!(decode("%2B%3D%26", true).unwrap(), "%2B%3D%26", "reserved triple preserved");
         assert_eq!(decode("%2B", false).unwrap(), "+");
         assert!(decode("%", false).is_err(), "bare % -> URIError");

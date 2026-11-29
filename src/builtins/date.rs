@@ -501,10 +501,16 @@ fn date_string(t: f64, format: usize, part: usize) -> JsResult<JSValue> {
     // 4 digits, one extra for the sign when negative
     let year_s = if y < 0 { format!("{y:05}") } else { format!("{y:04}") };
     let mut out = String::new();
+    let both = part == 3;
     if part & 1 != 0 {
         match format {
             0 => out.push_str(&format!("{day_name}, {d:02} {mon_name} {year_s} ")),
-            1 => out.push_str(&format!("{day_name} {mon_name} {d:02} {year_s} ")),
+            1 => {
+                out.push_str(&format!("{day_name} {mon_name} {d:02} {year_s}"));
+                if both {
+                    out.push(' ');
+                }
+            }
             2 => {
                 let year = if (0..=9999).contains(&y) {
                     format!("{y:04}")
@@ -513,7 +519,12 @@ fn date_string(t: f64, format: usize, part: usize) -> JsResult<JSValue> {
                 };
                 out.push_str(&format!("{year}-{:02}-{d:02}T", mon + 1));
             }
-            _ => out.push_str(&format!("{:02}/{d:02}/{year_s}, ", mon + 1)),
+            _ => {
+                out.push_str(&format!("{:02}/{d:02}/{year_s}", mon + 1));
+                if both {
+                    out.push_str(", ");
+                }
+            }
         }
     }
     if part & 2 != 0 {
@@ -521,7 +532,11 @@ fn date_string(t: f64, format: usize, part: usize) -> JsResult<JSValue> {
             0 => out.push_str(&format!("{h:02}:{m:02}:{sec:02} GMT")),
             1 => out.push_str(&format!("{h:02}:{m:02}:{sec:02} GMT+0000")),
             2 => out.push_str(&format!("{h:02}:{m:02}:{sec:02}.{ms:03}Z")),
-            _ => out.push_str(&format!("{}:{m:02}:{sec:02} {}", (h + 11) % 12 + 1, if h < 12 { 'A' } else { 'P' })),
+            _ => out.push_str(&format!(
+                "{:02}:{m:02}:{sec:02} {}",
+                (h + 11) % 12 + 1,
+                if h < 12 { "AM" } else { "PM" }
+            )),
         }
     }
     Ok(JSValue::Str(Rc::from(out.as_str())))
@@ -859,6 +874,7 @@ fn parse_other(s: &[char], fl: &mut Fields9, is_local: &mut bool) -> bool {
     let mut p = 0usize;
     let mut num: [i64; 3] = [0; 3];
     let mut num_index = 0usize;
+    let mut val: i64 = 0;
     let (mut has_year, mut has_mon, mut has_time) = (false, false, false);
 
     while skip_spaces(s, &mut p) != '\0' {
@@ -869,7 +885,6 @@ fn parse_other(s: &[char], fl: &mut Fields9, is_local: &mut bool) -> bool {
                 *is_local = false;
             } else {
                 p += 1;
-                let mut val: i64 = 0;
                 if get_digits(s, &mut p, &mut val, 1, 0) {
                     if c == '-' {
                         if val == 0 {
@@ -881,10 +896,10 @@ fn parse_other(s: &[char], fl: &mut Fields9, is_local: &mut bool) -> bool {
                     has_year = true;
                 }
             }
-        } else if get_digits(s, &mut p, &mut num[0], 1, 0) {
+        } else if get_digits(s, &mut p, &mut val, 1, 0) {
             if skip_char(s, &mut p, ':') {
                 // time part
-                fl[3] = num[0];
+                fl[3] = val;
                 if !get_digits(s, &mut p, &mut fl[4], 1, 2) {
                     return false;
                 }
@@ -901,7 +916,6 @@ fn parse_other(s: &[char], fl: &mut Fields9, is_local: &mut bool) -> bool {
                 }
                 has_time = true;
             } else {
-                let val = num[0];
                 if p - p_start > 2 {
                     fl[0] = val;
                     has_year = true;

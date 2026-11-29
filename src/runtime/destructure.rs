@@ -1,15 +1,15 @@
 //! Destructuring: binding and assignment of patterns.
 //!
-//! Two entry families, mirroring how the parser represents targets:
+//! Two entry families, mirroring how the parser writes targets:
 //!   * [`bind_pattern`] — first-class [`Pattern`] values (`let`/`const`/`var`
 //!     declarators, `catch`, loop heads). Leaves bind into the supplied
 //!     [`Environment`], or — in [`BindMode::Assign`] — write through the
 //!     `ec.env` chain.
 //!   * [`bind_expr_pat`] — targets the parser encodes as ordinary [`Expr`]
-//!     object/array literals (`ObjectPatProp.value`, nested members) or
-//!     `target = default` pairs.
+//!     literals: `ObjectPatProp.value` (`{k: other}`, `{k: {…}}`, `{k: x = d}`)
+//!     and array items inside expression-shaped patterns.
 //!
-//! ES ordering rules honored here: each property/element value is fetched
+//! ES ordering rules honored here: the property/element value is fetched
 //! first, and a default is evaluated *only* when that value is `undefined`;
 //! rest patterns snapshot the remainder densely (array) or as a plain object
 //! of the leftover enumerable own keys.
@@ -52,14 +52,21 @@ impl BindMode {
     }
 }
 
+/// Evaluate `e` (forwarder keeps this module's dependency on the evaluator
+/// explicit and one-directional at the call sites below).
+#[inline]
+fn ev(cx: &mut Context, ec: &mut ExecCtx, e: &Expr) -> JsResult<JSValue> {
+    crate::runtime::eval::eval_expr(cx, ec, e)
+}
+
 /// Resolve a literal/pattern key to a property-key value.
 pub fn obj_key_value(cx: &mut Context, ec: &mut ExecCtx, k: &PropKey) -> JsResult<JSValue> {
     match k {
         PropKey::Ident(a) => Ok(JSValue::Str(a.0.clone())),
         PropKey::Str(s) => Ok(JSValue::Str(s.clone())),
         PropKey::Num(n) => cx.to_string_value(JSValue::Number(*n)),
-        PropKey::Computed(e) => eval_expr(cx, ec, e),
-        PropKey::Private(a) => Ok(JSValue::Str(Rc::from(format!("#{a}").as_str()))),
+        PropKey::Computed(e) => ev(cx, ec, e),
+        PropKey::Private(a) => Ok(JSValue::Str(Rc::from(format!("#{}", a.as_str()).as_str()))),
     }
 }
 
@@ -84,14 +91,15 @@ pub fn bind_pattern(cx: &mut Context, ec: &mut ExecCtx, pat: &Pattern, value: JS
     match pat {
         Pattern::Ident(a) => set_leaf(cx, ec, a, value, env, mode),
         Pattern::Array { items, rest } => {
-            if let Some(elems) = dense_elems(cx, value) {
+            if let Some(elems) = dense_elems(cx, &value) {
                 for (i, item) in items.iter().enumerate() {
                     let v = elems.get(i).cloned().unwrap_or(JSValue::Undefined);
                     bind_item(cx, ec, item, v, env, mode)?;
                 }
                 if let Some(rp) = rest {
                     let tail = elems.get(items.len()..).unwrap_or(&[]).to_vec();
-                    bind_pattern(cx, ec, rp, cx.new_array_of(tail), env, mode)?;
+                    let arr = cx.new_array_of(tail);
+                    bind_pattern(cx, ec, rp, arr, env, mode)?;
                 }
                 return Ok(());
             }
@@ -113,7 +121,8 @@ pub fn bind_pattern(cx: &mut Context, ec: &mut ExecCtx, pat: &Pattern, value: JS
                         Err(e) => return Err(e),
                     }
                 }
-                bind_pattern(cx, ec, rp, cx.new_array_of(tail), env, mode)?;
+                let arr = cx.new_array_of(tail);
+                bind_pattern(cx, ec, rp, arr, env, mode)?;
             }
             Ok(())
         }
@@ -124,7 +133,8 @@ pub fn bind_pattern(cx: &mut Context, ec: &mut ExecCtx, pat: &Pattern, value: JS
                 bind_obj_prop(cx, ec, pp, JSValue::Object(src), &mut used, env, mode)?;
             }
             if let Some(rp) = rest {
-                bind_pattern(cx, ec, rp, leftover(cx, src, &used), env, mode)?;
+                let rest_obj = leftover(cx, src, &used);
+                bind_pattern(cx, ec, rp, rest_obj, env, mode)?;
             }
             Ok(())
         }
@@ -136,7 +146,7 @@ fn bind_item(cx: &mut Context, ec: &mut ExecCtx, item: &PatternItem, v: JSValue,
         PatternItem::Hole => Ok(()),
         PatternItem::Pat(p) => bind_pattern(cx, ec, p, v, env, mode),
         PatternItem::Default { target, default } => {
-            let v = if v.is_undefined() { eval_expr(cx, ec, default)? } else { v };
+            let v = if v.is_undefined() { ev(cx, ec, default)? } else { v };
             bind_pattern(cx, ec, target, v, env, mode)
         }
     }
@@ -150,7 +160,7 @@ fn bind_obj_prop(cx: &mut Context, ec: &mut ExecCtx, pp: &ObjectPatProp, obj: JS
     used.push(hk);
     let v = cx.get(obj, key)?;
     let v = match &pp.default {
-        Some(d) if v.is_undefined() => eval_expr(cx, ec, d)?,
+        Some(d) if v.is_undefined() => ev(cx, ec, d)?,
         _ => v,
     };
     match &pp.value {
@@ -199,7 +209,7 @@ fn set_leaf(cx: &mut Context, ec: &mut ExecCtx, a: &Atom, v: JSValue, env: &Rc<E
 // ——— expression-encoded targets ———
 
 /// Bind a target the parser wrote as an [`Expr`]: `Ident`, `t = default`, or
-/// an object/array literal (nested, with holes, spread rest, defaults).
+/// an object/array literal (nested, with holes, spread-rest, defaults).
 pub fn bind_expr_pat(cx: &mut Context, ec: &mut ExecCtx, e: &Expr, value: JSValue, env: &Rc<Environment>, mode: BindMode) -> JsResult<()> {
     match e {
         Expr::Ident(a, _) => set_leaf(cx, ec, a, value, env, mode),
@@ -207,31 +217,34 @@ pub fn bind_expr_pat(cx: &mut Context, ec: &mut ExecCtx, e: &Expr, value: JSValu
             if *op != AssignOp::Set {
                 return Err(JsError::syntax("Invalid destructuring default", crate::ast::Loc::UNKNOWN));
             }
-            let v = if value.is_undefined() { eval_expr(cx, ec, d)? } else { value };
+            let v = if value.is_undefined() { ev(cx, ec, d)? } else { value };
             match &**target {
                 AssignTarget::Pattern(p, _) => bind_pattern(cx, ec, p, v, env, mode),
                 AssignTarget::Ident(a, _) => set_leaf(cx, ec, a, v, env, mode),
-                AssignTarget::Member { .. } => Err(JsError::syntax("Invalid destructuring target", crate::ast::Loc::UNKNOWN)),
+                AssignTarget::Member { obj, prop, .. } => {
+                    let base = ev(cx, ec, obj)?;
+                    let key = member_key(cx, ec, prop)?;
+                    cx.set(base, key, v, ec.in_strict)
+                }
             }
         }
         Expr::Array { items, .. } => {
-            let elems = dense_elems(cx, value);
+            let elems = dense_elems(cx, &value);
             let mut it: Option<JSObject> = None;
             if elems.is_none() {
-                it = Some(cx.get_iterator(value)?);
+                it = Some(cx.get_iterator(value.clone())?);
             }
             let mut consumed: usize = 0;
             let mut rest: Option<&Expr> = None;
             for item in items.iter() {
-                let v = match &elems {
-                    Some(e) => {
+                let v = match (&elems, &mut it) {
+                    (Some(e), _) => {
                         let v = e.get(consumed).cloned().unwrap_or(JSValue::Undefined);
                         consumed += 1;
                         v
                     }
-                    None => {
-                        let o = it.unwrap();
-                        let v = match cx.iter_step(o) {
+                    (_, Some(o)) => {
+                        let v = match cx.iter_step(*o) {
                             Ok(Some(v)) => v,
                             Ok(None) => JSValue::Undefined,
                             Err(er) => return Err(er),
@@ -239,6 +252,7 @@ pub fn bind_expr_pat(cx: &mut Context, ec: &mut ExecCtx, e: &Expr, value: JSValu
                         consumed += 1;
                         v
                     }
+                    _ => JSValue::Undefined,
                 };
                 match item {
                     ArrayItem::Hole => {}
@@ -247,13 +261,12 @@ pub fn bind_expr_pat(cx: &mut Context, ec: &mut ExecCtx, e: &Expr, value: JSValu
                 }
             }
             if let Some(r) = rest {
-                let tail: Vec<JSValue> = match &elems {
-                    Some(e) => e.get(consumed..).unwrap_or(&[]).to_vec(),
-                    None => {
+                let tail: Vec<JSValue> = match (&elems, &mut it) {
+                    (Some(e), _) => e.get(consumed..).unwrap_or(&[]).to_vec(),
+                    (_, Some(o)) => {
                         let mut t = Vec::new();
-                        let o = it.unwrap();
                         loop {
-                            match cx.iter_step(o) {
+                            match cx.iter_step(*o) {
                                 Ok(Some(v)) => t.push(v),
                                 Ok(None) => break,
                                 Err(er) => return Err(er),
@@ -261,8 +274,10 @@ pub fn bind_expr_pat(cx: &mut Context, ec: &mut ExecCtx, e: &Expr, value: JSValu
                         }
                         t
                     }
+                    _ => Vec::new(),
                 };
-                bind_expr_pat(cx, ec, r, cx.new_array_of(tail), env, mode)?;
+                let arr = cx.new_array_of(tail);
+                bind_expr_pat(cx, ec, r, arr, env, mode)?;
             }
             Ok(())
         }
@@ -293,7 +308,8 @@ pub fn bind_expr_pat(cx: &mut Context, ec: &mut ExecCtx, e: &Expr, value: JSValu
                 }
             }
             if let Some(r) = spread {
-                bind_expr_pat(cx, ec, r, leftover(cx, src, &used), env, mode)?;
+                let rest_obj = leftover(cx, src, &used);
+                bind_expr_pat(cx, ec, r, rest_obj, env, mode)?;
             }
             Ok(())
         }
@@ -303,17 +319,17 @@ pub fn bind_expr_pat(cx: &mut Context, ec: &mut ExecCtx, e: &Expr, value: JSValu
 
 // ——— shared helpers ———
 
-/// Property-key value for a member access.
+/// Property-key value for a member access (`obj.k`, `obj[e]`, `obj.#p`).
 pub fn member_key(cx: &mut Context, ec: &mut ExecCtx, prop: &MemberProp) -> JsResult<JSValue> {
     match prop {
         MemberProp::Ident(a) => Ok(JSValue::Str(a.0.clone())),
-        MemberProp::Expr(e) => eval_expr(cx, ec, e),
-        MemberProp::Private(a) => Ok(JSValue::Str(Rc::from(format!("#{a}").as_str()))),
+        MemberProp::Expr(e) => ev(cx, ec, e),
+        MemberProp::Private(a) => Ok(JSValue::Str(Rc::from(format!("#{}", a.as_str()).as_str()))),
     }
 }
 
 /// Dense element snapshot when `v` is a native Array.
-pub fn dense_elems(cx: &Context, v: JSValue) -> Option<Vec<JSValue>> {
+pub fn dense_elems(cx: &Context, v: &JSValue) -> Option<Vec<JSValue>> {
     let o = v.as_object()?;
     match cx.heap.get(o) {
         Some(ObjectData::Array { .. }) => Some(cx.array_elems(o)),
@@ -324,11 +340,4 @@ pub fn dense_elems(cx: &Context, v: JSValue) -> Option<Vec<JSValue>> {
 /// Rest array of `args[from..]`.
 pub fn rest_array(cx: &mut Context, args: &[JSValue], from: usize) -> JSValue {
     cx.new_array_of(args.get(from..).unwrap_or(&[]).to_vec())
-}
-
-/// Forwarder so this module's helpers can call the evaluator without making
-/// `eval_expr` a hard dependency at import time.
-#[inline]
-fn eval_expr(cx: &mut Context, ec: &mut ExecCtx, e: &Expr) -> JsResult<JSValue> {
-    crate::runtime::eval::eval_expr(cx, ec, e)
 }

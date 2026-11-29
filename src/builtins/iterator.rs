@@ -42,8 +42,10 @@ pub fn iterator_proto(cx: &Context) -> JSObject {
 /// `IteratorResult` step object `{done, value}` (ordinary, fresh per call).
 pub fn iterator_result(cx: &mut Context, done: bool, value: JSValue) -> JSValue {
     let o = cx.new_plain().as_object().unwrap();
-    cx.define_value(o, key(cx, "done"), JSValue::Bool(done), PropFlags::DEFAULT);
-    cx.define_value(o, key(cx, "value"), value, PropFlags::DEFAULT);
+    let kd = key(cx, "done");
+    let kv = key(cx, "value");
+    cx.define_value(o, kd, JSValue::Bool(done), PropFlags::DEFAULT);
+    cx.define_value(o, kv, value, PropFlags::DEFAULT);
     JSValue::Object(o)
 }
 
@@ -57,12 +59,13 @@ pub fn make_simple_array_iterator(cx: &mut Context, arr: JSValue) -> JSValue {
         proto: Some(cx.realm().iterator_proto),
         props: PropMap::new(),
     });
+    let k_next = key(cx, "next");
+    let sik = PropKey::symbol(cx.realm().wks.iterator.as_symbol().unwrap());
     cx.define_value(it, hkey("$arr"), arr, PropFlags::HIDDEN);
     cx.define_value(it, hkey("$idx"), JSValue::from(0.0), PropFlags::HIDDEN);
     let next = cx.new_native_fn("next", 0, simple_iter_next, JSValue::Undefined);
-    cx.define_value(it, key(cx, "next"), next, PropFlags::DEFAULT);
+    cx.define_value(it, k_next, next, PropFlags::DEFAULT);
     let selff = cx.new_native_fn("[Symbol.iterator]", 0, iter_self, JSValue::Undefined);
-    let sik = PropKey::symbol(cx.realm().wks.iterator.as_symbol().unwrap());
     cx.define_value(it, sik, selff, PropFlags::DEFAULT);
     JSValue::Object(it)
 }
@@ -107,7 +110,11 @@ fn simple_iter_next(
     };
     let len = match cx.heap.get(ao) {
         Some(ObjectData::Array { data, .. }) => data.length as f64,
-        _ => cx.to_number(cx.get(JSValue::Object(ao), JSValue::from("length"))?)?,
+        _ => {
+            let len_name = JSValue::from("length");
+            let len_v = cx.get(JSValue::Object(ao), len_name)?;
+            cx.to_number(len_v)?
+        }
     };
     if idx < 0.0 || idx >= len {
         return Ok(iterator_result(cx, true, JSValue::Undefined));

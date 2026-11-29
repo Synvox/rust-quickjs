@@ -446,8 +446,11 @@ mod tests {
         assert_eq!(sv(on(&mut cx, JSValue::number(255.0), "toString", &[JSValue::number(16.9)]).unwrap()), "ff", "fractional radix truncates");
         assert_eq!(sv(on(&mut cx, JSValue::NAN, "toString", &[JSValue::uint(16)]).unwrap()), "NaN");
         assert_eq!(sv(on(&mut cx, JSValue::number(f64::NEG_INFINITY), "toString", &[JSValue::uint(2)]).unwrap()), "-Infinity");
-        let badrecv = on(&mut cx, JSValue::from("1"), "toString", &[]);
-        assert!(matches!(badrecv, Err(JsError::Throw(_))), "string receiver throws");
+        // explicit Number.prototype receiver on an incompatible value throws
+        let np_v = JSValue::Object(cx.realm().number_proto);
+        let num_ts = p(&mut cx, np_v, "toString");
+        let badrecv = cx.call(num_ts, JSValue::from("1"), &[]);
+        assert!(matches!(badrecv, Err(JsError::Throw(_))), "Number.prototype.toString on string throws");
     }
 
     #[test]

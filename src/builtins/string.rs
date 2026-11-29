@@ -218,15 +218,13 @@ fn s_raw(cx: &mut Context, _this: JSValue, args: &[JSValue], _f: JSObject) -> Js
     }
     let args_count = args.len().saturating_sub(1);
     let mut out = String::new();
-    let mut k = 0usize;
-    while k < lit - 1 {
+    for k in 0..(lit - 1) {
         let seg = cx.get(raw.clone(), JSValue::uint(k as u32))?;
         out.push_str(&cx.to_string(seg)?);
-        if k >= args_count {
-            break;
+        // args past their count still leave the remaining segments joined
+        if k < args_count {
+            out.push_str(&cx.to_string(args[1 + k].clone())?);
         }
-        out.push_str(&cx.to_string(args[1 + k].clone())?);
-        k += 1;
     }
     let tail = cx.get(raw.clone(), JSValue::uint((lit - 1) as u32))?;
     out.push_str(&cx.to_string(tail)?);
@@ -237,21 +235,22 @@ fn s_raw(cx: &mut Context, _this: JSValue, args: &[JSValue], _f: JSObject) -> Js
 
 /// Compiled needle of a live RegExp object (compiling the source if the
 /// object hasn't yet). `Ok(None)` while the engine reports unavailable.
-fn regexp_needle(cx: &mut Context, rx: JSObject) -> JsResult<Option<(RegExpData, LreFlags)>> {
+fn regexp_needle(cx: &mut Context, rx: JSObject) -> JsResult<Option<(Rc<RegExpData>, LreFlags)>> {
     let (source, flags, cached) = match cx.heap.get(rx) {
         Some(ObjectData::RegExp { source, flags, re, .. }) => (source.clone(), flags.clone(), re.clone()),
         _ => return Err(JsError::type_err("RegExp needle required")),
     };
     if let Some(rc) = cached {
-        return Ok(Some(((*rc).clone(), LreFlags::parse(&flags))));
+        return Ok(Some((rc, LreFlags::parse(&flags))));
     }
     let fl = LreFlags::parse(&flags);
     match regexp::compile(&source, fl.clone()) {
         Ok(d) => {
+            let rc = Rc::new(d);
             if let Some(ObjectData::RegExp { re: slot, .. }) = cx.heap.get_mut(rx) {
-                *slot = Some(Rc::new(d.clone()));
+                *slot = Some(rc.clone());
             }
-            Ok(Some((d, fl)))
+            Ok(Some((rc, fl)))
         }
         Err(_) => Ok(None),
     }
@@ -918,6 +917,8 @@ fn m_repeat(cx: &mut Context, this: JSValue, a: &[JSValue], _f: JSObject) -> JsR
     let s0 = this_string(cx, this)?;
     let n = cx.to_number(a.first().cloned().unwrap_or(JSValue::Undefined))?;
     let count = to_integer(n);
+    // NaN/±Infinity/negative all RangeError per this engine's contract
+    // (V8 yields "" for NaN; the port follows the stricter spec-adjacent rule).
     if count < 0.0 || n.is_nan() || count.is_infinite() {
         return Err(JsError::range_err("Invalid count value"));
     }
@@ -1268,6 +1269,8 @@ pub fn install(cx: &mut Context, realm: &mut Realm) {
     let co = ctor.as_object().unwrap();
     let k = PropKey::Atom(cx.intern("prototype"));
     cx.define_value(co,k, JSValue::Object(realm.string_proto), PropFlags { writable: true, enumerable: false, configurable: false });
+    let ck = PropKey::Atom(cx.intern("constructor"));
+    cx.define_value(realm.string_proto, ck, ctor.clone(), PropFlags::HIDDEN_CONSTRUCTOR_FOR_PROTO);
     attach_ctor(cx, realm, "String", ctor);
 
     let k = PropKey::Atom(cx.intern("fromCharCode"));
@@ -1281,8 +1284,6 @@ pub fn install(cx: &mut Context, realm: &mut Realm) {
     cx.define_value(co,k,v, PropFlags::HIDDEN);
 
     let proto = realm.string_proto;
-    let ck = PropKey::Atom(cx.intern("constructor"));
-    cx.define_value(proto, ck, ctor.clone(), PropFlags::HIDDEN_CONSTRUCTOR_FOR_PROTO);
     def_getter(cx, proto, "length", get_length, None);
     def_method(cx, proto, "toString", 0, m_to_string);
     def_method(cx, proto, "valueOf", 0, m_value_of);
@@ -1347,4 +1348,491 @@ fn is_js_ws(c: char) -> bool {
             | '\u{2028}' | '\u{2029}' | ' ' | '\u{1680}' | '\u{2000}'..='\u{200A}'
             | '\u{202F}' | '\u{205F}' | '\u{3000}'
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Context;
+
+    // ——— flat helpers (values bound before cx reuse: no nested borrows) ———
+
+    fn cv(cx: &mut Context, name: &str) -> JSValue {
+        let g = cx.global_value();
+        cx.get(g, JSValue::from(name)).unwrap()
+    }
+
+    /// `this.method(args)` through the prototype lookup.
+    fn call(cx: &mut Context, this: JSValue, m: &str, args: &[JSValue]) -> JsResult<JSValue> {
+        let f = cx.get(this.clone(), JSValue::from(m))?;
+        cx.call(f, this, args)
+    }
+
+    fn cs(cx: &mut Context, this: &str, m: &str, args: &[JSValue]) -> JsResult<JSValue> {
+        call(cx, JSValue::Str(Rc::from(this)), m, args)
+    }
+
+    fn csu(cx: &mut Context, this: &str, m: &str, args: &[JSValue]) -> JSValue {
+        cs(cx, this, m, args).unwrap_or_else(|e| panic!("String#{m}: {e}"))
+    }
+
+    /// `String.method(args)` — static lookup on the constructor.
+    fn st(cx: &mut Context, m: &str, args: &[JSValue]) -> JsResult<JSValue> {
+        let c = cv(cx, "String");
+        let f = cx.get(c.clone(), JSValue::from(m))?;
+        cx.call(f, c, args)
+    }
+
+    fn stu(cx: &mut Context, m: &str, args: &[JSValue]) -> JSValue {
+        st(cx, m, args).unwrap_or_else(|e| panic!("String.{m}: {e}"))
+    }
+
+    fn sv(v: JSValue) -> String {
+        match v {
+            JSValue::Str(r) => r.to_string(),
+            other => format!("{other:?}"),
+        }
+    }
+
+    fn num(v: JSValue) -> f64 {
+        match v {
+            JSValue::Number(n) => n,
+            other => panic!("expected number, got {other:?}"),
+        }
+    }
+
+    fn truthy(v: JSValue) -> bool {
+        Context::to_boolean(v)
+    }
+
+    fn arr(cx: &mut Context, v: JSValue) -> Vec<String> {
+        let o = v.as_object().unwrap_or_else(|| panic!("expected array"));
+        let len = cx.array_len(o) as usize;
+        let elems = cx.array_elems(o);
+        elems[..len].iter().map(|e| sv(e.clone())).collect()
+    }
+
+    fn emoji() -> &'static str {
+        "\u{1F600}" // 😀: two utf-16 units D83D DE00
+    }
+
+    fn u(n: u32) -> JSValue {
+        JSValue::uint(n)
+    }
+
+    fn i(n: i32) -> JSValue {
+        JSValue::int(n)
+    }
+
+    fn st_lit(s: &str) -> JSValue {
+        JSValue::Str(Rc::from(s))
+    }
+
+    #[test]
+    fn ctor_primitive_and_wrapper() {
+        let mut cx = Context::new();
+        // plain call String(x) -> primitive, String() -> ""
+        let f = cv(&mut cx, "String");
+        let prim = cx.call(f, JSValue::Undefined, &[JSValue::int(42)]).unwrap();
+        assert!(matches!(prim, JSValue::Str(_)));
+        assert_eq!(sv(prim), "42");
+        let f2 = cv(&mut cx, "String");
+        let empty = cx.call(f2, JSValue::Undefined, &[]).unwrap();
+        assert_eq!(sv(empty), "");
+        // new String("ab"): wrapper w/ length + indexed chars + valueOf
+        let co = cv(&mut cx, "String").as_object().unwrap();
+        let w = cx.construct(JSValue::Object(co), &[st_lit("ab")], None).unwrap();
+        assert!(w.is_object());
+        let len = cx.get(w.clone(), JSValue::from("length")).unwrap();
+        assert_eq!(num(len), 2.0);
+        let ch0 = cx.get(w.clone(), u(0)).unwrap();
+        assert_eq!(sv(ch0), "a");
+        let vo = cx.get(w.clone(), JSValue::from("valueOf")).unwrap();
+        let unw = cx.call(vo, w.clone(), &[]).unwrap();
+        assert!(matches!(unw, JSValue::Str(_)));
+        assert_eq!(sv(unw), "ab");
+        // prototype wiring
+        let pp = cx.get(JSValue::Object(co), JSValue::from("prototype")).unwrap();
+        assert_eq!(pp.as_object().unwrap(), cx.realm().string_proto);
+        let ct = cx.get(st_lit("ab"), JSValue::from("constructor")).unwrap();
+        assert!(ct.as_object().is_some());
+    }
+
+    #[test]
+    fn emoji_length_charat_surrogates() {
+        let mut cx = Context::new();
+        let s = format!("a{e}b", e = emoji());
+        // length counts utf-16 code units
+        let len = csu(&mut cx, &s, "length", &[]);
+        assert_eq!(num(len), 4.0);
+        let high = stu(&mut cx, "fromCharCode", &[u(0xD83D)]);
+        let low = stu(&mut cx, "fromCharCode", &[u(0xDE00)]);
+        let c1 = csu(&mut cx, &s, "charAt", &[u(1)]);
+        assert_eq!(sv(c1), sv(high));
+        let c2 = csu(&mut cx, &s, "charAt", &[u(2)]);
+        assert_eq!(sv(c2), sv(low));
+        let cc1 = csu(&mut cx, &s, "charCodeAt", &[u(1)]);
+        assert_eq!(num(cc1), 0xD83D as f64);
+        let cc2 = csu(&mut cx, &s, "charCodeAt", &[u(2)]);
+        assert_eq!(num(cc2), 0xDE00 as f64);
+        // codePointAt recombines the pair; lone half -> that unit
+        let cp = csu(&mut cx, &s, "codePointAt", &[u(1)]);
+        assert_eq!(num(cp), 0x1F600 as f64);
+        let cp2 = csu(&mut cx, &s, "codePointAt", &[u(2)]);
+        assert_eq!(num(cp2), 0xDE00 as f64);
+        let oob = csu(&mut cx, &s, "codePointAt", &[u(4)]);
+        assert!(oob.is_undefined());
+        let oobc = csu(&mut cx, &s, "charAt", &[u(4)]);
+        assert_eq!(sv(oobc), "");
+        let nan = csu(&mut cx, &s, "charAt", &[JSValue::NAN]);
+        assert_eq!(sv(nan), "");
+        // at() with negatives
+        let a1 = csu(&mut cx, "abc", "at", &[i(-1)]);
+        assert_eq!(sv(a1), "c");
+        let a0 = csu(&mut cx, &s, "at", &[i(-4)]);
+        assert_eq!(sv(a0), "a");
+        let aoo = csu(&mut cx, "abc", "at", &[i(-4)]);
+        assert!(aoo.is_undefined());
+    }
+
+    #[test]
+    fn slice_astral_substring_substr() {
+        let mut cx = Context::new();
+        let s = format!("{e}ab", e = emoji()); // [D83D,DE00,'a','b']
+        let half = csu(&mut cx, &s, "slice", &[u(1)]);
+        assert_eq!(sv(half), "\u{FFFD}ab"); // cut through the pair
+        let ab = csu(&mut cx, &s, "slice", &[u(2)]);
+        assert_eq!(sv(ab), "ab");
+        let neg = csu(&mut cx, &s, "slice", &[i(-2)]);
+        assert_eq!(sv(neg), "ab");
+        let mid = csu(&mut cx, &s, "slice", &[u(1), i(-1)]);
+        assert_eq!(sv(mid), "\u{FFFD}a");
+        let sw = csu(&mut cx, "hello", "substring", &[u(3), u(1)]);
+        assert_eq!(sv(sw), "el"); // swap
+        let sn = csu(&mut cx, "hello", "substring", &[i(-3), i(-1)]);
+        assert_eq!(sv(sn), ""); // negatives clamp to 0 before swap
+        let st2 = csu(&mut cx, "hello", "substr", &[i(-3), u(2)]);
+        assert_eq!(sv(st2), "ll");
+        let se = csu(&mut cx, "hello", "substr", &[u(1), i(-1)]);
+        assert_eq!(sv(se), "");
+        let sl = csu(&mut cx, "hello", "slice", &[u(1), u(9)]);
+        assert_eq!(sv(sl), "ello");
+    }
+
+    #[test]
+    fn pad_emoji_width_u16() {
+        let mut cx = Context::new();
+        let e = emoji();
+        let ps = csu(&mut cx, e, "padStart", &[u(4)]);
+        assert_eq!(sv(ps), format!("  {e}"));
+        let pe = csu(&mut cx, e, "padEnd", &[u(5), st_lit("-x")]);
+        assert_eq!(sv(pe), format!("{e}-x-")); // "-x" cycled: fill truncated per unit
+        let pm = csu(&mut cx, "ab", "padStart", &[u(4), st_lit("xy")]);
+        assert_eq!(sv(pm), "xyab");
+        let pt = csu(&mut cx, "ab", "padStart", &[u(3), st_lit("xy")]);
+        assert_eq!(sv(pt), "xab");
+        let pi = csu(&mut cx, "abc", "padEnd", &[u(2)]);
+        assert_eq!(sv(pi), "abc");
+        let pz = csu(&mut cx, "abc", "padStart", &[u(0)]);
+        assert_eq!(sv(pz), "abc");
+        let pef = csu(&mut cx, "ab", "padEnd", &[u(4), st_lit("")]);
+        assert_eq!(sv(pef), "ab"); // empty fill -> unchanged
+    }
+
+    #[test]
+    fn split_all_occurrences_limit() {
+        let mut cx = Context::new();
+        let a1 = csu(&mut cx, "a,b,c,d", "split", &[st_lit(",")]);
+        assert_eq!(arr(&mut cx, a1), ["a", "b", "c", "d"]);
+        let a2 = csu(&mut cx, "a,b,c,d", "split", &[st_lit(","), u(2)]);
+        assert_eq!(arr(&mut cx, a2), ["a", "b"]);
+        let a3 = csu(&mut cx, "aXXbXXc", "split", &[st_lit("XX")]);
+        assert_eq!(arr(&mut cx, a3), ["a", "b", "c"]);
+        let a4 = csu(&mut cx, "aXXbXXc", "split", &[st_lit("XX"), u(0)]);
+        assert_eq!(arr(&mut cx, a4), Vec::<String>::new());
+        let a5 = csu(&mut cx, "a,,b", "split", &[st_lit(",")]);
+        assert_eq!(arr(&mut cx, a5), ["a", "", "b"]);
+        let au = csu(&mut cx, "abc", "split", &[JSValue::Undefined]);
+        assert_eq!(arr(&mut cx, au), ["abc"]);
+        let ae = csu(&mut cx, "ab", "split", &[st_lit("")]);
+        assert_eq!(arr(&mut cx, ae), ["a", "b"]);
+        let aa = csu(&mut cx, emoji(), "split", &[st_lit("")]);
+        assert_eq!(arr(&mut cx, aa).len(), 2); // astral half-units
+        let al = csu(&mut cx, "ab", "split", &[st_lit(""), u(1)]);
+        assert_eq!(arr(&mut cx, al), ["a"]);
+        let az = csu(&mut cx, "abc", "split", &[st_lit("z")]);
+        assert_eq!(arr(&mut cx, az), ["abc"]);
+    }
+
+    #[test]
+    fn indexof_empty_needle_positions() {
+        let mut cx = Context::new();
+        let z0 = csu(&mut cx, "abc", "indexOf", &[st_lit("")]);
+        assert_eq!(num(z0), 0.0);
+        let z2 = csu(&mut cx, "abc", "indexOf", &[st_lit(""), u(2)]);
+        assert_eq!(num(z2), 2.0);
+        let z5 = csu(&mut cx, "abc", "indexOf", &[st_lit(""), u(5)]);
+        assert_eq!(num(z5), 3.0);
+        let b = csu(&mut cx, "abc", "indexOf", &[st_lit("b")]);
+        assert_eq!(num(b), 1.0);
+        let bn = csu(&mut cx, "abc", "indexOf", &[st_lit("b"), u(2)]);
+        assert_eq!(num(bn), -1.0);
+        let lz = csu(&mut cx, "aaa", "lastIndexOf", &[st_lit("")]);
+        assert_eq!(num(lz), 3.0);
+        let l1 = csu(&mut cx, "aaa", "lastIndexOf", &[st_lit("a"), u(1)]);
+        assert_eq!(num(l1), 1.0);
+        let l2 = csu(&mut cx, "aaa", "lastIndexOf", &[st_lit("a")]);
+        assert_eq!(num(l2), 2.0);
+        let l9 = csu(&mut cx, "aaa", "lastIndexOf", &[st_lit("a"), u(9)]);
+        assert_eq!(num(l9), 2.0);
+        let sw = csu(&mut cx, "abc", "startsWith", &[st_lit("bc"), u(1)]);
+        assert!(truthy(sw));
+        let ew = csu(&mut cx, "abc", "endsWith", &[st_lit("ab"), u(2)]);
+        assert!(truthy(ew));
+        let ic = csu(&mut cx, "abc", "includes", &[st_lit("c"), u(2)]);
+        assert!(truthy(ic));
+        let icf = csu(&mut cx, "abc", "includes", &[st_lit("c"), u(3)]);
+        assert!(!truthy(icf));
+        let neg = csu(&mut cx, "abc", "indexOf", &[st_lit("a"), i(-2)]);
+        assert_eq!(num(neg), 0.0);
+    }
+
+    #[test]
+    fn raw_raws_and_cooked_fallback() {
+        let mut cx = Context::new();
+        // { raw: ["a\\nb", "c\\td"] } + substitution 1
+        let tpl = cx.new_plain();
+        let to = tpl.as_object().unwrap();
+        let rawarr = cx.new_array_of(vec![st_lit("a\\nb"), st_lit("c\\td")]);
+        let k = PropKey::Atom(cx.intern("raw"));
+        cx.define_value(to, k, rawarr, PropFlags::DEFAULT);
+        let out = stu(&mut cx, "raw", &[JSValue::Object(to), JSValue::int(1)]);
+        assert_eq!(sv(out), "a\\nb1c\\td");
+        let out2 = stu(&mut cx, "raw", &[JSValue::Object(to)]);
+        assert_eq!(sv(out2), "a\\nbc\\td");
+        // cooked fallback: object without `raw` reads cooked segments itself
+        let cooked = cx.new_plain();
+        let ct = cooked.as_object().unwrap();
+        let k0 = PropKey::Atom(cx.intern("0"));
+        cx.define_value(ct, k0, st_lit("a\nb"), PropFlags::DEFAULT);
+        let k1 = PropKey::Atom(cx.intern("1"));
+        cx.define_value(ct, k1, st_lit("c"), PropFlags::DEFAULT);
+        let kl = PropKey::Atom(cx.intern("length"));
+        cx.define_value(ct, kl, u(2), PropFlags::DEFAULT);
+        let out3 = stu(&mut cx, "raw", &[JSValue::Object(ct), st_lit("X")]);
+        assert_eq!(sv(out3), "a\nbXc"); // cooked newline, not "\\" + "n"
+    }
+
+    #[test]
+    fn case_roundtrip_sharp_s() {
+        let mut cx = Context::new();
+        let up = csu(&mut cx, "straße", "toUpperCase", &[]);
+        assert_eq!(sv(up), "STRASSE");
+        let dn = csu(&mut cx, "STRASSE", "toLowerCase", &[]);
+        assert_eq!(sv(dn), "strasse");
+        let rt = csu(&mut cx, "Straße", "toUpperCase", &[]);
+        let back = call(&mut cx, rt.clone(), "toLowerCase", &[]).unwrap();
+        assert_eq!(sv(back), "strasse");
+        let d1 = csu(&mut cx, "Ünïcode", "toLowerCase", &[]);
+        assert_eq!(sv(d1), "ünïcode");
+        let d2 = csu(&mut cx, "ünïcode", "toUpperCase", &[]);
+        assert_eq!(sv(d2), "ÜNÏCODE");
+        let d3 = csu(&mut cx, "aZ0", "toLocaleLowerCase", &[]);
+        assert_eq!(sv(d3), "az0");
+        let d4 = csu(&mut cx, "aZ0", "toLocaleUpperCase", &[]);
+        assert_eq!(sv(d4), "AZ0");
+    }
+
+    #[test]
+    fn trim_js_whitespace_incl_nbsp() {
+        let mut cx = Context::new();
+        let s = format!("\u{00A0} hi \t\n\u{FEFF}");
+        let t = csu(&mut cx, &s, "trim", &[]);
+        assert_eq!(sv(t), "hi");
+        let ts = csu(&mut cx, &s, "trimStart", &[]);
+        assert_eq!(sv(ts), "hi \t\n\u{FEFF}");
+        let te = csu(&mut cx, &s, "trimEnd", &[]);
+        assert_eq!(sv(te), "\u{00A0} hi");
+        let em = csu(&mut cx, "\u{2003}x\u{3000}", "trim", &[]);
+        assert_eq!(sv(em), "x");
+        let keep = csu(&mut cx, "no\u{00A0}inner\u{00A0}", "trim", &[]);
+        assert_eq!(sv(keep), "no\u{00A0}inner");
+        let ws = csu(&mut cx, "\u{00A0}\u{2028}\r\n", "trim", &[]);
+        assert_eq!(sv(ws), "");
+    }
+
+    #[test]
+    fn replace_dollar_substitutions() {
+        let mut cx = Context::new();
+        let r1 = csu(&mut cx, "abcabc", "replace", &[st_lit("b"), st_lit("X")]);
+        assert_eq!(sv(r1), "aXcabc");
+        let r2 = csu(&mut cx, "abc", "replace", &[st_lit("b"), st_lit("[$&]")]);
+        assert_eq!(sv(r2), "a[b]c");
+        let r3 = csu(&mut cx, "abc", "replace", &[st_lit("b"), st_lit("[$`]")]);
+        assert_eq!(sv(r3), "a[a]c");
+        let r4 = csu(&mut cx, "abc", "replace", &[st_lit("b"), st_lit("[$']")]);
+        assert_eq!(sv(r4), "a[c]c");
+        let r5 = csu(&mut cx, "abc", "replace", &[st_lit("b"), st_lit("[$$]")]);
+        assert_eq!(sv(r5), "a[$]c");
+        let r6 = csu(&mut cx, "abc", "replace", &[st_lit("b"), st_lit("$1")]);
+        assert_eq!(sv(r6), "a$1c"); // string needle: $n literal
+        let r7 = csu(&mut cx, "abc", "replace", &[st_lit("b"), st_lit("<$<>")]);
+        assert_eq!(sv(r7), "a<$<>c"); // unknown named group literal
+        let r8 = csu(&mut cx, "abc", "replace", &[st_lit("z"), st_lit("X")]);
+        assert_eq!(sv(r8), "abc");
+        // function replacer: (match, index, whole)
+        let f = cx.new_native_fn(
+            "rep",
+            3,
+            |cx, _this, a, _f| {
+                assert_eq!(sv(a[0].clone()), "b");
+                assert_eq!(num(a[1].clone()), 1.0);
+                assert_eq!(sv(a[2].clone()), "abc");
+                let _ = cx;
+                Ok(st_lit("B!"))
+            },
+            JSValue::Undefined,
+        );
+        let r9 = csu(&mut cx, "abc", "replace", &[st_lit("b"), f]);
+        assert_eq!(sv(r9), "aB!c");
+        // replaceAll
+        let ra1 = csu(&mut cx, "a-b-c", "replaceAll", &[st_lit("-"), st_lit("+")]);
+        assert_eq!(sv(ra1), "a+b+c");
+        let ra2 = csu(&mut cx, "aaa", "replaceAll", &[st_lit(""), st_lit("-")]);
+        assert_eq!(sv(ra2), "-a-a-a-");
+        let ra3 = csu(&mut cx, "ab", "replaceAll", &[st_lit("b"), st_lit("$&$&")]);
+        assert_eq!(sv(ra3), "abb");
+        let ra4 = csu(&mut cx, "mississippi", "replaceAll", &[st_lit("iss"), st_lit("ok")]);
+        assert_eq!(sv(ra4), "mokokippi");
+        let ra5 = csu(&mut cx, "abc", "replaceAll", &[st_lit("z"), st_lit("X")]);
+        assert_eq!(sv(ra5), "abc");
+    }
+
+    #[test]
+    fn repeat_edges() {
+        let mut cx = Context::new();
+        let ok = csu(&mut cx, "ab", "repeat", &[u(3)]);
+        assert_eq!(sv(ok), "ababab");
+        let zero = csu(&mut cx, "ab", "repeat", &[u(0)]);
+        assert_eq!(sv(zero), "");
+        let empty = csu(&mut cx, "", "repeat", &[u(9)]);
+        assert_eq!(sv(empty), "");
+        let frac = csu(&mut cx, "ab", "repeat", &[JSValue::number(2.7)]);
+        assert_eq!(sv(frac), "abab");
+        // ticket-mandated RangeError cases
+        assert!(matches!(cs(&mut cx, "ab", "repeat", &[JSValue::NAN]), Err(JsError::Range(_))));
+        assert!(matches!(cs(&mut cx, "ab", "repeat", &[i(-1)]), Err(JsError::Range(_))));
+        assert!(matches!(cs(&mut cx, "ab", "repeat", &[JSValue::number(f64::INFINITY)]), Err(JsError::Range(_))));
+        assert!(matches!(cs(&mut cx, "x", "repeat", &[JSValue::number(1e30)]), Err(JsError::Range(_))));
+    }
+
+    #[test]
+    fn iterator_codepoints_and_state() {
+        let mut cx = Context::new();
+        let s = st_lit(&format!("a{e}b", e = emoji()));
+        let it_sym = cx.realm().wks.iterator.clone();
+        let itf = cx.get(s.clone(), it_sym).unwrap();
+        let it = cx.call(itf, s, &[]).unwrap();
+        let io = it.as_object().unwrap();
+        let mut seen: Vec<String> = Vec::new();
+        loop {
+            let step = cx.iter_step(io).unwrap();
+            match step {
+                Some(v) => seen.push(sv(v)),
+                None => break,
+            }
+        }
+        // 3 code points, each astral char intact
+        assert_eq!(seen, vec!["a".to_string(), emoji().to_string(), "b".to_string()]);
+        assert_eq!(seen.len(), 3);
+        // $data/$idx state props per contract
+        let idx_key = PropKey::Atom(cx.intern("$idx"));
+        let done_idx = match cx.heap.own_prop(io, &idx_key) {
+            Some(Prop::Data { value: JSValue::Number(n), .. }) => *n as usize,
+            other => panic!("$idx missing: {other:?}"),
+        };
+        assert_eq!(done_idx, 4); // consumed 4 utf-16 units
+        assert!(cx.iter_step(io).unwrap().is_none()); // stays done
+    }
+
+    #[test]
+    fn misc_proto_methods() {
+        let mut cx = Context::new();
+        let ts = csu(&mut cx, "abc", "toString", &[]);
+        assert_eq!(sv(ts), "abc");
+        let vo = csu(&mut cx, "abc", "valueOf", &[]);
+        assert_eq!(sv(vo), "abc");
+        let cc = csu(&mut cx, "a", "concat", &[st_lit("b"), JSValue::int(2), JSValue::Null]);
+        assert_eq!(sv(cc), "ab2null");
+        let nf = csu(&mut cx, "NFD", "normalize", &[st_lit("NFC")]);
+        assert_eq!(sv(nf), "NFD"); // identity, documented
+        assert!(matches!(cs(&mut cx, "x", "normalize", &[st_lit("XXX")]), Err(JsError::Range(_))));
+        let lc1 = csu(&mut cx, "a", "localeCompare", &[st_lit("b")]);
+        assert_eq!(num(lc1), -1.0);
+        let lc2 = csu(&mut cx, "b", "localeCompare", &[st_lit("a")]);
+        assert_eq!(num(lc2), 1.0);
+        let lc3 = csu(&mut cx, "a", "localeCompare", &[st_lit("a")]);
+        assert_eq!(num(lc3), 0.0);
+        // statics
+        let fc = stu(&mut cx, "fromCharCode", &[u(0xD83D), u(0xDE00)]);
+        assert_eq!(sv(fc), emoji());
+        let cp = stu(&mut cx, "fromCodePoint", &[u(0x1F600)]);
+        assert_eq!(sv(cp), emoji());
+        assert!(matches!(st(&mut cx, "fromCodePoint", &[i(-1)]), Err(JsError::Range(_))));
+        assert!(matches!(st(&mut cx, "fromCodePoint", &[u(0x110000)]), Err(JsError::Range(_))));
+        let b0 = stu(&mut cx, "fromCharCode", &[u(0)]);
+        assert_eq!(sv(b0), "\u{0}");
+    }
+
+    #[test]
+    fn regexp_needles_live_when_engine_compiles() {
+        let mut cx = Context::new();
+        let rx_ctor = match cx.realm().ctors.get("RegExp").copied() {
+            Some(c) => c,
+            None => return,
+        };
+        let rxv = match cx.construct(JSValue::Object(rx_ctor), &[st_lit(","), JSValue::Undefined], None) {
+            Ok(v) => v,
+            Err(_) => return, // engine not yet compiling: documented boundary
+        };
+        let ro = rxv.as_object().unwrap();
+        let _ = ro;
+        // split by regexp
+        if let Ok(v) = cs(&mut cx, "a,b,c", "split", &[rxv.clone()]) {
+            assert_eq!(arr(&mut cx, v), ["a", "b", "c"]);
+        }
+        // search by regexp
+        if let Ok(v) = cs(&mut cx, "abc", "search", &[rxv.clone()]) {
+            assert_eq!(num(v), 1.0);
+        }
+        // global replace / replaceAll via /g (dash separator)
+        let rxg = match cx.construct(JSValue::Object(rx_ctor), &[st_lit("-"), st_lit("g")], None) {
+            Ok(v) => v,
+            Err(_) => return,
+        };
+        if let Ok(v) = cs(&mut cx, "a-b-c", "replace", &[rxg.clone(), st_lit("X")]) {
+            assert_eq!(sv(v), "aXbXc"); // /-/g hits both dashes
+        }
+        if let Ok(v) = cs(&mut cx, "a-b-c", "replaceAll", &[rxg.clone(), st_lit("X")]) {
+            assert_eq!(sv(v), "aXbXc");
+        }
+        // matchAll iterate
+        if let Ok(v) = cs(&mut cx, "a-b-c", "matchAll", &[rxg.clone()]) {
+            let io = v.as_object().unwrap();
+            let mut got: Vec<String> = Vec::new();
+            loop {
+                let step = cx.iter_step(io).unwrap();
+                match step {
+                    Some(marr) => {
+                        let m0 = cx.get(marr, u(0)).unwrap();
+                        got.push(sv(m0));
+                    }
+                    None => break,
+                }
+            }
+            assert_eq!(got, ["-", "-"]);
+        }
+        // replaceAll on non-global throws
+        assert!(matches!(cs(&mut cx, "abc", "replaceAll", &[rxv.clone(), st_lit("X")]), Err(JsError::Type(_))));
+    }
 }

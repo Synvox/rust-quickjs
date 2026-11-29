@@ -3,55 +3,62 @@
 //! Control flow travels as `Err(JsError::Flow(..))`; every boundary that can
 //! absorb it (loops, `switch`, `try`, function entry) catches and interprets
 //! it. Typed engine errors (`Type`/`Range`/`Reference`/`Syntax`) are upgraded
-//! to real Error objects at the points where JS can observe them (`catch`,
-//! and the `eval_program` boundary).
+//! to real Error objects where JS can observe them (`catch`, script top).
 //!
-//! Labels follow the ES shape: a `Labeled` statement owns its label and is
-//! the only place that consumes a labeled `break`; loops absorb *unlabeled*
-//! `break`/`continue` and pass labeled flows outward, so `break outer` skips
-//! every loop beneath `outer` naturally.
+//! Labels: `Labeled` owns its label. When its body is a loop the label is
+//! pushed so the loop pops it as *its own* (`loop_child` + `absorb_loop`) and
+//! absorbs matching break/continue there; for a non-loop body the label is not
+//! pushed, so `break outer` inside a nested loop bubbles past that loop and
+//! lands back on the `Labeled` statement.
 //!
 //! Documented gaps (pragmatic subset):
 //! * generators / `await` / `for await` raise `TypeError` (no resumable frames).
-//! * `FnBody` carries no strictness flag → function-level `"use strict"` falls
-//!   back to `Context::strict`.
-//! * `arguments` is a dense array, not the mapped arguments exotic.
-//! * instance fields run *before* an explicit constructor body, not after the
-//!   `super()` call inside it.
-//! * `super(...)` against a *native* base constructs and copies own props
-//!   onto `this` (JS bases call through normally).
-//! * private names are instance props keyed `Atom("#name")`; `#x in obj` and
-//!   brand checks are not implemented.
-//! * `import()` evaluates the target script sloppy against the global object
-//!   and returns a namespace snapshot (no live bindings, no module graph).
+//! * `FnBody` carries no strictness flag → function strictness follows
+//!   `Context::strict`; no per-function `"use strict"` detection.
+//! * `const` has no true TDZ: frozen `Environment::define` refuses to
+//!   overwrite a `Const` slot, so consts bind at their declarator site
+//!   (`let` does get a TDZ placeholder).
+//! * `arguments` is a dense array copy, not the mapped arguments exotic object.
+//! * instance fields initialize before an explicit constructor body rather
+//!   than immediately after its `super()` call.
+//! * `super(...)` against a *native* base constructs it, then copies its own
+//!   properties onto `this` (property-forwarding approximation).
+//! * private names are hidden instance properties keyed `Atom("#name")`;
+//!   `#x in obj` brand checks are not implemented.
+//! * loop enumeration heads carry no `VarKind` in the AST; an unbound head
+//!   name is treated as a fresh `let` with per-iteration copies.
+//! * dynamic `import()` runs the target script against the realm and returns
+//!   a flat namespace snapshot (no module graph / live bindings).
 
 use crate::ast::{
     ArrayItem, AssignOp, AssignTarget, BinaryOp, Block, CallArg, CatchClause, ClassDecl,
-    ClassElementKind, Expr, ExportDecl, ForInit, ForStmt, LogicalOp, MemberProp, ObjectProp,
-    ObjectPropKind, ParamPattern, Pattern, PropKey, Stmt, SwitchCase, UnaryOp, VarKind,
-    VarDeclarator,
+    ClassElement, ClassElementKind, Expr, ExportDecl, ForInit, ForStmt, FormalParam, LogicalOp,
+    MemberProp, ObjectProp, ObjectPropKind, ParamPattern, Pattern, PropKey, Stmt, SwitchCase,
+    UnaryOp, VarKind, VarDeclarator,
 };
 use crate::context::Context;
 use crate::error::{JsError, JsResult};
 use crate::object::{
-    FnBody, ObjectData, Prop, PropFlags, PropKey as HeapKey, PropMap, Shape, ObjKind, JSObject,
+    FnBody, FnFlavor, ObjectData, Prop, PropFlags, PropKey as HeapKey, Shape, ObjKind, JSObject,
 };
 use crate::runtime::destructure::{
-    bind_pattern, dense_elems, leftover, member_key, obj_key_value, rest_array, var_scope,
-    BindMode,
+    bind_pattern, member_key, obj_key_value, rest_array, var_scope, BindMode,
 };
-use crate::runtime::{hoist_var_scope, make_function, Environment, ExecCtx, Flow, SlotKind, VarSlot};
+use crate::runtime::{
+    hoist_var_scope, make_function, Environment, ExecCtx, Flow, PreferredType, SlotKind, VarSlot,
+};
 use crate::value::{Atom, JSValue};
 use std::cell::Cell;
 use std::rc::Rc;
 
-/// Short-circuit latch for optional chains: set when an optional member /
-/// call bails on a nullish base, consumed by the next link of the chain or
-/// cleared at the next statement boundary.
+// ——— optional-chain latch & new.target staging ———
+
 thread_local! {
+    /// Set when an optional link bails on a nullish base; consumed by the
+    /// next link of the same chain, cleared at statement boundaries.
     static CHAIN_BAIL: Cell<bool> = const { Cell::new(false) };
-    /// `new.target` handed to the ctor body being entered, paired with the
-    /// function object it belongs to.
+    /// `new.target` staged for a JS constructor about to run, tagged with the
+    /// function object it belongs to (native ctors never pop it themselves).
     static NEW_TARGETS: std::cell::RefCell<Vec<(JSObject, JSValue)>> =
         const { std::cell::RefCell::new(Vec::new()) };
 }
@@ -71,18 +78,45 @@ fn clear_bail() {
     CHAIN_BAIL.with(|c| c.set(false));
 }
 
+#[inline]
+fn stage_new_target(func: JSObject, nt: JSValue) {
+    NEW_TARGETS.with(|s| s.borrow_mut().push((func, nt)));
+}
+
+#[inline]
+fn take_new_target(func: JSObject) -> JSValue {
+    NEW_TARGETS.with(|s| {
+        let mut v = s.borrow_mut();
+        match v.last() {
+            Some((f, _)) if *f == func => v.pop().map(|(_, nt)| nt).unwrap_or(JSValue::Undefined),
+            _ => JSValue::Undefined,
+        }
+    })
+}
+
+#[inline]
+fn unstage_new_target(func: JSObject) {
+    NEW_TARGETS.with(|s| {
+        let mut v = s.borrow_mut();
+        if v.last().map(|(f, _)| *f == func).unwrap_or(false) {
+            v.pop();
+        }
+    });
+}
+
 // ——— statements ———
 
+/// Evaluate one statement; its completion value.
 pub fn eval_stmt(cx: &mut Context, ec: &mut ExecCtx, st: &Stmt) -> JsResult<JSValue> {
     clear_bail();
     match st {
-        Stmt::Expr { expr, .. } => {
-            eval_expr(cx, ec, expr)?;
-            Ok(JSValue::Undefined)
-        }
+        Stmt::Expr { expr, .. } => eval_expr(cx, ec, expr),
         Stmt::Block(b) => eval_block(cx, ec, b),
         Stmt::Empty(_) | Stmt::Debugger(_) => Ok(JSValue::Undefined),
-        Stmt::Var { decls, kind, .. } => eval_var(cx, ec, decls, *kind),
+        Stmt::Var { decls, kind, .. } => {
+            eval_var(cx, ec, decls, *kind)?;
+            Ok(JSValue::Undefined)
+        }
         Stmt::If { cond, then, els, .. } => {
             if Context::to_boolean(eval_expr(cx, ec, cond)?) {
                 eval_stmt(cx, ec, then)
@@ -93,16 +127,17 @@ pub fn eval_stmt(cx: &mut Context, ec: &mut ExecCtx, st: &Stmt) -> JsResult<JSVa
             }
         }
         Stmt::While { cond, body, .. } => {
-            let mut child = loop_child(ec);
+            let (mut child, mine) = loop_child(ec);
             loop {
                 if !Context::to_boolean(eval_expr(cx, &mut child, cond)?) {
                     break;
                 }
                 match eval_stmt(cx, &mut child, body) {
                     Ok(_) => {}
-                    Err(JsError::Flow(f)) => match absorb_loop(&child, f)? {
+                    Err(JsError::Flow(f)) => match absorb_loop(mine.as_ref(), f) {
                         LoopFlow::Break => break,
                         LoopFlow::Continue => {}
+                        LoopFlow::Bubble(f) => return Err(JsError::Flow(f)),
                     },
                     Err(e) => return Err(e),
                 }
@@ -110,13 +145,14 @@ pub fn eval_stmt(cx: &mut Context, ec: &mut ExecCtx, st: &Stmt) -> JsResult<JSVa
             Ok(JSValue::Undefined)
         }
         Stmt::DoWhile { body, cond, .. } => {
-            let mut child = loop_child(ec);
+            let (mut child, mine) = loop_child(ec);
             loop {
                 match eval_stmt(cx, &mut child, body) {
                     Ok(_) => {}
-                    Err(JsError::Flow(f)) => match absorb_loop(&child, f)? {
+                    Err(JsError::Flow(f)) => match absorb_loop(mine.as_ref(), f) {
                         LoopFlow::Break => break,
                         LoopFlow::Continue => {}
+                        LoopFlow::Bubble(f) => return Err(JsError::Flow(f)),
                     },
                     Err(e) => return Err(e),
                 }
@@ -140,13 +176,17 @@ pub fn eval_stmt(cx: &mut Context, ec: &mut ExecCtx, st: &Stmt) -> JsResult<JSVa
         Stmt::Switch { disc, cases, .. } => eval_switch(cx, ec, disc, cases),
         Stmt::Try { body, catch, finally, .. } => eval_try(cx, ec, body, catch.as_ref(), finally.as_ref()),
         Stmt::Labeled { label, body, .. } => {
+            if body_is_loop(body) {
+                // the loop pops this label as `mine` and absorbs matching flow
+                let mut child = ec.clone();
+                child.labels.push(Some(label.clone()));
+                return eval_stmt(cx, &mut child, body);
+            }
             let mut child = ec.clone();
-            child.labels.push(Some(label.clone()));
             match eval_stmt(cx, &mut child, body) {
                 Ok(v) => Ok(v),
-                // unlabeled `break` also targets this label when the labeled
-                // statement is not a loop (a loop absorbs it first)
-                Err(JsError::Flow(Flow::Break(t))) if t.is_none() || &t == Some(label) => Ok(JSValue::Undefined),
+                // unlabeled `break` targets this label when the body is no loop
+                Err(JsError::Flow(Flow::Break(t))) if t.is_none() || t.as_ref() == Some(label) => Ok(JSValue::Undefined),
                 Err(JsError::Flow(f)) => Err(JsError::Flow(f)),
                 Err(e) => Err(e),
             }
@@ -162,9 +202,10 @@ pub fn eval_stmt(cx: &mut Context, ec: &mut ExecCtx, st: &Stmt) -> JsResult<JSVa
         }
         Stmt::With { obj, body, .. } => {
             if ec.in_strict || cx.strict {
-                return Err(JsError::syntax("'with' is not allowed in strict mode", loc(st)));
+                return Err(JsError::syntax("'with' is not allowed in strict mode", st_loc(st)));
             }
-            let o = cx.to_object(eval_expr(cx, ec, obj)?)?;
+            let ov = eval_expr(cx, ec, obj)?;
+            let o = cx.to_object(ov)?;
             let mut child = ec.clone();
             child.env = Environment::with_scope(Some(ec.env.clone()), o);
             eval_stmt(cx, &mut child, body)
@@ -174,18 +215,22 @@ pub fn eval_stmt(cx: &mut Context, ec: &mut ExecCtx, st: &Stmt) -> JsResult<JSVa
     }
 }
 
-/// Run a block in a fresh lexical env: `let` bindings appear in TDZ,
-/// `var`/function declarations hoist to the enclosing var scope.
+fn body_is_loop(b: &Stmt) -> bool {
+    matches!(b, Stmt::For(_) | Stmt::While { .. } | Stmt::DoWhile { .. })
+}
+
+/// Run a block in a fresh lexical env: `let` appears in TDZ; `var`/function
+/// declarations hoist to the enclosing var scope.
 fn eval_block(cx: &mut Context, ec: &mut ExecCtx, b: &Block) -> JsResult<JSValue> {
     let env = Environment::new(Some(ec.env.clone()), false);
     hoist_var_scope(cx, &b.stmts, &var_scope(&ec.env));
-    declare_lexical(&b.stmts, &env);
+    declare_let(&b.stmts, &env);
     let mut child = ec.clone();
     child.env = env;
     run_seq(cx, &mut child, &b.stmts)
 }
 
-/// Evaluate statements in order, returning the last completion value.
+/// Evaluate statements in order, yielding the last completion value.
 fn run_seq(cx: &mut Context, ec: &mut ExecCtx, stmts: &[Stmt]) -> JsResult<JSValue> {
     let mut last = JSValue::Undefined;
     for st in stmts {
@@ -198,23 +243,17 @@ fn kind_slot(kind: VarKind) -> SlotKind {
     match kind {
         VarKind::Var => SlotKind::Var,
         VarKind::Let => SlotKind::Let,
-        // `using` / `await using` behave as immutable bindings here
+        // `using` / `await using` bind immutably (resource disposal unsupported)
         VarKind::Const | VarKind::Using | VarKind::AwaitUsing => SlotKind::Const,
     }
 }
 
-/// Introduce `let` bindings uninitialized (TDZ) for a statement list.
-///
-/// `const` is deliberately *not* pre-declared: `Environment::define` refuses
-/// to overwrite an existing `Const` slot, so a TDZ-held const could never be
-/// initialized through the frozen spine API. Consts therefore bind directly at
-/// their declaration site (a narrower TDZ window — documented gap).
-fn declare_lexical(stmts: &[Stmt], env: &Rc<Environment>) {
+/// Pre-declare `let` bindings uninitialized (TDZ). `const` is deliberately
+/// skipped: frozen `Environment::define` never overwrites a `Const` slot, so
+/// a TDZ placeholder const could never receive its initializer.
+fn declare_let(stmts: &[Stmt], env: &Environment) {
     for st in stmts {
-        if let Stmt::Var { decls, kind, .. } = st {
-            if *kind != VarKind::Let {
-                continue;
-            }
+        if let Stmt::Var { decls, kind: VarKind::Let, .. } = st {
             for d in decls {
                 for n in crate::runtime::bind_names(&d.target) {
                     env.define(&n, VarSlot { value: JSValue::Undefined, kind: SlotKind::Let, initialized: false });
@@ -237,7 +276,7 @@ fn eval_var(cx: &mut Context, ec: &mut ExecCtx, decls: &[VarDeclarator], kind: V
     Ok(())
 }
 
-/// Bind an [`AssignTarget`] in declaration context (`env` receives the slots).
+/// Bind an [`AssignTarget`] in declaration context (`env` receives slots).
 fn bind_target(cx: &mut Context, ec: &mut ExecCtx, t: &AssignTarget, v: JSValue, env: &Rc<Environment>, mode: BindMode) -> JsResult<()> {
     match t {
         AssignTarget::Ident(a, _) => bind_pattern(cx, ec, &Pattern::Ident(a.clone()), v, env, mode),
@@ -255,80 +294,52 @@ fn bind_target(cx: &mut Context, ec: &mut ExecCtx, t: &AssignTarget, v: JSValue,
 enum LoopFlow {
     Break,
     Continue,
+    Bubble(Flow),
 }
 
-/// Child context for a loop body: inherits labels so labeled flows can reach
-/// out to owners further up.
-fn loop_child(ec: &ExecCtx) -> ExecCtx {
-    ec.clone()
+/// Child context for a loop body. A label placed directly above this loop by
+/// `Labeled` is popped off and handed back as `mine`.
+fn loop_child(ec: &ExecCtx) -> (ExecCtx, Option<Atom>) {
+    let mut c = ec.clone();
+    let mine = c.labels.pop().flatten();
+    (c, mine)
 }
 
-/// Does this loop sit under a visible label (`break outer` must skip it)?
-fn label_visible(ec: &ExecCtx, name: &Atom) -> bool {
-    ec.labels.iter().any(|l| l.as_ref() == Some(name))
-}
-
-/// Absorb an *unlabeled* break/continue at a loop boundary. A flow addressed
-/// to a visible outer label bubbles untouched; an unresolvable label bubbles
-/// too (turning into a `TypeError` at function entry / script boundary).
-fn absorb_loop(ec: &ExecCtx, f: Flow) -> JsResult<LoopFlow> {
-    match f {
-        Flow::Break(None) => Ok(LoopFlow::Break),
-        Flow::Continue(None) => Ok(LoopFlow::Continue),
-        Flow::Break(Some(n)) | Flow::Continue(Some(n)) if label_visible(ec, &n) => Err(JsError::Flow(f)),
-        Flow::Break(Some(n)) | Flow::Continue(Some(n)) => Err(JsError::Flow(f)),
-        other => Err(JsError::Flow(other)),
-    }
-}
-
-/// Outcome of a protected statement region (try / finally / function body).
-enum Completion {
-    Done(JSValue),
-    Throw(JSValue),
-    Brk(Option<Atom>),
-    Cont(Option<Atom>),
-    Ret(JSValue),
-}
-
-fn completion_of(r: JsResult<JSValue>, cx: &mut Context) -> Completion {
-    match r {
-        Ok(v) => Completion::Done(v),
-        Err(JsError::Flow(Flow::Throw(v))) => Completion::Throw(v),
-        Err(JsError::Flow(Flow::Return(v))) => Completion::Ret(v),
-        Err(JsError::Flow(Flow::Break(l))) => Completion::Brk(l),
-        Err(JsError::Flow(Flow::Continue(l))) => Completion::Cont(l),
-        Err(e) => Completion::Throw(upgraded(e, cx)),
-    }
-}
-
-fn flow_of(c: Completion) -> Option<JsError> {
-    match c {
-        Completion::Done(_) => None,
-        Completion::Throw(v) => Some(JsError::Flow(Flow::Throw(v))),
-        Completion::Brk(l) => Some(JsError::Flow(Flow::Break(l))),
-        Completion::Cont(l) => Some(JsError::Flow(Flow::Continue(l))),
-        Completion::Ret(v) => Some(JsError::Flow(Flow::Return(v))),
-    }
-}
-
-/// Upgrade a typed engine error into a real Error object once JS observes it.
-fn upgraded(e: JsError, cx: &mut Context) -> JSValue {
-    match e.kind_message() {
-        Some((kind, msg)) => cx.new_error(kind, &msg),
-        None => e.thrown_value(),
+/// Consume flow at a loop boundary: unlabeled break/continue always; labeled
+/// flow only when it addresses this loop's own label — anything else bubbles.
+fn absorb_loop(mine: Option<&Atom>, f: Flow) -> LoopFlow {
+    match &f {
+        Flow::Break(None) => LoopFlow::Break,
+        Flow::Continue(None) => LoopFlow::Continue,
+        Flow::Break(n) | Flow::Continue(n) if n.as_ref() == mine && mine.is_some() => match f {
+            Flow::Break(_) => LoopFlow::Break,
+            _ => LoopFlow::Continue,
+        },
+        _ => LoopFlow::Bubble(f),
     }
 }
 
 fn eval_for(cx: &mut Context, ec: &mut ExecCtx, f: &ForStmt) -> JsResult<JSValue> {
     if f.is_await {
-        return Err(JsError::type_err("generators/async unsupported"));
+        return Err(JsError::type_err("`for await` unsupported (no async iteration)"));
     }
     if let Some((target, iter_expr)) = &f.enumerate {
-        return if f.is_of { eval_for_of(cx, ec, target, iter_expr) } else { eval_for_in(cx, ec, target, iter_expr) };
+        return if f.is_of {
+            let src = eval_expr(cx, ec, iter_expr)?;
+            let it = cx.get_iterator(src)?;
+            run_enumeration(cx, ec, target, &f.body, Some(it), None)
+        } else {
+            let v = eval_expr(cx, ec, iter_expr)?;
+            if v.is_undefined() || v.is_null() {
+                return Ok(JSValue::Undefined);
+            }
+            let o = cx.to_object(v)?;
+            let keys = cx.for_in_keys(o);
+            run_enumeration(cx, ec, target, &f.body, None, Some(keys))
+        };
     }
-    // classic three-part for
     let lexical = match &f.init {
-        Some(ForInit::Var { kind, decls }) if *kind != VarKind::Var => Some(kind_slot(*kind)),
+        Some(ForInit::Var { kind, .. }) if *kind != VarKind::Var => Some(kind_slot(*kind)),
         _ => None,
     };
     let head_names: Vec<Atom> = match &f.init {
@@ -336,23 +347,20 @@ fn eval_for(cx: &mut Context, ec: &mut ExecCtx, f: &ForStmt) -> JsResult<JSValue
         _ => Vec::new(),
     };
     let base = match &f.init {
-        Some(ForInit::Var { decls, kind }) => {
-            if lexical.is_some() {
-                // lexical head: a fresh scope for the whole loop, seeded by the
-                // initializers; iterations get per-iteration copies
-                let init_env = Environment::new(Some(ec.env.clone()), false);
-                for d in decls {
-                    let v = match &d.init {
-                        Some(e) => eval_expr(cx, ec, e)?,
-                        None => JSValue::Undefined,
-                    };
-                    bind_target(cx, ec, &d.target, v, &init_env, BindMode::Declare(kind_slot(*kind)))?;
-                }
-                init_env
-            } else {
-                eval_var(cx, ec, decls, *kind)?;
-                ec.env.clone()
+        Some(ForInit::Var { decls, kind }) if lexical.is_some() => {
+            let init_env = Environment::new(Some(ec.env.clone()), false);
+            for d in decls {
+                let v = match &d.init {
+                    Some(e) => eval_expr(cx, ec, e)?,
+                    None => JSValue::Undefined,
+                };
+                bind_target(cx, ec, &d.target, v, &init_env, BindMode::Declare(kind_slot(*kind)))?;
             }
+            init_env
+        }
+        Some(ForInit::Var { decls, kind }) => {
+            eval_var(cx, ec, decls, *kind)?;
+            ec.env.clone()
         }
         Some(ForInit::Expr(e)) => {
             eval_expr(cx, ec, e)?;
@@ -362,12 +370,8 @@ fn eval_for(cx: &mut Context, ec: &mut ExecCtx, f: &ForStmt) -> JsResult<JSValue
     };
     let mut prev = base.clone();
     loop {
-        let mut child = loop_child(ec);
-        child.env = if lexical.is_some() {
-            carry_head(cx, &base, &prev, &head_names)
-        } else {
-            prev.clone()
-        };
+        let (mut child, mine) = loop_child(ec);
+        child.env = if lexical.is_some() { carry_head(cx, &base, &prev, &head_names) } else { prev.clone() };
         if let Some(t) = &f.test {
             if !Context::to_boolean(eval_expr(cx, &mut child, t)?) {
                 break;
@@ -375,9 +379,10 @@ fn eval_for(cx: &mut Context, ec: &mut ExecCtx, f: &ForStmt) -> JsResult<JSValue
         }
         match eval_stmt(cx, &mut child, &f.body) {
             Ok(_) => {}
-            Err(JsError::Flow(fl)) => match absorb_loop(&child, fl)? {
+            Err(JsError::Flow(fl)) => match absorb_loop(mine.as_ref(), fl) {
                 LoopFlow::Break => break,
                 LoopFlow::Continue => {}
+                LoopFlow::Bubble(fl) => return Err(JsError::Flow(fl)),
             },
             Err(e) => return Err(e),
         }
@@ -389,8 +394,8 @@ fn eval_for(cx: &mut Context, ec: &mut ExecCtx, f: &ForStmt) -> JsResult<JSValue
     Ok(JSValue::Undefined)
 }
 
-/// Copy the loop-head bindings' current values into a fresh child of `base`
-/// (spec's CreatePerIterationEnvironment for `for (let i …)`).
+/// CreatePerIterationEnvironment: a fresh env seeded with the loop head's
+/// current values, so closures capture that iteration's snapshot.
 fn carry_head(cx: &mut Context, base: &Rc<Environment>, prev: &Rc<Environment>, names: &[Atom]) -> Rc<Environment> {
     let fresh = Environment::new(Some(base.clone()), false);
     for n in names {
@@ -401,27 +406,10 @@ fn carry_head(cx: &mut Context, base: &Rc<Environment>, prev: &Rc<Environment>, 
     fresh
 }
 
-fn eval_for_of(cx: &mut Context, ec: &mut ExecCtx, target: &AssignTarget, iter_expr: &Expr) -> JsResult<JSValue> {
-    let src = eval_expr(cx, ec, iter_expr)?;
-    let it = cx.get_iterator(src)?;
-    run_enumeration(cx, ec, target, Some(it), None)
-}
-
-fn eval_for_in(cx: &mut Context, ec: &mut ExecCtx, target: &AssignTarget, obj_expr: &Expr) -> JsResult<JSValue> {
-    let v = eval_expr(cx, ec, obj_expr)?;
-    if v.is_undefined() || v.is_null() {
-        return Ok(JSValue::Undefined);
-    }
-    let o = cx.to_object(v)?;
-    let keys = cx.for_in_keys(o);
-    run_enumeration(cx, ec, target, None, Some(keys))
-}
-
-/// Shared for-in / for-of driver. `lexical` is inferred from scope presence:
-/// the AST does not carry a [`VarKind`] for enumeration heads, so a head name
-/// that is not already bound must be a fresh `let` declaration (which then
-/// gets per-iteration copies); otherwise the head assigns to what exists.
-fn run_enumeration(cx: &mut Context, ec: &mut ExecCtx, target: &AssignTarget, it: Option<JSObject>, keys: Option<Vec<JSValue>>) -> JsResult<JSValue> {
+/// Shared for-in / for-of driver. The AST carries no `VarKind` on
+/// enumeration heads, so an unbound head name is treated as a fresh `let`
+/// (per-iteration copies); otherwise the head assigns to what exists.
+fn run_enumeration(cx: &mut Context, ec: &mut ExecCtx, target: &AssignTarget, body: &Stmt, it: Option<JSObject>, keys: Option<Vec<JSValue>>) -> JsResult<JSValue> {
     let names = crate::runtime::bind_names(target);
     let lexical = !matches!(target, AssignTarget::Member { .. }) && names.iter().any(|n| !ec.env.has(n));
     let base = if lexical { Environment::new(Some(ec.env.clone()), false) } else { ec.env.clone() };
@@ -434,29 +422,27 @@ fn run_enumeration(cx: &mut Context, ec: &mut ExecCtx, target: &AssignTarget, it
                     i += 1;
                     k.clone()
                 }
-                None => return Ok(JSValue::Undefined),
+                None => break,
             }
         } else {
             match it {
-                Some(o) => match cx.iter_step(o)? {
-                    Some(v) => v,
-                    None => return Ok(JSValue::Undefined),
+                Some(o) => match cx.iter_step(o) {
+                    Ok(Some(v)) => v,
+                    Ok(None) => break,
+                    Err(e) => return Err(e),
                 },
-                None => return Ok(JSValue::Undefined),
+                None => break,
             }
         };
-        let mut child = loop_child(ec);
-        child.env = if lexical {
-            carry_head(cx, &base, &prev, &names)
-        } else {
-            prev.clone()
-        };
+        let (mut child, mine) = loop_child(ec);
+        child.env = if lexical { carry_head(cx, &base, &prev, &names) } else { prev.clone() };
         bind_head_value(cx, &mut child, target, v, lexical)?;
-        match eval_stmt(cx, &mut child, &f_body_placeholder()) {
+        match eval_stmt(cx, &mut child, body) {
             Ok(_) => {}
-            Err(JsError::Flow(fl)) => match absorb_loop(&child, fl)? {
+            Err(JsError::Flow(fl)) => match absorb_loop(mine.as_ref(), fl) {
                 LoopFlow::Break => break,
                 LoopFlow::Continue => {}
+                LoopFlow::Bubble(fl) => return Err(JsError::Flow(fl)),
             },
             Err(e) => return Err(e),
         }
@@ -465,14 +451,11 @@ fn run_enumeration(cx: &mut Context, ec: &mut ExecCtx, target: &AssignTarget, it
     Ok(JSValue::Undefined)
 }
 
-fn f_body_placeholder() -> &'static Stmt {
-    &Stmt::Empty(crate::ast::Loc::UNKNOWN)
-}
-
-/// Bind a loop head / catch head value into the iteration env.
+/// Bind a loop / catch head value into the current iteration env.
 fn bind_head_value(cx: &mut Context, ec: &mut ExecCtx, target: &AssignTarget, v: JSValue, lexical: bool) -> JsResult<()> {
     if lexical {
-        return bind_target(cx, ec, target, v, &ec.env, BindMode::Declare(SlotKind::Let));
+        let env = ec.env.clone();
+        return bind_target(cx, ec, target, v, &env, BindMode::Declare(SlotKind::Let));
     }
     match target {
         AssignTarget::Ident(a, _) => {
@@ -489,11 +472,11 @@ fn bind_head_value(cx: &mut Context, ec: &mut ExecCtx, target: &AssignTarget, v:
 
 fn eval_switch(cx: &mut Context, ec: &mut ExecCtx, disc: &Expr, cases: &[SwitchCase]) -> JsResult<JSValue> {
     let d = eval_expr(cx, ec, disc)?;
+    // one lexical scope shared by all case bodies (spec's switch scope)
     let env = Environment::new(Some(ec.env.clone()), false);
     for c in cases {
-        declare_lexical(&c.body, &env);
+        declare_let(&c.body, &env);
     }
-    // scan: first loose match wins, else the default clause
     let mut start: Option<usize> = None;
     let mut default: Option<usize> = None;
     for (i, c) in cases.iter().enumerate() {
@@ -515,62 +498,95 @@ fn eval_switch(cx: &mut Context, ec: &mut ExecCtx, disc: &Expr, cases: &[SwitchC
     };
     let mut child = ec.clone();
     child.env = env;
-    let mut it = first;
-    while it < cases.len() {
-        match run_seq(cx, &mut child, &cases[it].body) {
+    let mut idx = first;
+    while idx < cases.len() {
+        // `switch` absorbs unlabeled break; labeled flow belongs to owners above
+        match run_seq(cx, &mut child, &cases[idx].body) {
             Ok(_) => {}
-            Err(JsError::Flow(f)) => match absorb_loop(&child, f)? {
+            Err(JsError::Flow(f)) => match absorb_loop(None, f) {
                 LoopFlow::Break => break,
                 LoopFlow::Continue => {}
+                LoopFlow::Bubble(f) => return Err(JsError::Flow(f)),
             },
             Err(e) => return Err(e),
         }
-        it += 1;
+        idx += 1;
     }
     Ok(JSValue::Undefined)
 }
 
 // ——— try / catch / finally ———
 
+enum Completion {
+    Done(JSValue),
+    Throw(JSValue),
+    Brk(Option<Atom>),
+    Cont(Option<Atom>),
+    Ret(JSValue),
+}
+
+fn completion_of(r: JsResult<JSValue>, cx: &mut Context) -> Completion {
+    match r {
+        Ok(v) => Completion::Done(v),
+        Err(JsError::Flow(Flow::Throw(v))) => Completion::Throw(v),
+        Err(JsError::Flow(Flow::Return(v))) => Completion::Ret(v),
+        Err(JsError::Flow(Flow::Break(l))) => Completion::Brk(l),
+        Err(JsError::Flow(Flow::Continue(l))) => Completion::Cont(l),
+        Err(e) => Completion::Throw(upgraded(e, cx)),
+    }
+}
+
+/// Upgrade a typed engine error into a real Error object for JS observers.
+fn upgraded(e: JsError, cx: &mut Context) -> JSValue {
+    match e.kind_message() {
+        Some((kind, msg)) => cx.new_error(kind, &msg),
+        None => e.thrown_value(),
+    }
+}
+
+fn completion_err(c: Completion) -> JsResult<JSValue> {
+    match c {
+        Completion::Done(v) => Ok(v),
+        Completion::Throw(v) => Err(JsError::Flow(Flow::Throw(v))),
+        Completion::Brk(l) => Err(JsError::Flow(Flow::Break(l))),
+        Completion::Cont(l) => Err(JsError::Flow(Flow::Continue(l))),
+        Completion::Ret(v) => Err(JsError::Flow(Flow::Return(v))),
+    }
+}
+
 fn eval_try(cx: &mut Context, ec: &mut ExecCtx, body: &Block, catch: Option<&CatchClause>, finally: Option<&Block>) -> JsResult<JSValue> {
     let mut outcome = completion_of(eval_block(cx, ec, body), cx);
-    // only a thrown value enters `catch`; break/continue/return pass through
-    if let Completion::Throw(v) = outcome {
-        match catch {
-            Some(c) => {
-                let env = Environment::new(Some(ec.env.clone()), false);
-                let mut child = ec.clone();
-                child.env = env.clone();
-                if let Some(t) = &c.target {
-                    bind_target(cx, &mut child, t, v, &env, BindMode::Declare(SlotKind::Catch))?;
-                }
-                declare_lexical(&c.body.stmts, &env);
-                outcome = completion_of(run_seq(cx, &mut child, &c.body.stmts), cx);
+    // only a *thrown* value enters `catch`; break/return flow passes through
+    if let Completion::Throw(v) = &outcome {
+        if let Some(c) = catch {
+            let v = v.clone();
+            let env = Environment::new(Some(ec.env.clone()), false);
+            let mut child = ec.clone();
+            child.env = env.clone();
+            if let Some(t) = &c.target {
+                bind_target(cx, &mut child, t, v, &env, BindMode::Declare(SlotKind::Catch))?;
             }
-            None => outcome = Completion::Throw(v),
+            declare_let(&c.body.stmts, &env);
+            outcome = completion_of(run_seq(cx, &mut child, &c.body.stmts), cx);
         }
     }
     if let Some(f) = finally {
-        // finally always runs, and its own completion wins
+        // finally always runs; a non-trivial completion from it wins
         let mut child = ec.clone();
         child.env = Environment::new(Some(ec.env.clone()), false);
         hoist_var_scope(cx, &f.stmts, &var_scope(&child.env));
+        declare_let(&f.stmts, &child.env);
         let f_out = completion_of(run_seq(cx, &mut child, &f.stmts), cx);
         if !matches!(f_out, Completion::Done(_)) {
             outcome = f_out;
         }
     }
-    match flow_of(outcome) {
-        Some(e) => Err(e),
-        None => match outcome {
-            Completion::Done(v) => Ok(v),
-            _ => Ok(JSValue::Undefined),
-        },
-    }
+    completion_err(outcome)
 }
 
 // ——— expressions ———
 
+/// Evaluate one expression.
 pub fn eval_expr(cx: &mut Context, ec: &mut ExecCtx, e: &Expr) -> JsResult<JSValue> {
     match e {
         Expr::Bool(b, _) => Ok(JSValue::from(*b)),
@@ -579,7 +595,7 @@ pub fn eval_expr(cx: &mut Context, ec: &mut ExecCtx, e: &Expr) -> JsResult<JSVal
         Expr::Null(_) => Ok(JSValue::Null),
         Expr::Ident(a, _) => ec.env.get(cx, a),
         Expr::This(_) => Ok(ec.this.clone()),
-        // `super` alone: the base constructor bound by a derived class ctor env
+        // bare `super`: the base constructor bound in derived-class ctor envs
         Expr::Super(_) => ec.env.get(cx, &Atom::from("super")),
         Expr::NewTarget(_) => Ok(ec.new_target.clone()),
         Expr::Array { items, .. } => eval_array_literal(cx, ec, items),
@@ -594,9 +610,6 @@ pub fn eval_expr(cx: &mut Context, ec: &mut ExecCtx, e: &Expr) -> JsResult<JSVal
         Expr::Unary { op, arg, loc } => eval_unary(cx, ec, *op, arg, *loc),
         Expr::Update { prefix, inc, arg, .. } => eval_update(cx, ec, *prefix, *inc, arg),
         Expr::Binary { op, lhs, rhs, .. } => {
-            if *op == BinaryOp::In || *op == BinaryOp::InstanceOf {
-                // rhs must not be evaluated before lhs errors on bail chains
-            }
             let l = eval_expr(cx, ec, lhs)?;
             if take_bail() {
                 return Ok(JSValue::Undefined);
@@ -620,33 +633,26 @@ pub fn eval_expr(cx: &mut Context, ec: &mut ExecCtx, e: &Expr) -> JsResult<JSVal
                 eval_expr(cx, ec, alt)
             }
         }
-        Expr::Call { callee, args, optional } => eval_call(cx, ec, callee, args, *optional),
+        Expr::Call { callee, args, optional, .. } => eval_call(cx, ec, callee, args, *optional),
         Expr::New { callee, args, .. } => {
             let ctor = eval_expr(cx, ec, callee)?;
             if take_bail() {
                 return Ok(JSValue::Undefined);
             }
-            let co = ctor.as_object().ok_or_else(|| JsError::type_err(format!("{} is not a constructor", cx.typeof_value(ctor))))?;
+            let co = ctor.as_object().ok_or_else(|| JsError::type_err("not a constructor"))?;
             if !cx.is_ctor(co) {
                 return Err(JsError::type_err(format!("{} is not a constructor", cx.typeof_value(ctor))));
             }
             let argv = eval_args(cx, ec, args)?;
-            NEW_TARGETS.with(|s| s.borrow_mut().push((co, ctor.clone())));
+            stage_new_target(co, ctor.clone());
             let r = cx.construct(ctor.clone(), &argv, Some(ctor.clone()));
-            // pop ours if the callee did not consume it (native ctors)
-            NEW_TARGETS.with(|s| {
-                let mut v = s.borrow_mut();
-                if v.last().map(|(f, _)| *f == co).unwrap_or(false) {
-                    v.pop();
-                }
-            });
+            unstage_new_target(co);
             r
         }
-        Expr::Member { obj, prop, computed: _, optional } => {
+        Expr::Member { obj, prop, optional, .. } => {
             if take_bail() {
                 return Ok(JSValue::Undefined);
             }
-            // `super.x` / `super[k]`: search the home object's prototype, receiver = this
             if matches!(**obj, Expr::Super(_)) {
                 return super_member_get(cx, ec, prop);
             }
@@ -666,19 +672,9 @@ pub fn eval_expr(cx: &mut Context, ec: &mut ExecCtx, e: &Expr) -> JsResult<JSVal
                 }
             }
         }
-        Expr::Template { parts, exprs, tag } => eval_template(cx, ec, parts, exprs, tag.as_deref()),
+        Expr::Template { parts, exprs, tag, .. } => eval_template(cx, ec, parts, exprs, tag.as_deref()),
         Expr::RegExp { pattern, flags, loc } => compile_regexp(cx, pattern, flags, *loc),
-        Expr::Arrow(def, _) => {
-            let body = Rc::new(FnBody {
-                params: def.params.clone(),
-                body: def.body.clone(),
-                is_arrow: true,
-                is_async: def.is_async,
-                is_generator: def.is_generator,
-                is_expr_body: def.is_expr_body,
-            });
-            Ok(cx.new_function_js((*body).clone(), Some(ec.env.clone()), def.name.clone(), Some(ec.this.clone())))
-        }
+        Expr::Arrow(def, _) => Ok(new_arrow(cx, ec, def)),
         Expr::Function(def, _) => Ok(make_function(cx, def, ec.env.clone())),
         Expr::Class(c, _) => eval_class(cx, ec, c),
         Expr::Yield { .. } | Expr::Await(..) => Err(JsError::type_err("generators/async unsupported")),
@@ -686,17 +682,31 @@ pub fn eval_expr(cx: &mut Context, ec: &mut ExecCtx, e: &Expr) -> JsResult<JSVal
     }
 }
 
+/// An arrow function capturing the current `this` at creation time.
+fn new_arrow(cx: &mut Context, ec: &ExecCtx, def: &crate::ast::FunctionDef) -> JSValue {
+    let body = FnBody {
+        params: def.params.clone(),
+        body: def.body.clone(),
+        is_arrow: true,
+        is_async: def.is_async,
+        is_generator: def.is_generator,
+        is_expr_body: def.is_expr_body,
+    };
+    cx.new_function_js(body, Some(ec.env.clone()), def.name.clone(), Some(ec.this.clone()))
+}
+
 // ——— literals ———
 
 fn eval_array_literal(cx: &mut Context, ec: &mut ExecCtx, items: &[ArrayItem]) -> JsResult<JSValue> {
     let mut elems: Vec<JSValue> = Vec::with_capacity(items.len());
     for it in items {
+        clear_bail();
         match it {
             ArrayItem::Expr(e) => elems.push(eval_expr(cx, ec, e)?),
             ArrayItem::Hole => elems.push(JSValue::Undefined),
             ArrayItem::Spread(e) => {
                 let v = eval_expr(cx, ec, e)?;
-                push_iter(cx, v, &mut elems)?;
+                spread_into(cx, v, &mut elems)?;
             }
         }
     }
@@ -704,8 +714,8 @@ fn eval_array_literal(cx: &mut Context, ec: &mut ExecCtx, items: &[ArrayItem]) -
 }
 
 /// Drain `v`'s iterator onto `out` (spread).
-fn push_iter(cx: &mut Context, v: JSValue, out: &mut Vec<JSValue>) -> JsResult<()> {
-    let mut it = cx.get_iterator(v)?;
+fn spread_into(cx: &mut Context, v: JSValue, out: &mut Vec<JSValue>) -> JsResult<()> {
+    let it = cx.get_iterator(v)?;
     loop {
         match cx.iter_step(it) {
             Ok(Some(x)) => out.push(x),
@@ -718,13 +728,15 @@ fn push_iter(cx: &mut Context, v: JSValue, out: &mut Vec<JSValue>) -> JsResult<(
 fn eval_object_literal(cx: &mut Context, ec: &mut ExecCtx, props: &[ObjectProp]) -> JsResult<JSValue> {
     let obj = cx.new_plain();
     let oo = obj.as_object().unwrap();
-    // getters/setters for one key merge into a single accessor pair
+    // getters + setters for one key merge into a single accessor pair
     let mut acc: Vec<(HeapKey, JSValue, JSValue)> = Vec::new();
     for p in props {
+        clear_bail();
         match &p.kind {
             ObjectPropKind::Shorthand(a) => {
                 let v = ec.env.get(cx, a)?;
-                cx.define(oo, HeapKey::Atom(cx.intern_rc(a.0.clone())), Prop::data(v, PropFlags::DEFAULT));
+                let k = cx.intern_rc(a.0.clone());
+                cx.define(oo, HeapKey::Atom(k), Prop::data(v, PropFlags::DEFAULT));
             }
             ObjectPropKind::Value(e) => {
                 let key = obj_key_value(cx, ec, &p.key)?;
@@ -738,23 +750,30 @@ fn eval_object_literal(cx: &mut Context, ec: &mut ExecCtx, props: &[ObjectProp])
                     continue; // `{ ...null }` contributes nothing
                 }
                 let so = cx.to_object(v)?;
-                // enumerable own props only (own_keys filters enumerability)
-                for k in cx.own_keys(so) {
-                    let hk = cx.to_property_key(k.clone())?;
-                    let val = cx.get(JSValue::Object(so), k)?;
+                // enumerable own props (incl. array indices), in ES order
+                let keys = cx.own_keys(so);
+                let sv = JSValue::Object(so);
+                for k in keys {
+                    let val = cx.get(sv.clone(), k.clone())?;
+                    let hk = cx.to_property_key(k)?;
                     cx.define(oo, hk, Prop::data(val, PropFlags::DEFAULT));
                 }
             }
             ObjectPropKind::Getter(def) => {
-                let hk = cx.to_property_key(obj_key_value(cx, ec, &p.key)?)?;
-                acc.push((hk, make_method(cx, ec, def, oo), JSValue::Undefined));
+                let key = obj_key_value(cx, ec, &p.key)?;
+                let hk = cx.to_property_key(key)?;
+                let g = make_method(cx, ec, def, oo);
+                acc.push((hk, g, JSValue::Undefined));
             }
             ObjectPropKind::Setter(def) => {
-                let hk = cx.to_property_key(obj_key_value(cx, ec, &p.key)?)?;
-                acc.push((hk, JSValue::Undefined, make_method(cx, ec, def, oo)));
+                let key = obj_key_value(cx, ec, &p.key)?;
+                let hk = cx.to_property_key(key)?;
+                let s = make_method(cx, ec, def, oo);
+                acc.push((hk, JSValue::Undefined, s));
             }
             ObjectPropKind::Method(def) => {
-                let hk = cx.to_property_key(obj_key_value(cx, ec, &p.key)?)?;
+                let key = obj_key_value(cx, ec, &p.key)?;
+                let hk = cx.to_property_key(key)?;
                 let f = make_method(cx, ec, def, oo);
                 cx.define(oo, hk, Prop::data(f, PropFlags::DEFAULT));
             }
@@ -784,24 +803,24 @@ fn merge_accessors(cx: &mut Context, oo: JSObject, acc: Vec<(HeapKey, JSValue, J
     }
 }
 
-/// Build a function value for a method/accessor: defining env from `ec`,
-/// `home` recorded so `super.x` resolves against the object's prototype.
+/// Build a method / accessor: defining env from `ec`, `home` recorded so
+/// `super.x` resolves against the object's prototype.
 fn make_method(cx: &mut Context, ec: &ExecCtx, def: &crate::ast::FunctionDef, home: JSObject) -> JSValue {
-    let body = Rc::new(FnBody {
-        params: def.params.clone(),
-        body: def.body.clone(),
-        is_arrow: def.is_arrow,
-        is_async: def.is_async,
-        is_generator: def.is_generator,
-        is_expr_body: def.is_expr_body,
-    });
-    let f = cx.new_function_js((*body).clone(), Some(ec.env.clone()), def.name.clone(), None);
+    let f = if def.is_arrow {
+        new_arrow(cx, ec, def)
+    } else {
+        make_function(cx, def, ec.env.clone())
+    };
+    set_home(cx, &f, home);
+    f
+}
+
+fn set_home(cx: &mut Context, f: &JSValue, home: JSObject) {
     if let Some(fo) = f.as_object() {
         if let Some(ObjectData::Function { func, .. }) = cx.heap.get_mut(fo) {
             func.home = Some(home);
         }
     }
-    f
 }
 
 // ——— unary / update ———
@@ -824,7 +843,10 @@ fn eval_unary(cx: &mut Context, ec: &mut ExecCtx, op: UnaryOp, arg: &Expr, loc: 
                 let base = eval_expr(cx, ec, obj)?;
                 let key = member_key(cx, ec, prop)?;
                 match base.as_object() {
-                    Some(o) => Ok(JSValue::from(cx.delete(o, key, ec.in_strict)?)),
+                    Some(o) => {
+                        let ok = cx.delete(o, key, ec.in_strict)?;
+                        Ok(JSValue::from(ok))
+                    }
                     None => Err(JsError::type_err("Cannot delete property of a non-object")),
                 }
             }
@@ -841,10 +863,25 @@ fn eval_unary(cx: &mut Context, ec: &mut ExecCtx, op: UnaryOp, arg: &Expr, loc: 
             eval_expr(cx, ec, arg)?;
             Ok(JSValue::Undefined)
         }
-        UnaryOp::Not => Ok(JSValue::from(!Context::to_boolean(eval_expr(cx, ec, arg)?))),
-        UnaryOp::BNot => Ok(JSValue::int(!crate::number::to_int32(cx.to_number(eval_expr(cx, ec, arg)?)?))),
-        UnaryOp::Neg => Ok(JSValue::number(-cx.to_number(eval_expr(cx, ec, arg)?)?)),
-        UnaryOp::Pos => Ok(JSValue::number(cx.to_number(eval_expr(cx, ec, arg)?)?)),
+        UnaryOp::Not => {
+            let v = eval_expr(cx, ec, arg)?;
+            Ok(JSValue::from(!Context::to_boolean(v)))
+        }
+        UnaryOp::BNot => {
+            let v = eval_expr(cx, ec, arg)?;
+            let n = cx.to_number(v)?;
+            Ok(JSValue::int(!crate::number::to_int32(n)))
+        }
+        UnaryOp::Neg => {
+            let v = eval_expr(cx, ec, arg)?;
+            let n = cx.to_number(v)?;
+            Ok(JSValue::number(-n))
+        }
+        UnaryOp::Pos => {
+            let v = eval_expr(cx, ec, arg)?;
+            let n = cx.to_number(v)?;
+            Ok(JSValue::number(n))
+        }
     }
 }
 
@@ -852,7 +889,8 @@ fn eval_update(cx: &mut Context, ec: &mut ExecCtx, prefix: bool, inc: bool, arg:
     let delta = if inc { 1.0 } else { -1.0 };
     match arg {
         Expr::Ident(a, _) => {
-            let old = cx.to_number(ec.env.get(cx, a)?)?;
+            let cur = ec.env.get(cx, a)?;
+            let old = cx.to_number(cur)?;
             let new = old + delta;
             ec.env.set(cx, a, JSValue::number(new), ec.in_strict)?;
             Ok(JSValue::number(if prefix { new } else { old }))
@@ -860,7 +898,8 @@ fn eval_update(cx: &mut Context, ec: &mut ExecCtx, prefix: bool, inc: bool, arg:
         Expr::Member { obj, prop, .. } => {
             let base = eval_expr(cx, ec, obj)?;
             let key = member_key(cx, ec, prop)?;
-            let old = cx.to_number(cx.get(base.clone(), key.clone())?)?;
+            let cur = cx.get(base.clone(), key.clone())?;
+            let old = cx.to_number(cur)?;
             let new = old + delta;
             cx.set(base, key, JSValue::number(new), ec.in_strict)?;
             Ok(JSValue::number(if prefix { new } else { old }))
@@ -874,8 +913,8 @@ fn eval_update(cx: &mut Context, ec: &mut ExecCtx, prefix: bool, inc: bool, arg:
 fn binary_op(cx: &mut Context, op: BinaryOp, l: JSValue, r: JSValue) -> JsResult<JSValue> {
     match op {
         BinaryOp::Add => {
-            let lp = cx.to_primitive(l, crate::runtime::PreferredType::Default)?;
-            let rp = cx.to_primitive(r, crate::runtime::PreferredType::Default)?;
+            let lp = cx.to_primitive(l, PreferredType::Default)?;
+            let rp = cx.to_primitive(r, PreferredType::Default)?;
             if lp.is_str() || rp.is_str() {
                 let a = cx.to_string(lp)?;
                 let b = cx.to_string(rp)?;
@@ -898,16 +937,16 @@ fn binary_op(cx: &mut Context, op: BinaryOp, l: JSValue, r: JSValue) -> JsResult
         BinaryOp::Ge => relational(cx, l, r, RelCmp::Ge),
         BinaryOp::Eq => Ok(JSValue::from(loose_eq(cx, &l, &r)?)),
         BinaryOp::Ne => Ok(JSValue::from(!loose_eq(cx, &l, &r)?)),
-        BinaryOp::Seq => Ok(JSValue::from(strict_eq(cx, &l, &r)?)),
-        BinaryOp::SNe => Ok(JSValue::from(!strict_eq(cx, &l, &r)?)),
-        BinaryOp::Shl => int_op(cx, l, r, |a, b| (crate::number::to_int32(a) << (crate::number::to_uint32(b) & 31)) as i32 as f64),
-        BinaryOp::Shr => int_op(cx, l, r, |a, b| crate::number::to_int32(a) >> (crate::number::to_uint32(b) & 31) as f64),
-        BinaryOp::Ushr => int_op(cx, l, r, |a, b| crate::number::to_uint32(a) >> (crate::number::to_uint32(b) & 31) as f64),
-        BinaryOp::BitAnd => int_op(cx, l, r, |a, b| (crate::number::to_int32(a) & crate::number::to_int32(b)) as f64),
-        BinaryOp::BitOr => int_op(cx, l, r, |a, b| (crate::number::to_int32(a) | crate::number::to_int32(b)) as f64),
-        BinaryOp::BitXor => int_op(cx, l, r, |a, b| (crate::number::to_int32(a) ^ crate::number::to_int32(b)) as f64),
-        BinaryOp::In => cx.has(r, l).map(JSValue::from),
-        BinaryOp::InstanceOf => cx.instance_of(l, r).map(JSValue::from),
+        BinaryOp::Seq => Ok(JSValue::from(strict_eq(&l, &r))),
+        BinaryOp::SNe => Ok(JSValue::from(!strict_eq(&l, &r))),
+        BinaryOp::Shl => num(cx, l, r, |a, b| (crate::number::to_int32(a) << (crate::number::to_uint32(b) & 31)) as f64),
+        BinaryOp::Shr => num(cx, l, r, |a, b| crate::number::to_int32(a).wrapping_shr(crate::number::to_uint32(b) & 31) as f64),
+        BinaryOp::Ushr => num(cx, l, r, |a, b| (crate::number::to_uint32(a) >> (crate::number::to_uint32(b) & 31)) as f64),
+        BinaryOp::BitAnd => num(cx, l, r, |a, b| (crate::number::to_int32(a) & crate::number::to_int32(b)) as f64),
+        BinaryOp::BitOr => num(cx, l, r, |a, b| (crate::number::to_int32(a) | crate::number::to_int32(b)) as f64),
+        BinaryOp::BitXor => num(cx, l, r, |a, b| (crate::number::to_int32(a) ^ crate::number::to_int32(b)) as f64),
+        BinaryOp::In => Ok(JSValue::from(cx.has(r, l)?)),
+        BinaryOp::InstanceOf => Ok(JSValue::from(cx.instance_of(l, r)?)),
     }
 }
 
@@ -918,11 +957,6 @@ fn num(cx: &mut Context, l: JSValue, r: JSValue, f: impl Fn(f64, f64) -> f64) ->
     Ok(JSValue::number(f(a, b)))
 }
 
-#[inline]
-fn int_op(cx: &mut Context, l: JSValue, r: JSValue, f: impl Fn(f64, f64) -> f64) -> JsResult<JSValue> {
-    num(cx, l, r, f)
-}
-
 enum RelCmp {
     Lt,
     Le,
@@ -931,9 +965,9 @@ enum RelCmp {
 }
 
 fn relational(cx: &mut Context, l: JSValue, r: JSValue, c: RelCmp) -> JsResult<JSValue> {
-    let lp = cx.to_primitive(l, crate::runtime::PreferredType::Number)?;
-    let rp = cx.to_primitive(r, crate::runtime::PreferredType::Number)?;
-    // both strings: lexicographic over UTF-16 code units
+    let lp = cx.to_primitive(l, PreferredType::Number)?;
+    let rp = cx.to_primitive(r, PreferredType::Number)?;
+    // two strings: lexicographic over UTF-16 code units
     if let (JSValue::Str(a), JSValue::Str(b)) = (&lp, &rp) {
         let o = a.encode_utf16().cmp(b.encode_utf16());
         use std::cmp::Ordering::*;
@@ -957,22 +991,21 @@ fn relational(cx: &mut Context, l: JSValue, r: JSValue, c: RelCmp) -> JsResult<J
     }))
 }
 
-/// `==` coercion table (undefined/null fold true, bool→number, objects →
-/// toPrimitive, string↔number numeric compare).
+/// `==` coercion: nullish folds true, bool→number, object→primitive,
+/// string↔number compares numerically, else primitive identity.
 fn loose_eq(cx: &mut Context, l: &JSValue, r: &JSValue) -> JsResult<bool> {
     if l.is_object() {
-        let p = cx.to_primitive(l.clone(), crate::runtime::PreferredType::Default)?;
+        let p = cx.to_primitive(l.clone(), PreferredType::Default)?;
         return loose_eq(cx, &p, r);
     }
     if r.is_object() {
-        let p = cx.to_primitive(r.clone(), crate::runtime::PreferredType::Default)?;
+        let p = cx.to_primitive(r.clone(), PreferredType::Default)?;
         return loose_eq(cx, l, &p);
     }
     match (l, r) {
         (JSValue::Undefined, JSValue::Undefined | JSValue::Null)
         | (JSValue::Null, JSValue::Undefined | JSValue::Null) => Ok(true),
-        (JSValue::Undefined, _) | (JSValue::Null, _) => Ok(false),
-        (_, JSValue::Undefined | JSValue::Null) => Ok(false),
+        (JSValue::Undefined, _) | (JSValue::Null, _) | (_, JSValue::Undefined | JSValue::Null) => Ok(false),
         (JSValue::Bool(_), _) => {
             let n = cx.to_number(l.clone())?;
             loose_eq(cx, &JSValue::number(n), r)
@@ -981,32 +1014,29 @@ fn loose_eq(cx: &mut Context, l: &JSValue, r: &JSValue) -> JsResult<bool> {
             let n = cx.to_number(r.clone())?;
             loose_eq(cx, l, &JSValue::number(n))
         }
-        (JSValue::Symbol(_), _) | (_, JSValue::Symbol(_)) => Ok(JSValue::strict_eq_prim(l, r)),
-        (JSValue::Number(a), JSValue::Number(b)) => Ok(a == b),
         (JSValue::Number(_), JSValue::Str(_)) | (JSValue::Str(_), JSValue::Number(_)) => {
             let a = cx.to_number(l.clone())?;
             let b = cx.to_number(r.clone())?;
             Ok(a == b)
         }
-        (JSValue::Str(a), JSValue::Str(b)) => Ok(a == b),
-        _ => Ok(false),
+        _ => Ok(JSValue::strict_eq_prim(l, r)),
     }
 }
 
 /// `===`: primitives direct, objects/symbols by identity.
-fn strict_eq(cx: &mut Context, l: &JSValue, r: &JSValue) -> JsResult<bool> {
-    Ok(match (l, r) {
-        (JSValue::Object(a), JSValue::Object(b)) => a == b,
-        (JSValue::Symbol(a), JSValue::Symbol(b)) => a == b,
+fn strict_eq(l: &JSValue, r: &JSValue) -> bool {
+    match (l, r) {
+        (JSValue::Object(a), JSValue::Object(b)) => *a == *b,
+        (JSValue::Symbol(a), JSValue::Symbol(b)) => *a == *b,
         (JSValue::Object(_), _) | (_, JSValue::Object(_)) => false,
         _ => JSValue::strict_eq_prim(l, r),
-    })
+    }
 }
 
 // ——— assignment ———
 
 fn eval_assign(cx: &mut Context, ec: &mut ExecCtx, target: &AssignTarget, op: AssignOp, value: &Expr) -> JsResult<JSValue> {
-    // logical assignment: short-circuit before the rhs is evaluated
+    // logical assignment short-circuits before the rhs is evaluated
     match op {
         AssignOp::And | AssignOp::Or | AssignOp::Coalesce => {
             let old = load_target(cx, ec, target)?;
@@ -1061,7 +1091,7 @@ fn load_target(cx: &mut Context, ec: &mut ExecCtx, target: &AssignTarget) -> JsR
             let key = member_key(cx, ec, prop)?;
             cx.get(base, key)
         }
-        AssignTarget::Pattern(..) => Err(JsError::syntax("Destructuring target has no value", crate::ast::Loc::UNKNOWN)),
+        AssignTarget::Pattern(..) => Err(JsError::syntax("Destructuring target has no single value", crate::ast::Loc::UNKNOWN)),
     }
 }
 
@@ -1078,6 +1108,13 @@ fn store_target(cx: &mut Context, ec: &mut ExecCtx, target: &AssignTarget, v: JS
                 return Err(JsError::type_err("Cannot set properties of nullish base"));
             }
             let key = member_key(cx, ec, prop)?;
+            // `#name` writes stay hidden engine properties
+            if let MemberProp::Private(a) = prop {
+                let oo = cx.to_object(base)?;
+                let hk = HeapKey::Atom(private_atom(cx, a));
+                cx.define(oo, hk, Prop::data(v, PropFlags::HIDDEN));
+                return Ok(());
+            }
             cx.set(base, key, v, ec.in_strict)
         }
     }
@@ -1088,11 +1125,12 @@ fn store_target(cx: &mut Context, ec: &mut ExecCtx, target: &AssignTarget, v: JS
 fn eval_args(cx: &mut Context, ec: &mut ExecCtx, args: &[CallArg]) -> JsResult<Vec<JSValue>> {
     let mut out = Vec::with_capacity(args.len());
     for a in args {
+        clear_bail();
         match a {
             CallArg::Expr(e) => out.push(eval_expr(cx, ec, e)?),
             CallArg::Spread(e) => {
                 let v = eval_expr(cx, ec, e)?;
-                push_iter(cx, v, &mut out)?;
+                spread_into(cx, v, &mut out)?;
             }
         }
     }
@@ -1100,21 +1138,21 @@ fn eval_args(cx: &mut Context, ec: &mut ExecCtx, args: &[CallArg]) -> JsResult<V
 }
 
 fn eval_call(cx: &mut Context, ec: &mut ExecCtx, callee: &Expr, args: &[CallArg], optional: bool) -> JsResult<JSValue> {
-    if matches!(callee, Expr::Super(_)) {
+    if let Expr::Super(_) = callee {
         return eval_super_call(cx, ec, args);
     }
     if take_bail() {
         return Ok(JSValue::Undefined);
     }
-    // method call: `obj.m()` — receiver is obj; plain `f()` → this=undefined
+    // method call → receiver is the base; plain `f()` → this = undefined
     let mut this = JSValue::Undefined;
     let f = match callee {
         Expr::Member { obj, prop, optional: mo, .. } => {
-            let base = eval_expr(cx, ec, obj)?;
             if matches!(**obj, Expr::Super(_)) {
                 this = ec.this.clone();
                 super_member_get(cx, ec, prop)?
             } else {
+                let base = eval_expr(cx, ec, obj)?;
                 if base.is_nullish() {
                     if *mo || optional {
                         bail();
@@ -1125,7 +1163,10 @@ fn eval_call(cx: &mut Context, ec: &mut ExecCtx, callee: &Expr, args: &[CallArg]
                 this = base.clone();
                 match prop {
                     MemberProp::Private(a) => private_get(cx, base, a)?,
-                    _ => cx.get(base, member_key(cx, ec, prop)?)?,
+                    _ => {
+                        let key = member_key(cx, ec, prop)?;
+                        cx.get(base, key)?
+                    }
                 }
             }
         }
@@ -1139,40 +1180,52 @@ fn eval_call(cx: &mut Context, ec: &mut ExecCtx, callee: &Expr, args: &[CallArg]
     cx.call(f, this, &argv)
 }
 
-/// `super.m` / `super[k]`: OrdinaryGet on the home object's prototype with
-/// the current `this` as receiver.
+/// `super.m` / `super[k]`: OrdinaryGet on the home object's prototype, with
+/// the current `this` as receiver (setters fire against `this`).
 fn super_member_get(cx: &mut Context, ec: &ExecCtx, prop: &MemberProp) -> JsResult<JSValue> {
     let home = home_of(cx, ec)?;
     let proto = cx.heap.proto_of(home).flatten().ok_or_else(|| JsError::type_err("'super' has no prototype"))?;
     match prop {
         MemberProp::Private(a) => private_get(cx, JSValue::Object(proto), a),
         _ => {
-            let key = member_key(cx, &mut ec.clone(), prop)?;
-            cx.get(JSValue::Object(proto), key).or_else(|_| cx.get(ec.this.clone(), key))
+            let mut pec = ec.clone();
+            let key = member_key(cx, &mut pec, prop)?;
+            cx.get(JSValue::Object(proto), key)
         }
     }
 }
 
-/// Run `super(...)`: the base constructor on our allocated `this`.
+/// `super(...)`: invoke the base constructor on our allocated `this`.
 fn eval_super_call(cx: &mut Context, ec: &mut ExecCtx, args: &[CallArg]) -> JsResult<JSValue> {
     let argv = eval_args(cx, ec, args)?;
     let base = ec.env.get(cx, &Atom::from("super"))?;
     let bo = base.as_object().ok_or_else(|| JsError::type_err("Class has no base constructor"))?;
-    if cx.is_ctor(bo) && !matches!(cx.heap.get(bo), Some(ObjectData::Function { func, .. }) if matches!(func.flavor, crate::object::FnFlavor::Js(_))) {
-        // native base: construct, then adopt its own properties onto `this`
-        let nt = ec.new_target.clone();
-        let made = cx.construct(base.clone(), &argv, if nt.is_undefined() { None } else { Some(nt) })?;
-        let mo = made.as_object().unwrap();
-        let this_o = cx.to_object(ec.this.clone())?;
-        for k in cx.own_property_names(mo) {
-            let hk = cx.to_property_key(k.clone())?;
-            if let Some(p) = cx.heap.own_prop(mo, &hk).cloned() {
-                cx.define(this_o, hk, p);
-            }
-        }
+    let base_is_js = matches!(
+        cx.heap.get(bo),
+        Some(ObjectData::Function { func, .. }) if matches!(func.flavor, FnFlavor::Js(_))
+    );
+    if base_is_js {
+        // plain call: `this` stays ours, `new.target` stays visible
+        stage_new_target(bo, ec.new_target.clone());
+        let r = cx.call(base, ec.this.clone(), &argv);
+        unstage_new_target(bo);
+        r?;
         return Ok(JSValue::Undefined);
     }
-    cx.call(base, ec.this.clone(), &argv)?;
+    // native base: construct, then adopt own properties onto `this`
+    let nt = ec.new_target.clone();
+    let made = cx.construct(base, &argv, if nt.is_undefined() { None } else { Some(nt) })?;
+    let mo = made.as_object().unwrap();
+    let this_o = cx.to_object(ec.this.clone())?;
+    let names = cx.own_property_names(mo);
+    let mv = JSValue::Object(mo);
+    for k in names {
+        let hk = cx.to_property_key(k.clone())?;
+        if let Some(p) = cx.heap.own_prop(mo, &hk).cloned() {
+            cx.define(this_o, hk, p);
+        }
+        let _ = mv.clone();
+    }
     Ok(JSValue::Undefined)
 }
 
@@ -1189,11 +1242,13 @@ fn home_of(cx: &Context, ec: &ExecCtx) -> JsResult<JSObject> {
 
 fn eval_template(cx: &mut Context, ec: &mut ExecCtx, parts: &[Rc<str>], exprs: &[Expr], tag: Option<&Expr>) -> JsResult<JSValue> {
     if let Some(t) = tag {
-        // tagged template: f`...` → f(["s0",...], v0, ...)
+        // tagged template: f`a${x}` → f(["a", ""], x); `raw` mirrors cooked
+        // (gap: the AST stores only cooked parts)
         let strs = cx.new_array_of(parts.iter().map(|p| JSValue::Str(p.clone())).collect());
         let so = strs.as_object().unwrap();
         let raw = cx.new_array_of(parts.iter().map(|p| JSValue::Str(p.clone())).collect());
-        cx.define(so, HeapKey::Atom(cx.intern("raw")), Prop::data(raw, PropFlags::READ_ONLY));
+        let raw_key = cx.intern("raw");
+        cx.define(so, HeapKey::Atom(raw_key), Prop::data(raw, PropFlags::READ_ONLY));
         let mut argv = vec![strs];
         for x in exprs {
             argv.push(eval_expr(cx, ec, x)?);
@@ -1215,21 +1270,23 @@ fn eval_template(cx: &mut Context, ec: &mut ExecCtx, parts: &[Rc<str>], exprs: &
 fn compile_regexp(cx: &mut Context, pattern: &str, flags: &str, loc: crate::ast::Loc) -> JsResult<JSValue> {
     let re = crate::regexp::compile(pattern, crate::regexp::LreFlags::parse(flags))
         .map_err(|e| JsError::syntax(format!("Invalid regular expression: {}", e), loc))?;
+    let proto = cx.realm().regexp_proto;
     Ok(JSValue::Object(cx.heap.alloc(ObjectData::RegExp {
         shape: Shape::new(ObjKind::RegExp, Atom::from("RegExp")),
-        proto: Some(cx.realm().regexp_proto),
-        props: PropMap::new(),
+        proto: Some(proto),
+        props: crate::object::PropMap::new(),
         source: Rc::from(pattern),
         flags: Rc::from(flags),
         re: Some(Rc::new(re)),
     })))
 }
 
-/// Dynamic `import(spec)`: read the file next to the running script, parse
-/// and run it sloppy against the global, then snapshot its globals (or its
-/// explicit exports) into a plain namespace object.
+/// Dynamic `import(spec)`: read the file beside the running script, parse and
+/// run it, then snapshot its explicit exports (or all new globals for a plain
+/// script) into a namespace object. No module graph / live bindings.
 fn eval_import_call(cx: &mut Context, ec: &mut ExecCtx, spec: &Expr) -> JsResult<JSValue> {
-    let spec_s = cx.to_string(eval_expr(cx, ec, spec)?)?;
+    let v0 = eval_expr(cx, ec, spec)?;
+    let spec_s = cx.to_string(v0)?;
     let path = {
         let p = std::path::Path::new(spec_s.as_ref());
         if p.is_absolute() {
@@ -1250,125 +1307,113 @@ fn eval_import_call(cx: &mut Context, ec: &mut ExecCtx, spec: &Expr) -> JsResult
         Ok(prog) => {
             let env = Environment::new(None, true);
             hoist_var_scope(cx, &prog.stmts, &env);
+            declare_let(&prog.stmts, &env);
             let mut seec = ExecCtx::new(env.clone(), cx.global_value());
             seec.in_strict = prog.strict || cx.strict;
+            let mut err: Option<JsError> = None;
             for st in &prog.stmts {
                 if let Err(e) = eval_stmt(cx, &mut seec, st) {
-                    cx.filename = saved;
-                    return Err(e);
+                    err = Some(e);
+                    break;
                 }
             }
-            let ns = cx.new_plain();
-            let nso = ns.as_object().unwrap();
-            let exports: Vec<(Atom, Atom)> = prog
-                .exports
-                .iter()
-                .flat_map(|ex| match ex {
-                    ExportDecl::Named { names } => names.clone(),
-                    ExportDecl::DefaultFunc(f) => f.name.clone().map(|n| (n, Atom::from("default"))).into_iter().collect(),
-                    ExportDecl::DefaultClass(c) => c.name.clone().map(|n| (n, Atom::from("default"))).into_iter().collect(),
-                    ExportDecl::Var { decls, .. } => decls.iter().flat_map(|d| crate::runtime::bind_names(&d.target)).map(|n| (n.clone(), n)).collect(),
-                    ExportDecl::Func(f) => f.name.clone().map(|n| (n.clone(), n)).into_iter().collect(),
-                    ExportDecl::Class(c) => c.name.clone().map(|n| (n.clone(), n)).into_iter().collect(),
-                    ExportDecl::DefaultExpr(_) | ExportDecl::All { .. } => Vec::new(),
-                })
-                .collect();
-            if exports.is_empty() {
-                // sloppy script: snapshot the globals it ran under
-                let g = cx.realm().global;
-                for k in cx.own_keys(g) {
-                    let hk = cx.to_property_key(k.clone())?;
-                    let v = cx.get(JSValue::Object(g), k)?;
-                    cx.define(nso, hk, Prop::data(v, PropFlags::DEFAULT));
+            let res = match err {
+                Some(e) => Err(e),
+                None => {
+                    let ns = cx.new_plain();
+                    let nso = ns.as_object().unwrap();
+                    let exports: Vec<(Atom, Atom)> = prog
+                        .exports
+                        .iter()
+                        .flat_map(|ex| match ex {
+                            ExportDecl::Named { names } => names.clone(),
+                            ExportDecl::DefaultFunc(f) => f.name.clone().map(|n| (n, Atom::from("default"))).into_iter().collect(),
+                            ExportDecl::DefaultClass(c) => c.name.clone().map(|n| (n, Atom::from("default"))).into_iter().collect(),
+                            ExportDecl::Var { decls, .. } => decls.iter().flat_map(|d| crate::runtime::bind_names(&d.target)).map(|n| (n.clone(), n)).collect(),
+                            ExportDecl::Func(f) => f.name.clone().map(|n| (n.clone(), n.clone())).into_iter().collect(),
+                            ExportDecl::Class(c) => c.name.clone().map(|n| (n.clone(), n.clone())).into_iter().collect(),
+                            ExportDecl::DefaultExpr(_) | ExportDecl::All { .. } => Vec::new(),
+                        })
+                        .collect();
+                    if exports.is_empty() {
+                        let g = cx.realm().global;
+                        for k in cx.own_keys(g) {
+                            let v = cx.get(JSValue::Object(g), k.clone())?;
+                            let hk = cx.to_property_key(k)?;
+                            cx.define(nso, hk, Prop::data(v, PropFlags::DEFAULT));
+                        }
+                    } else {
+                        for (local, exported) in exports {
+                            let v = seec.env.get(cx, &local).unwrap_or(JSValue::Undefined);
+                            let ek = exported.0.clone();
+                            let hk = cx.to_property_key(JSValue::Str(ek))?;
+                            cx.define(nso, hk, Prop::data(v, PropFlags::DEFAULT));
+                        }
+                    }
+                    Ok(ns)
                 }
-            } else {
-                for (local, exported) in exports {
-                    let v = seec.env.get(cx, &local).unwrap_or(JSValue::Undefined);
-                    let hk = cx.to_property_key(JSValue::Str(exported.0))?;
-                    cx.define(nso, hk, Prop::data(v, PropFlags::DEFAULT));
-                }
-            }
-            Ok(ns)
+            };
+            cx.filename = saved;
+            res
         }
-        Err(e) => Err(e),
+        Err(e) => {
+            cx.filename = saved;
+            Err(e)
+        }
     };
-    cx.filename = saved;
     r
 }
 
 // ——— classes ———
 
-/// Build a class: a real JS constructor whose body initialises instance fields
-/// (and forwards `super(...$args)` when there is no explicit constructor),
-/// methods on `.prototype`, statics and static fields on the constructor,
-/// private names as hidden `#name` properties.
+/// Build a class: a real JS constructor whose generated body initializes
+/// instance fields (and forwards `super(...$args)` when there is no explicit
+/// constructor). Methods live on `.prototype`; statics and static fields land
+/// on the constructor. Private names are hidden `#name` properties.
 fn eval_class(cx: &mut Context, ec: &mut ExecCtx, c: &ClassDecl) -> JsResult<JSValue> {
     let loc = c.loc;
     let mut super_v = JSValue::Undefined;
     if let Some(sc) = &c.super_class {
         super_v = eval_expr(cx, ec, sc)?;
-        if !super_v.is_undefined() && !super_v.is_object() {
+        if !super_v.is_undefined() && !super_v.is_object() && !super_v.is_null() {
             return Err(JsError::type_err("Class extends value is not a constructor or null"));
         }
     }
-    let ctor_def = c.elements.iter().find(|el| !el.is_static && matches!(el.kind, ClassElementKind::Method(_)) && key_is(el, "constructor"));
-    let fields: Vec<&crate::ast::ClassElement> = c.elements.iter().filter(|el| !el.is_static && matches!(el.kind, ClassElementKind::Field(_))).collect();
-    // instance fields: `this.k = init`
-    let field_stmts: Vec<Stmt> = fields
+    let ctor_def = c
+        .elements
         .iter()
-        .map(|el| {
-            let prop = member_prop_of(cx, ec, &el.key)?;
-            let init = match &el.kind {
-                ClassElementKind::Field(f) => f.init.clone().unwrap_or(Expr::Null(loc)),
-                _ => Expr::Null(loc),
-            };
-            Ok(Stmt::Expr {
-                expr: Expr::Assign {
-                    target: Box::new(AssignTarget::Member { obj: Box::new(Expr::This(loc)), prop, computed: false, optional: false, loc }),
-                    op: AssignOp::Set,
-                    value: Box::new(init),
-                    loc,
-                },
-                loc,
-            })
-        })
-        .collect::<JsResult<Vec<_>>>()?;
-    let params: Vec<crate::ast::FormalParam> = match ctor_def {
+        .find(|el| !el.is_static && matches!(el.kind, ClassElementKind::Method(_)) && key_is(el, "constructor"));
+    let field_stmts = field_initializers(c, loc)?;
+    let params: Vec<FormalParam> = match ctor_def {
         Some(el) => match &el.kind {
             ClassElementKind::Method(m) => m.params.clone(),
             _ => Vec::new(),
         },
-        None => vec![crate::ast::FormalParam { pattern: ParamPattern::Ident(Atom::from("$args")), default: None, rest: true }],
+        None => vec![FormalParam { pattern: ParamPattern::Ident(Atom::from("$args")), default: None, rest: true }],
     };
     let mut ctor_body: Vec<Stmt> = Vec::new();
-    if super_v.is_object() {
-        if ctor_def.is_none() {
-            ctor_body.push(Stmt::Expr {
-                expr: Expr::Call {
-                    callee: Box::new(Expr::Super(loc)),
-                    args: vec![CallArg::Spread(Expr::Ident(Atom::from("$args"), loc))],
-                    optional: false,
-                    loc,
-                },
+    if super_v.is_object() && ctor_def.is_none() {
+        ctor_body.push(Stmt::Expr {
+            expr: Expr::Call {
+                callee: Box::new(Expr::Super(loc)),
+                args: vec![CallArg::Spread(Expr::Ident(Atom::from("$args"), loc))],
+                optional: false,
                 loc,
-            });
-        }
-        ctor_body.extend(field_stmts);
-    } else {
-        ctor_body.extend(field_stmts);
+            },
+            loc,
+        });
     }
+    // gap: fields run before an explicit constructor body, not after its super()
+    ctor_body.extend(field_stmts);
     if let Some(el) = ctor_def {
         if let ClassElementKind::Method(m) = &el.kind {
             ctor_body.extend(m.body.stmts.clone());
         }
     }
-    // ctor env: defines `super` and the class name for recursion / super calls
+    // the constructor's closure env binds `super` and the class name
     let ctor_env = Environment::new(Some(ec.env.clone()), false);
     if super_v.is_object() {
         ctor_env.define(&Atom::from("super"), VarSlot { value: super_v.clone(), kind: SlotKind::Const, initialized: true });
-    }
-    if let Some(n) = &c.name {
-        ctor_env.define(n, VarSlot { value: JSValue::Undefined, kind: SlotKind::Const, initialized: false });
     }
     let body = Rc::new(FnBody {
         params,
@@ -1383,8 +1428,15 @@ fn eval_class(cx: &mut Context, ec: &mut ExecCtx, c: &ClassDecl) -> JsResult<JSV
     if let Some(n) = &c.name {
         ctor_env.define(n, VarSlot { value: ctor.clone(), kind: SlotKind::Const, initialized: true });
     }
-    // prototype chain for `extends`
-    if let Some(bo) = super_v.as_object() {
+    // prototype chain for `extends` (`extends null` → instances have no proto)
+    if super_v.is_null() {
+        let proto_v = cx.get(ctor.clone(), JSValue::from("prototype"))?;
+        if let Some(po) = proto_v.as_object() {
+            if let Some(ObjectData::Ordinary { proto, .. }) = cx.heap.get_mut(po) {
+                *proto = None;
+            }
+        }
+    } else if let Some(bo) = super_v.as_object() {
         if let Some(ObjectData::Function { proto: fp, .. }) = cx.heap.get_mut(ctor_o) {
             *fp = Some(bo);
         }
@@ -1396,7 +1448,7 @@ fn eval_class(cx: &mut Context, ec: &mut ExecCtx, c: &ClassDecl) -> JsResult<JSV
             }
         }
     }
-    // methods / accessors / private methods
+    // methods / accessors
     let proto_v = cx.get(ctor.clone(), JSValue::from("prototype"))?;
     let proto_o = proto_v.as_object().unwrap();
     let mut inst_acc: Vec<(HeapKey, JSValue, JSValue)> = Vec::new();
@@ -1408,7 +1460,10 @@ fn eval_class(cx: &mut Context, ec: &mut ExecCtx, c: &ClassDecl) -> JsResult<JSV
         let target = if el.is_static { ctor_o } else { proto_o };
         let key = match &el.key {
             PropKey::Private(a) => HeapKey::Atom(private_atom(cx, a)),
-            k => cx.to_property_key(obj_key_value(cx, ec, k)?)?,
+            k => {
+                let kv = obj_key_value(cx, ec, k)?;
+                cx.to_property_key(kv)?
+            }
         };
         match &el.kind {
             ClassElementKind::Method(m) => {
@@ -1416,12 +1471,20 @@ fn eval_class(cx: &mut Context, ec: &mut ExecCtx, c: &ClassDecl) -> JsResult<JSV
                 cx.define(target, key, Prop::data(f, PropFlags::HIDDEN));
             }
             ClassElementKind::Getter(m) => {
-                let acc = if el.is_static { &mut stat_acc } else { &mut inst_acc };
-                acc.push((key, make_method(cx, ec, m, target), JSValue::Undefined));
+                let f = make_method(cx, ec, m, target);
+                if el.is_static {
+                    stat_acc.push((key, f, JSValue::Undefined));
+                } else {
+                    inst_acc.push((key, f, JSValue::Undefined));
+                }
             }
             ClassElementKind::Setter(m) => {
-                let acc = if el.is_static { &mut stat_acc } else { &mut inst_acc };
-                acc.push((key, JSValue::Undefined, make_method(cx, ec, m, target)));
+                let f = make_method(cx, ec, m, target);
+                if el.is_static {
+                    stat_acc.push((key, JSValue::Undefined, f));
+                } else {
+                    inst_acc.push((key, JSValue::Undefined, f));
+                }
             }
             ClassElementKind::Field(_) => {}
             ClassElementKind::StaticInit(b) => {
@@ -1433,31 +1496,65 @@ fn eval_class(cx: &mut Context, ec: &mut ExecCtx, c: &ClassDecl) -> JsResult<JSV
     }
     merge_accessors(cx, proto_o, inst_acc);
     merge_accessors(cx, ctor_o, stat_acc);
-    // static fields evaluate now, with `this` = the constructor
+    // static fields / static blocks, `this` = the constructor
     for el in &c.elements {
         if !el.is_static {
             continue;
         }
-        if let ClassElementKind::Field(f) = &el.kind {
-            let key = match &el.key {
-                PropKey::Private(a) => HeapKey::Atom(private_atom(cx, a)),
-                k => cx.to_property_key(obj_key_value(cx, ec, k)?)?,
-            };
-            let v = match &f.init {
-                Some(e) => {
-                    let mut child = ec.clone();
-                    child.this = ctor.clone();
-                    eval_expr(cx, &mut child, e)?
-                }
-                None => JSValue::Undefined,
-            };
-            cx.define(ctor_o, key, Prop::data(v, PropFlags::DEFAULT));
+        match &el.kind {
+            ClassElementKind::Field(f) => {
+                let key = match &el.key {
+                    PropKey::Private(a) => HeapKey::Atom(private_atom(cx, a)),
+                    k => {
+                        let kv = obj_key_value(cx, ec, k)?;
+                        cx.to_property_key(kv)?
+                    }
+                };
+                let v = match &f.init {
+                    Some(e) => {
+                        let mut child = ec.clone();
+                        child.this = ctor.clone();
+                        eval_expr(cx, &mut child, e)?
+                    }
+                    None => JSValue::Undefined,
+                };
+                cx.define(ctor_o, key, Prop::data(v, PropFlags::DEFAULT));
+            }
+            ClassElementKind::StaticInit(b) => {
+                let mut child = ec.clone();
+                child.this = ctor.clone();
+                run_seq(cx, &mut child, &b.stmts)?;
+            }
+            _ => {}
         }
     }
     Ok(ctor)
 }
 
-fn key_is(el: &crate::ast::ClassElement, name: &str) -> bool {
+fn field_initializers(c: &ClassDecl, loc: crate::ast::Loc) -> JsResult<Vec<Stmt>> {
+    let mut out = Vec::new();
+    for el in &c.elements {
+        if el.is_static {
+            continue;
+        }
+        if let ClassElementKind::Field(f) = &el.kind {
+            let prop = member_prop_of(&el.key)?;
+            let init = f.init.clone().unwrap_or(Expr::Null(loc));
+            out.push(Stmt::Expr {
+                expr: Expr::Assign {
+                    target: Box::new(AssignTarget::Member { obj: Box::new(Expr::This(loc)), prop, computed: false, optional: false, loc }),
+                    op: AssignOp::Set,
+                    value: Box::new(init),
+                    loc,
+                },
+                loc,
+            });
+        }
+    }
+    Ok(out)
+}
+
+fn key_is(el: &ClassElement, name: &str) -> bool {
     match &el.key {
         PropKey::Ident(a) => a.as_str() == name,
         PropKey::Str(s) => s.as_ref() == name,
@@ -1465,7 +1562,7 @@ fn key_is(el: &crate::ast::ClassElement, name: &str) -> bool {
     }
 }
 
-fn member_prop_of(cx: &mut Context, ec: &mut ExecCtx, k: &PropKey) -> JsResult<MemberProp> {
+fn member_prop_of(k: &PropKey) -> JsResult<MemberProp> {
     match k {
         PropKey::Ident(a) => Ok(MemberProp::Ident(a.clone())),
         PropKey::Private(a) => Ok(MemberProp::Private(a.clone())),
@@ -1476,12 +1573,14 @@ fn member_prop_of(cx: &mut Context, ec: &mut ExecCtx, k: &PropKey) -> JsResult<M
 }
 
 fn private_atom(cx: &mut Context, a: &Atom) -> Atom {
-    cx.intern(&format!("#{a}"))
+    let s = format!("#{}", a.as_str());
+    cx.intern(&s)
 }
 
 fn private_get(cx: &mut Context, base: JSValue, name: &Atom) -> JsResult<JSValue> {
     let oo = cx.to_object(base)?;
-    let k = HeapKey::Atom(private_atom(cx, name));
+    let a = private_atom(cx, name);
+    let k = HeapKey::Atom(a);
     match cx.heap.own_prop(oo, &k) {
         Some(Prop::Data { value, .. }) => Ok(value.clone()),
         _ => Err(JsError::type_err(format!("Cannot read private member #{} from an object that does not have it", name.as_str()))),
@@ -1490,10 +1589,11 @@ fn private_get(cx: &mut Context, base: JSValue, name: &Atom) -> JsResult<JSValue
 
 // ——— function invocation ———
 
-/// Invoke a JS function: a fresh var scope over the closure env, positional
-/// parameters bound left-to-right with defaults and trailing rest, an
-/// `arguments` binding for non-arrows, body hoisting, then the body with
-/// `return` absorbed and stray `break`/`continue` rejected.
+/// Invoke a JS function: fresh var scope over the closure env, positional
+/// parameters bound left-to-right (default when the incoming arg is
+/// `undefined`, trailing rest gathers), `arguments` for non-arrows, body
+/// hoisting, then the body with `return` absorbed; a stray `break`/`continue`
+/// raises `TypeError`.
 pub fn eval_function(
     cx: &mut Context,
     func: JSObject,
@@ -1509,8 +1609,7 @@ pub fn eval_function(
     let var_env = Environment::new(Some(captured.clone()), true);
     let strict = cx.strict;
     // sloppy-mode `this` boxes to the global object
-    let this = if !strict && this.is_undefined() { cx.global_value() } else { this.clone() };
-    let peek_ec = || ExecCtx::new(var_env.clone(), this.clone());
+    let this = if !strict && this.is_undefined() { cx.global_value() } else { this };
     let mut rest_at: Option<usize> = None;
     for (i, p) in body.params.iter().enumerate() {
         if p.rest {
@@ -1518,32 +1617,40 @@ pub fn eval_function(
             break;
         }
         let mut v = args.get(i).cloned().unwrap_or(JSValue::Undefined);
-        // default applies when the incoming arg is undefined (or absent)
         if v.is_undefined() {
             if let Some(d) = &p.default {
-                v = eval_expr(cx, &mut peek_ec(), d)?;
+                let mut pec = ExecCtx::new(var_env.clone(), this.clone());
+                v = eval_expr(cx, &mut pec, d)?;
             }
         }
         match &p.pattern {
             ParamPattern::Ident(a) => var_env.define(a, VarSlot { value: v, kind: SlotKind::Param, initialized: true }),
-            ParamPattern::Destruct(pat) => bind_pattern(cx, &mut peek_ec(), pat, v, &var_env, BindMode::Param)?,
+            ParamPattern::Destruct(pat) => {
+                let mut pec = ExecCtx::new(var_env.clone(), this.clone());
+                bind_pattern(cx, &mut pec, pat, v, &var_env, BindMode::Param)?;
+            }
         }
     }
     if let Some(i) = rest_at {
         let ra = rest_array(cx, args, i);
         match &body.params[i].pattern {
             ParamPattern::Ident(a) => var_env.define(a, VarSlot { value: ra, kind: SlotKind::Param, initialized: true }),
-            ParamPattern::Destruct(pat) => bind_pattern(cx, &mut peek_ec(), pat, ra, &var_env, BindMode::Param)?,
+            ParamPattern::Destruct(pat) => {
+                let mut pec = ExecCtx::new(var_env.clone(), this.clone());
+                bind_pattern(cx, &mut pec, pat, ra, &var_env, BindMode::Param)?;
+            }
         }
     }
     if !body.is_arrow {
-        var_env.define(&Atom::from("arguments"), VarSlot { value: cx.new_array_of(args.to_vec()), kind: SlotKind::Var, initialized: true });
+        let arguments = cx.new_array_of(args.to_vec());
+        var_env.define(&Atom::from("arguments"), VarSlot { value: arguments, kind: SlotKind::Var, initialized: true });
     }
     hoist_var_scope(cx, &body.body.stmts, &var_env);
-    let mut ec = ExecCtx::new(var_env.clone(), this.clone());
+    declare_let(&body.body.stmts, &var_env);
+    let mut ec = ExecCtx::new(var_env, this.clone());
     ec.in_strict = strict;
     ec.cur_func = Some(func);
-    ec.new_target = take_new_target(cx, func);
+    ec.new_target = take_new_target(func);
     if body.is_expr_body {
         if let Some(Stmt::Expr { expr, .. }) = body.body.stmts.first() {
             return eval_expr(cx, &mut ec, expr);
@@ -1563,19 +1670,8 @@ pub fn eval_function(
     Ok(result)
 }
 
-fn take_new_target(cx: &Context, func: JSObject) -> JSValue {
-    NEW_TARGETS.with(|s| {
-        let mut v = s.borrow_mut();
-        match v.last() {
-            Some((f, _)) if *f == func => v.pop().map(|(_, nt)| nt).unwrap_or(JSValue::Undefined),
-            _ => JSValue::Undefined,
-        }
-    })
-}
-
-/// Location of a statement's `loc` field (for the few sites that report one).
-fn loc(st: &Stmt) -> crate::ast::Loc {
-    use crate::ast::Loc;
+/// Location carried by a statement, for error reporting sites.
+fn st_loc(st: &Stmt) -> crate::ast::Loc {
     match st {
         Stmt::Expr { loc, .. }
         | Stmt::Empty(loc)
@@ -1599,17 +1695,4 @@ fn loc(st: &Stmt) -> crate::ast::Loc {
         Stmt::FunctionDef(f) => f.loc,
         Stmt::ClassDef(c) => c.loc,
     }
-}
-
-#[allow(dead_code)]
-fn _unused(
-    _: &ExecCtx,
-    _: Dense,
-    _: &ForStmt,
-) {
-    // marker: keeps the destructure imports honest in rustdoc builds
-    let _: Option<fn(&mut Context, JSValue) -> Option<Vec<JSValue>>> = Some(dense_elems);
-    let _: Option<fn(&mut Context, JSObject, &[HeapKey]) -> JSValue> = Some(leftover);
-
-    enum Dense {}
 }

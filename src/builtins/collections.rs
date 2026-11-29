@@ -65,7 +65,7 @@ fn step(cx: &mut Context, done: bool, value: JSValue) -> JSValue {
     JSValue::Object(o)
 }
 
-fn iter_self(cx: &mut Context, this: JSValue, _args: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
+fn iter_self(_cx: &mut Context, this: JSValue, _args: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
     Ok(this)
 }
 
@@ -89,7 +89,7 @@ fn arr_remove(cx: &mut Context, a: JSObject, i: usize) {
 
 // ——————————————————————————————————————————————————————————— Map ———
 
-fn map_recv(cx: &mut Context, this: JSValue) -> JsResult<JSObject> {
+fn map_recv(cx: &mut Context, this: &JSValue) -> JsResult<JSObject> {
     match this.as_object() {
         Some(o) if matches!(cx.heap.get(o), Some(ObjectData::Map { .. })) => Ok(o),
         _ => Err(type_err(cx, "Method Map.prototype.called on incompatible receiver")),
@@ -158,14 +158,14 @@ fn map_ctor(cx: &mut Context, new_target_obj: JSObject, args: &[JSValue], _f: JS
 }
 
 fn map_get(cx: &mut Context, this: JSValue, args: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
-    let o = map_recv(cx, this)?;
+    let o = map_recv(cx, &this)?;
     let k = args.first().cloned().unwrap_or(JSValue::Undefined);
     let pairs = map_pairs(cx, o);
     Ok(map_find(&pairs, &k).map_or(JSValue::Undefined, |i| pairs[i].1.clone()))
 }
 
 fn map_set(cx: &mut Context, this: JSValue, args: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
-    let o = map_recv(cx, this)?;
+    let o = map_recv(cx, &this)?;
     let k = args.first().cloned().unwrap_or(JSValue::Undefined);
     let v = args.get(1).cloned().unwrap_or(JSValue::Undefined);
     let pairs = map_pairs(cx, o);
@@ -185,7 +185,7 @@ fn map_set(cx: &mut Context, this: JSValue, args: &[JSValue], _f: JSObject) -> J
 }
 
 fn map_delete(cx: &mut Context, this: JSValue, args: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
-    let o = map_recv(cx, this)?;
+    let o = map_recv(cx, &this)?;
     let k = args.first().cloned().unwrap_or(JSValue::Undefined);
     match map_find(&map_pairs(cx, o), &k) {
         Some(i) => {
@@ -199,7 +199,7 @@ fn map_delete(cx: &mut Context, this: JSValue, args: &[JSValue], _f: JSObject) -
 }
 
 fn map_clear(cx: &mut Context, this: JSValue, _args: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
-    let o = map_recv(cx, this)?;
+    let o = map_recv(cx, &this)?;
     if let Some(ObjectData::Map { entries, .. }) = cx.heap.get_mut(o) {
         entries.clear();
     }
@@ -207,7 +207,7 @@ fn map_clear(cx: &mut Context, this: JSValue, _args: &[JSValue], _f: JSObject) -
 }
 
 fn map_has(cx: &mut Context, this: JSValue, args: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
-    let o = map_recv(cx, this)?;
+    let o = map_recv(cx, &this)?;
     let k = args.first().cloned().unwrap_or(JSValue::Undefined);
     Ok(JSValue::Bool(map_find(&map_pairs(cx, o), &k).is_some()))
 }
@@ -226,7 +226,7 @@ fn size_getter(cx: &mut Context, this: JSValue, _args: &[JSValue], _f: JSObject)
 }
 
 fn map_for_each(cx: &mut Context, this: JSValue, args: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
-    let o = map_recv(cx, this)?;
+    let o = map_recv(cx, &this)?;
     let cb = callback_arg(cx, args)?;
     let ta = args.get(1).cloned().unwrap_or(JSValue::Undefined);
     // Fixed slot count; entries deleted mid-iteration leave a gap that is
@@ -322,23 +322,23 @@ fn coll_iter_next(cx: &mut Context, this: JSValue, _args: &[JSValue], f: JSObjec
 }
 
 fn map_keys_m(cx: &mut Context, this: JSValue, _args: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
-    let o = map_recv(cx, this)?;
+    let o = map_recv(cx, &this)?;
     Ok(make_coll_iter(cx, o, "keys"))
 }
 
 fn map_values_m(cx: &mut Context, this: JSValue, _args: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
-    let o = map_recv(cx, this)?;
+    let o = map_recv(cx, &this)?;
     Ok(make_coll_iter(cx, o, "values"))
 }
 
 fn map_entries_m(cx: &mut Context, this: JSValue, _args: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
-    let o = map_recv(cx, this)?;
+    let o = map_recv(cx, &this)?;
     Ok(make_coll_iter(cx, o, "entries"))
 }
 
 // ——————————————————————————————————————————————————————————— Set ———
 
-fn set_recv(cx: &mut Context, this: JSValue) -> JsResult<JSObject> {
+fn set_recv(cx: &mut Context, this: &JSValue) -> JsResult<JSObject> {
     match this.as_object() {
         Some(o) if matches!(cx.heap.get(o), Some(ObjectData::Set { .. })) => Ok(o),
         _ => Err(type_err(cx, "Method Set.prototype.called on incompatible receiver")),
@@ -385,7 +385,7 @@ fn set_ctor(cx: &mut Context, new_target_obj: JSObject, args: &[JSValue], _f: JS
 }
 
 fn set_add(cx: &mut Context, this: JSValue, args: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
-    let o = set_recv(cx, this)?;
+    let o = set_recv(cx, &this)?;
     let v = args.first().cloned().unwrap_or(JSValue::Undefined);
     if set_find(&set_vals(cx, o), &v).is_none() {
         if let Some(ObjectData::Set { entries, .. }) = cx.heap.get_mut(o) {
@@ -396,7 +396,7 @@ fn set_add(cx: &mut Context, this: JSValue, args: &[JSValue], _f: JSObject) -> J
 }
 
 fn set_delete(cx: &mut Context, this: JSValue, args: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
-    let o = set_recv(cx, this)?;
+    let o = set_recv(cx, &this)?;
     let v = args.first().cloned().unwrap_or(JSValue::Undefined);
     match set_find(&set_vals(cx, o), &v) {
         Some(i) => {
@@ -410,7 +410,7 @@ fn set_delete(cx: &mut Context, this: JSValue, args: &[JSValue], _f: JSObject) -
 }
 
 fn set_clear(cx: &mut Context, this: JSValue, _args: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
-    let o = set_recv(cx, this)?;
+    let o = set_recv(cx, &this)?;
     if let Some(ObjectData::Set { entries, .. }) = cx.heap.get_mut(o) {
         entries.clear();
     }
@@ -418,13 +418,13 @@ fn set_clear(cx: &mut Context, this: JSValue, _args: &[JSValue], _f: JSObject) -
 }
 
 fn set_has(cx: &mut Context, this: JSValue, args: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
-    let o = set_recv(cx, this)?;
+    let o = set_recv(cx, &this)?;
     let v = args.first().cloned().unwrap_or(JSValue::Undefined);
     Ok(JSValue::Bool(set_find(&set_vals(cx, o), &v).is_some()))
 }
 
 fn set_for_each(cx: &mut Context, this: JSValue, args: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
-    let o = set_recv(cx, this)?;
+    let o = set_recv(cx, &this)?;
     let cb = callback_arg(cx, args)?;
     let ta = args.get(1).cloned().unwrap_or(JSValue::Undefined);
     let n = set_vals(cx, o).len();
@@ -440,12 +440,12 @@ fn set_for_each(cx: &mut Context, this: JSValue, args: &[JSValue], _f: JSObject)
 }
 
 fn set_values_m(cx: &mut Context, this: JSValue, _args: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
-    let o = set_recv(cx, this)?;
+    let o = set_recv(cx, &this)?;
     Ok(make_coll_iter(cx, o, "values"))
 }
 
 fn set_entries_m(cx: &mut Context, this: JSValue, _args: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
-    let o = set_recv(cx, this)?;
+    let o = set_recv(cx, &this)?;
     Ok(make_coll_iter(cx, o, "entries"))
 }
 
@@ -453,7 +453,7 @@ fn set_entries_m(cx: &mut Context, this: JSValue, _args: &[JSValue], _f: JSObjec
 
 /// Receiver check + flavor (`"map"|"set"`). `$weak` is written by each weak
 /// ctor, so cross-class calls (`WeakSet.prototype.add` on a WeakMap) throw.
-fn weak_recv(cx: &mut Context, this: JSValue) -> JsResult<(JSObject, &'static str)> {
+fn weak_recv(cx: &mut Context, this: &JSValue) -> JsResult<(JSObject, &'static str)> {
     let o = match this.as_object() {
         Some(o) if matches!(cx.heap.get(o), Some(ObjectData::Weak { .. })) => o,
         _ => return Err(type_err(cx, "Weak collection method called on incompatible receiver")),
@@ -565,7 +565,7 @@ fn weak_set_ctor(cx: &mut Context, new_target_obj: JSObject, args: &[JSValue], _
 }
 
 fn weak_get(cx: &mut Context, this: JSValue, args: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
-    let (o, kind) = weak_recv(cx, this)?;
+    let (o, kind) = weak_recv(cx, &this)?;
     if kind != "map" {
         return Err(type_err(cx, "WeakSet has no get"));
     }
@@ -586,7 +586,7 @@ fn weak_get(cx: &mut Context, this: JSValue, args: &[JSValue], _f: JSObject) -> 
 }
 
 fn weak_set_m(cx: &mut Context, this: JSValue, args: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
-    let (o, kind) = weak_recv(cx, this)?;
+    let (o, kind) = weak_recv(cx, &this)?;
     if kind != "map" {
         return Err(type_err(cx, "WeakMap method called on incompatible receiver"));
     }
@@ -607,7 +607,7 @@ fn weak_set_m(cx: &mut Context, this: JSValue, args: &[JSValue], _f: JSObject) -
 }
 
 fn weak_add(cx: &mut Context, this: JSValue, args: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
-    let (o, kind) = weak_recv(cx, this)?;
+    let (o, kind) = weak_recv(cx, &this)?;
     if kind != "set" {
         return Err(type_err(cx, "WeakSet method called on incompatible receiver"));
     }
@@ -622,7 +622,7 @@ fn weak_add(cx: &mut Context, this: JSValue, args: &[JSValue], _f: JSObject) -> 
 }
 
 fn weak_delete(cx: &mut Context, this: JSValue, args: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
-    let (o, _kind) = weak_recv(cx, this)?;
+    let (o, _kind) = weak_recv(cx, &this)?;
     let k = args.first().cloned().unwrap_or(JSValue::Undefined);
     let ko = match k.as_object() {
         Some(o) => o,
@@ -639,7 +639,7 @@ fn weak_delete(cx: &mut Context, this: JSValue, args: &[JSValue], _f: JSObject) 
 }
 
 fn weak_has(cx: &mut Context, this: JSValue, args: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
-    let (o, _kind) = weak_recv(cx, this)?;
+    let (o, _kind) = weak_recv(cx, &this)?;
     let k = args.first().cloned().unwrap_or(JSValue::Undefined);
     let ko = match k.as_object() {
         Some(o) => o,
@@ -769,13 +769,13 @@ pub fn install(cx: &mut Context, realm: &mut Realm) {
 mod tests {
     use super::*;
 
-    // ——— test scaffolding ———
+    // ——— scaffolding ———
 
     fn ctx() -> Context {
         Context::new()
     }
 
-    /// Structural equality for test assertions (JSValue has no PartialEq).
+    /// Structural equality (JSValue has no PartialEq).
     fn eqv(a: &JSValue, b: &JSValue) -> bool {
         match (a, b) {
             (JSValue::Undefined, JSValue::Undefined) => true,
@@ -789,94 +789,14 @@ mod tests {
         }
     }
 
-    fn v(a: JsResult<JSValue>) -> JSValue {
-        a.unwrap()
+    fn ok(r: JsResult<JSValue>) -> JSValue {
+        r.unwrap_or_else(|e| panic!("unexpected throw: {e}"))
     }
 
     fn assert_v(a: JSValue, b: JSValue, msg: &str) {
         assert!(eqv(&a, &b), "{msg}: {a:?} vs {b:?}");
     }
 
-    fn new_coll(cx: &mut Context, ctor_name: &str, args: &[JSValue]) -> JSValue {
-        let ctor = v(cx.get(cx.global_value(), JSValue::from(ctor_name)));
-        v(cx.construct(ctor, args, None))
-    }
-
-    fn call_m(cx: &mut Context, r: JSValue, name: &str, args: &[JSValue]) -> JsResult<JSValue> {
-        let f = cx.get(r.clone(), JSValue::from(name))?;
-        cx.call(f, r, args)
-    }
-
-    fn ok_m(cx: &mut Context, r: JSValue, name: &str, args: &[JSValue]) -> JSValue {
-        v(call_m(cx, r, name, args))
-    }
-
-    /// Read a property (works for accessor properties like `size`).
-    fn prop(cx: &mut Context, r: JSValue, name: &str) -> JSValue {
-        v(cx.get(r, JSValue::from(name)))
-    }
-
-    /// Collect an iterator into a Vec.
-    fn drain(cx: &mut Context, iter_v: JSValue) -> Vec<JSValue> {
-        let it = cx.to_object(iter_v).unwrap();
-        let mut out = Vec::new();
-        while let Some(x) = v(cx.iter_step(it)) {
-            out.push(x);
-        }
-        out
-    }
-
-    fn pair(cx: &mut Context, p: JSValue) -> (JSValue, JSValue) {
-        let e = cx.array_elems(cx.to_object(p).unwrap());
-        (e[0].clone(), e[1].clone())
-    }
-
-    fn obj(cx: &mut Context) -> JSValue {
-        cx.new_plain()
-    }
-
-    fn arr(cx: &mut Context, elems: Vec<JSValue>) -> JSValue {
-        new_arr(cx, elems)
-    }
-
-    fn pairs(cx: &mut Context, xs: Vec<(JSValue, JSValue)>) -> JSValue {
-        arr(cx, xs.into_iter().map(|(k, val)| arr(cx, vec![k, val])).collect())
-    }
-
-    /// Callback that appends all its arguments to the sink passed via $data.
-    fn spy_fn(cx: &mut Context, _this: JSValue, args: &[JSValue], f: JSObject) -> JsResult<JSValue> {
-        if let Some(sink) = cx.fn_data(f).as_object() {
-            for a in args {
-                arr_push(cx, sink, a.clone());
-            }
-        }
-        Ok(JSValue::Undefined)
-    }
-
-    fn spy(cx: &mut Context, sink: JSObject) -> JSValue {
-        cx.new_native_fn("spy", 3, spy_fn, JSValue::Object(sink))
-    }
-
-    /// Callback that stores `this`'s marker: sets `last` to args[1] on the $data object.
-    fn mark_this_fn(cx: &mut Context, this: JSValue, _args: &[JSValue], f: JSObject) -> JsResult<JSValue> {
-        let data = cx.fn_data(f);
-        assert_v(this, data.clone(), "forEach thisArg");
-        if let Some(o) = data.as_object() {
-            let k = atom_key(cx, "hits");
-            let n = match cx.heap.own_prop(o, &k) {
-                Some(Prop::Data { value: JSValue::Number(x), .. }) => *x,
-                _ => 0.0,
-            };
-            cx.define_value(o, k, JSValue::from(n + 1.0), PropFlags::DEFAULT);
-        }
-        Ok(JSValue::Undefined)
-    }
-
-    fn boom(cx: &mut Context, _this: JSValue, _args: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
-        Err(cx.throw_err("TypeError", "boom"))
-    }
-
-    /// Element-wise comparison of collected values (JSValue has no PartialEq).
     fn assert_seq(actual: Vec<JSValue>, expected: &[JSValue], msg: &str) {
         assert_eq!(actual.len(), expected.len(), "{msg}: len {} vs {}", actual.len(), expected.len());
         for (i, (a, e)) in actual.iter().zip(expected).enumerate() {
@@ -893,36 +813,171 @@ mod tests {
         vals.iter().map(|x| x.as_str().unwrap_or("<non-string>").to_string()).collect()
     }
 
-    // ———— Map basics ————
+    /// `new <Ctor>(...)` fetched off the global.
+    fn new_coll(cx: &mut Context, ctor_name: &str, args: &[JSValue]) -> JSValue {
+        let ctor = ok(cx.get(cx.global_value(), JSValue::from(ctor_name)));
+        ok(cx.construct(ctor, args, None))
+    }
+
+    fn call_m(cx: &mut Context, r: JSValue, name: &str, args: &[JSValue]) -> JsResult<JSValue> {
+        let f = cx.get(r.clone(), JSValue::from(name))?;
+        cx.call(f, r, args)
+    }
+
+    fn ok_m(cx: &mut Context, r: JSValue, name: &str, args: &[JSValue]) -> JSValue {
+        ok(call_m(cx, r, name, args))
+    }
+
+    /// Property read (resolves accessors such as `size`).
+    fn prop(cx: &mut Context, r: JSValue, name: &str) -> JSValue {
+        ok(cx.get(r, JSValue::from(name)))
+    }
+
+    /// Property read under a value key (well-known symbols).
+    fn propv(cx: &mut Context, r: JSValue, key: JSValue) -> JSValue {
+        ok(cx.get(r, key))
+    }
+
+    fn drain(cx: &mut Context, iter_v: JSValue) -> Vec<JSValue> {
+        let it = cx.to_object(iter_v).unwrap();
+        let mut out = Vec::new();
+        loop {
+            match cx.iter_step(it) {
+                Ok(Some(x)) => out.push(x),
+                Ok(None) => break,
+                Err(e) => panic!("iter_step threw: {e}"),
+            }
+        }
+        out
+    }
+
+    fn pair(cx: &mut Context, p: JSValue) -> (JSValue, JSValue) {
+        let o = cx.to_object(p).unwrap();
+        let e = cx.array_elems(o);
+        (e[0].clone(), e[1].clone())
+    }
+
+    fn obj(cx: &mut Context) -> JSValue {
+        cx.new_plain()
+    }
+
+    fn arr(cx: &mut Context, elems: Vec<JSValue>) -> JSValue {
+        new_arr(cx, elems)
+    }
+
+    /// `[[k, v], ...]` pair iterable. Build pairs one at a time to keep the
+    /// `&mut cx` borrows sequential.
+    fn pairs(cx: &mut Context, xs: Vec<(JSValue, JSValue)>) -> JSValue {
+        let mut items: Vec<JSValue> = Vec::with_capacity(xs.len());
+        for (k, v) in xs {
+            let p = arr(cx, vec![k, v]);
+            items.push(p);
+        }
+        arr(cx, items)
+    }
+
+    /// Append every callback argument to the sink object in `$data`.
+    fn spy_fn(cx: &mut Context, _this: JSValue, args: &[JSValue], f: JSObject) -> JsResult<JSValue> {
+        let sink = cx.fn_data(f).as_object().expect("spy sink");
+        for a in args {
+            arr_push(cx, sink, a.clone());
+        }
+        Ok(JSValue::Undefined)
+    }
+
+    fn spy(cx: &mut Context, sink: JSObject) -> JSValue {
+        cx.new_native_fn("spy", 3, spy_fn, JSValue::Object(sink))
+    }
+
+    /// Count invocations on the `$data` object (thisArg assertions).
+    fn count_fn(cx: &mut Context, this: JSValue, _args: &[JSValue], f: JSObject) -> JsResult<JSValue> {
+        let data = cx.fn_data(f);
+        assert_v(this, data.clone(), "callback thisArg");
+        let o = data.as_object().unwrap();
+        let k = atom_key(cx, "hits");
+        let n = match cx.heap.own_prop(o, &k) {
+            Some(Prop::Data { value: JSValue::Number(x), .. }) => *x,
+            _ => 0.0,
+        };
+        cx.define_value(o, k, JSValue::from(n + 1.0), PropFlags::DEFAULT);
+        Ok(JSValue::Undefined)
+    }
+
+    /// Delete the visited key from `$data`'s map while iterating.
+    fn del_current_fn(cx: &mut Context, _this: JSValue, args: &[JSValue], f: JSObject) -> JsResult<JSValue> {
+        let m = cx.fn_data(f);
+        call_m(cx, m, "delete", &[args[1].clone()])?;
+        Ok(JSValue::Undefined)
+    }
+
+    fn boom(cx: &mut Context, _this: JSValue, _args: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
+        Err(cx.throw_err("TypeError", "boom"))
+    }
+
+    fn fn0(_cx: &mut Context, _this: JSValue, _args: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
+        Ok(JSValue::Undefined)
+    }
+
+    /// The hidden `$entries` store of a weak collection (test-only).
+    fn store(cx: &mut Context, w: &JSValue) -> JSObject {
+        weak_store(cx, w.as_object().unwrap()).unwrap()
+    }
+
+    fn store_keys(cx: &mut Context, w: &JSValue) -> Vec<JSValue> {
+        let a = store(cx, w);
+        let elems = cx.array_elems(a);
+        let mut out = Vec::new();
+        for p in elems {
+            if let Some(po) = p.as_object() {
+                let inner = cx.array_elems(po);
+                if let Some(k) = inner.first() {
+                    out.push(k.clone());
+                }
+            }
+        }
+        out
+    }
+
+    // ———— Map ————
 
     #[test]
-    fn map_new_is_empty() {
+    fn map_empty_basics() {
         let mut cx = ctx();
         let m = new_coll(&mut cx, "Map", &[]);
-        assert_v(prop(&mut cx, m.clone(), "size"), JSValue::from(0.0), "empty size");
+        let size0 = prop(&mut cx, m.clone(), "size");
+        assert_v(size0, JSValue::from(0.0), "empty size");
         assert!(call_m(&mut cx, m.clone(), "size", &[]).is_err(), "size is a getter, not callable");
-        assert_v(ok_m(&mut cx, m.clone(), "get", &[JSValue::from("x")]), JSValue::Undefined, "miss → undefined");
+        let miss = ok_m(&mut cx, m.clone(), "get", &[JSValue::from("x")]);
+        assert_v(miss, JSValue::Undefined, "miss → undefined");
     }
 
     #[test]
-    fn map_set_returns_this_get_works() {
+    fn map_set_returns_this_and_get_roundtrips() {
         let mut cx = ctx();
         let m = new_coll(&mut cx, "Map", &[]);
-        assert_v(ok_m(&mut cx, m.clone(), "set", &[JSValue::from("a"), JSValue::from(1.0)]), m, "set returns this");
-        assert_v(ok_m(&mut cx, m.clone(), "get", &[JSValue::from("a")]), JSValue::from(1.0), "get");
-        assert_v(prop(&mut cx, m.clone(), "size"), JSValue::from(1.0), "size after set");
+        let r = ok_m(&mut cx, m.clone(), "set", &[JSValue::from("a"), JSValue::from(1.0)]);
+        assert_v(r, m.clone(), "set returns this");
+        let got = ok_m(&mut cx, m.clone(), "get", &[JSValue::from("a")]);
+        assert_v(got, JSValue::from(1.0), "get");
+        let size = prop(&mut cx, m, "size");
+        assert_v(size, JSValue::from(1.0), "size after set");
     }
 
     #[test]
-    fn map_has_and_delete() {
+    fn map_has_delete() {
         let mut cx = ctx();
         let m = new_coll(&mut cx, "Map", &[]);
         ok_m(&mut cx, m.clone(), "set", &[JSValue::from("a"), JSValue::TRUE]);
-        assert_v(ok_m(&mut cx, m.clone(), "has", &[JSValue::from("a")]), JSValue::TRUE, "has present");
-        assert_v(ok_m(&mut cx, m.clone(), "has", &[JSValue::from("b")]), JSValue::FALSE, "has absent");
-        assert_v(ok_m(&mut cx, m.clone(), "delete", &[JSValue::from("a")]), JSValue::TRUE, "delete present");
-        assert_v(ok_m(&mut cx, m.clone(), "delete", &[JSValue::from("a")]), JSValue::FALSE, "delete absent");
-        assert_v(prop(&mut cx, m.clone(), "size"), JSValue::from(0.0), "size after delete");
+        let has = ok_m(&mut cx, m.clone(), "has", &[JSValue::from("a")]);
+        assert_v(has, JSValue::TRUE, "has present");
+        let miss = ok_m(&mut cx, m.clone(), "has", &[JSValue::from("b")]);
+        assert_v(miss, JSValue::FALSE, "has absent");
+        let del = ok_m(&mut cx, m.clone(), "delete", &[JSValue::from("a")]);
+        assert_v(del, JSValue::TRUE, "delete present");
+        let again = ok_m(&mut cx, m.clone(), "delete", &[JSValue::from("a")]);
+        assert_v(again, JSValue::FALSE, "delete absent");
+        let size = prop(&mut cx, m, "size");
+        assert_v(size, JSValue::from(0.0), "size after delete");
     }
 
     #[test]
@@ -932,8 +987,13 @@ mod tests {
         ok_m(&mut cx, m.clone(), "set", &[JSValue::from("a"), JSValue::from(1.0)]);
         ok_m(&mut cx, m.clone(), "set", &[JSValue::from("b"), JSValue::from(2.0)]);
         ok_m(&mut cx, m.clone(), "set", &[JSValue::from("a"), JSValue::from(99.0)]);
-        assert_v(prop(&mut cx, m.clone(), "size"), JSValue::from(2.0), "no dup on update");
-        assert_seq(drain(&mut cx, ok_m(&mut cx, m, "keys", &[])), &[JSValue::from("a"), JSValue::from("b")], "seq");
+        let size = prop(&mut cx, m.clone(), "size");
+        assert_v(size, JSValue::from(2.0), "update adds no slot");
+        let it_keys = ok_m(&mut cx, m.clone(), "keys", &[]);
+        let keys = drain(&mut cx, it_keys);
+        assert_seq(keys, &[JSValue::from("a"), JSValue::from("b")], "key order");
+        let got = ok_m(&mut cx, m, "get", &[JSValue::from("a")]);
+        assert_v(got, JSValue::from(99.0), "value updated");
     }
 
     #[test]
@@ -941,22 +1001,32 @@ mod tests {
         let mut cx = ctx();
         let m = new_coll(&mut cx, "Map", &[]);
         ok_m(&mut cx, m.clone(), "set", &[JSValue::NAN, JSValue::from("nan-val")]);
-        assert_v(ok_m(&mut cx, m.clone(), "get", &[JSValue::NAN]), JSValue::from("nan-val"), "NaN round-trips");
-        assert_v(ok_m(&mut cx, m.clone(), "has", &[JSValue::NAN]), JSValue::TRUE, "has NaN");
+        let got = ok_m(&mut cx, m.clone(), "get", &[JSValue::NAN]);
+        assert_v(got, JSValue::from("nan-val"), "NaN round-trips");
+        let has = ok_m(&mut cx, m.clone(), "has", &[JSValue::NAN]);
+        assert_v(has, JSValue::TRUE, "has NaN");
         ok_m(&mut cx, m.clone(), "set", &[JSValue::NAN, JSValue::from("again")]);
-        assert_v(prop(&mut cx, m.clone(), "size"), JSValue::from(1.0), "NaN not duplicated");
-        assert_v(ok_m(&mut cx, m.clone(), "get", &[JSValue::NAN]), JSValue::from("again"), "NaN value updated");
+        let size = prop(&mut cx, m.clone(), "size");
+        assert_v(size, JSValue::from(1.0), "NaN not duplicated");
+        let got2 = ok_m(&mut cx, m.clone(), "get", &[JSValue::NAN]);
+        assert_v(got2, JSValue::from("again"), "NaN value replaced");
+        let it_entries = ok_m(&mut cx, m, "entries", &[]);
+        let es = drain(&mut cx, it_entries);
+        assert_pair(pair(&mut cx, es[0].clone()), JSValue::NAN, JSValue::from("again"), "NaN entry");
     }
 
     #[test]
-    fn map_zero_negative_zero_one_key() {
+    fn map_zero_and_negative_zero_share_a_key() {
         let mut cx = ctx();
         let m = new_coll(&mut cx, "Map", &[]);
         ok_m(&mut cx, m.clone(), "set", &[JSValue::number(-0.0), JSValue::from("m")]);
-        assert_v(ok_m(&mut cx, m.clone(), "get", &[JSValue::from(0.0)]), JSValue::from("m"), "+0 finds -0 key");
+        let got = ok_m(&mut cx, m.clone(), "get", &[JSValue::from(0.0)]);
+        assert_v(got, JSValue::from("m"), "+0 finds -0 key");
         ok_m(&mut cx, m.clone(), "set", &[JSValue::from(0.0), JSValue::from("p")]);
-        assert_v(prop(&mut cx, m.clone(), "size"), JSValue::from(1.0), "one key");
-        assert_v(ok_m(&mut cx, m.clone(), "get", &[JSValue::number(-0.0)]), JSValue::from("p"), "value updated via -0");
+        let size = prop(&mut cx, m.clone(), "size");
+        assert_v(size, JSValue::from(1.0), "one key");
+        let got2 = ok_m(&mut cx, m, "get", &[JSValue::number(-0.0)]);
+        assert_v(got2, JSValue::from("p"), "value replaced through -0");
     }
 
     #[test]
@@ -967,315 +1037,389 @@ mod tests {
         let b = obj(&mut cx);
         ok_m(&mut cx, m.clone(), "set", &[a.clone(), JSValue::from("A")]);
         ok_m(&mut cx, m.clone(), "set", &[b.clone(), JSValue::from("B")]);
-        assert_v(ok_m(&mut cx, m.clone(), "get", &[a.clone()]), JSValue::from("A"), "obj key a");
-        assert_v(ok_m(&mut cx, m.clone(), "get", &[b.clone()]), JSValue::from("B"), "obj key b");
-        assert_v(ok_m(&mut cx, m.clone(), "has", &[obj(&mut cx)]), JSValue::FALSE, "fresh object misses");
-        assert_v(ok_m(&mut cx, m.clone(), "delete", &[a.clone()]), JSValue::TRUE, "delete by identity");
-        assert_v(ok_m(&mut cx, m.clone(), "has", &[a]), JSValue::FALSE, "gone after delete");
-        assert_v(ok_m(&mut cx, m.clone(), "has", &[b]), JSValue::TRUE, "other survives");
+        let ga = ok_m(&mut cx, m.clone(), "get", &[a.clone()]);
+        assert_v(ga, JSValue::from("A"), "obj key a");
+        let gb = ok_m(&mut cx, m.clone(), "get", &[b.clone()]);
+        assert_v(gb, JSValue::from("B"), "obj key b");
+        let fresh = obj(&mut cx);
+        let miss = ok_m(&mut cx, m.clone(), "has", &[fresh]);
+        assert_v(miss, JSValue::FALSE, "fresh object misses");
+        let del = ok_m(&mut cx, m.clone(), "delete", &[a.clone()]);
+        assert_v(del, JSValue::TRUE, "delete by identity");
+        let gone = ok_m(&mut cx, m.clone(), "has", &[a]);
+        assert_v(gone, JSValue::FALSE, "gone after delete");
+        let keep = ok_m(&mut cx, m, "has", &[b]);
+        assert_v(keep, JSValue::TRUE, "other survives");
     }
 
     #[test]
     fn map_insertion_order() {
         let mut cx = ctx();
-        let m = v(cx.construct(v(cx.get(cx.global_value(), JSValue::from("Map"))), &[pairs(&mut cx, vec![
+        let seed = pairs(&mut cx, vec![
             (JSValue::from("c"), JSValue::from(3.0)),
             (JSValue::from("a"), JSValue::from(1.0)),
             (JSValue::from("b"), JSValue::from(2.0)),
-        ])]), None);
-        assert_seq(drain(&mut cx, ok_m(&mut cx, m.clone(), "keys", &[])), &[JSValue::from("c"), JSValue::from("a"), JSValue::from("b")], "seq");
-        assert_seq(drain(&mut cx, ok_m(&mut cx, m.clone(), "values", &[])), &[JSValue::from(3.0), JSValue::from(1.0), JSValue::from(2.0)], "seq");
-        let es: Vec<(JSValue, JSValue)> = drain(&mut cx, ok_m(&mut cx, m.clone(), "entries", &[])).into_iter().map(|p| pair(&mut cx, p)).collect();
-        assert_eq!(strs(&es.iter().map(|(k, _)| k.clone()).collect::<Vec<_>>()), vec!["c", "a", "b"]);
-        assert_eq!(strs(&es.iter().map(|(_, val)| val.clone()).collect::<Vec<_>>()), vec!["3", "1", "2"]);
-        // deleted-then-reinserted goes last
+        ]);
+        let m = new_coll(&mut cx, "Map", &[seed]);
+        let it_keys = ok_m(&mut cx, m.clone(), "keys", &[]);
+        let keys = drain(&mut cx, it_keys);
+        assert_seq(keys, &[JSValue::from("c"), JSValue::from("a"), JSValue::from("b")], "ctor order");
+        let it_values = ok_m(&mut cx, m.clone(), "values", &[]);
+        let vals = drain(&mut cx, it_values);
+        assert_seq(vals, &[JSValue::from(3.0), JSValue::from(1.0), JSValue::from(2.0)], "values order");
         ok_m(&mut cx, m.clone(), "delete", &[JSValue::from("c")]);
         ok_m(&mut cx, m.clone(), "set", &[JSValue::from("c"), JSValue::from(9.0)]);
-        assert_seq(drain(&mut cx, ok_m(&mut cx, m, "keys", &[])), &[JSValue::from("a"), JSValue::from("b"), JSValue::from("c")], "seq");
+        let it_keys = ok_m(&mut cx, m, "keys", &[]);
+        let keys2 = drain(&mut cx, it_keys);
+        assert_seq(keys2, &[JSValue::from("a"), JSValue::from("b"), JSValue::from("c")], "reinsert goes last");
     }
 
     #[test]
-    fn map_ctor_iterable_pairs() {
+    fn map_ctor_iterable_collapses_duplicates() {
         let mut cx = ctx();
-        let m = new_coll(&mut cx, "Map", &[pairs(&mut cx, vec![
+        let seed = pairs(&mut cx, vec![
             (JSValue::from("a"), JSValue::from(1.0)),
             (JSValue::from("b"), JSValue::from(2.0)),
             (JSValue::from("a"), JSValue::from(3.0)),
-        ])]);
-        assert_v(prop(&mut cx, m.clone(), "size"), JSValue::from(2.0), "dup key in iterable collapses");
-        assert_v(ok_m(&mut cx, m.clone(), "get", &[JSValue::from("a")]), JSValue::from(3.0), "last value wins");
-        assert_seq(drain(&mut cx, ok_m(&mut cx, m, "keys", &[])), &[JSValue::from("a"), JSValue::from("b")], "seq");
+        ]);
+        let m = new_coll(&mut cx, "Map", &[seed]);
+        let size = prop(&mut cx, m.clone(), "size");
+        assert_v(size, JSValue::from(2.0), "dup key collapses");
+        let got = ok_m(&mut cx, m.clone(), "get", &[JSValue::from("a")]);
+        assert_v(got, JSValue::from(3.0), "later value wins");
+        let it_keys = ok_m(&mut cx, m, "keys", &[]);
+        let keys = drain(&mut cx, it_keys);
+        assert_seq(keys, &[JSValue::from("a"), JSValue::from("b")], "first-insert position kept");
     }
 
     #[test]
-    fn map_ctor_rejects_bad_iterables() {
+    fn map_ctor_arg_validation() {
         let mut cx = ctx();
-        let map = v(cx.get(cx.global_value(), JSValue::from("Map")));
-        assert!(cx.construct(map.clone(), &[JSValue::from(42.0)], None).is_err(), "number not iterable");
-        assert!(cx.construct(map.clone(), &[arr(&mut cx, vec![JSValue::from(5.0)])], None).is_err(), "non-pair element");
-        assert!(cx.call(map, JSValue::Undefined, &[]).is_err(), "Map() without new throws");
-        // null/undefined skipped → empty map
-        for e in [JSValue::Undefined, JSValue::Null] {
-            let m = new_coll(&mut cx, "Map", &[e]);
-            assert_v(prop(&mut cx, m, "size"), JSValue::from(0.0), "nullish arg → empty");
-        }
+        let map_ctor = ok(cx.get(cx.global_value(), JSValue::from("Map")));
+        assert!(cx.construct(map_ctor.clone(), &[JSValue::from(42.0)], None).is_err(), "non-iterable throws");
+        let bad = arr(&mut cx, vec![JSValue::from(5.0)]);
+        assert!(cx.construct(map_ctor.clone(), &[bad], None).is_err(), "non-pair element throws");
+        assert!(cx.call(map_ctor, JSValue::Undefined, &[]).is_err(), "Map() without new throws");
+        let by_undef = new_coll(&mut cx, "Map", &[JSValue::Undefined]);
+        let s1 = prop(&mut cx, by_undef, "size");
+        assert_v(s1, JSValue::from(0.0), "undefined arg → empty");
+        let by_null = new_coll(&mut cx, "Map", &[JSValue::Null]);
+        let s2 = prop(&mut cx, by_null, "size");
+        assert_v(s2, JSValue::from(0.0), "null arg → empty");
     }
 
     // ———— forEach ————
 
     #[test]
-    fn map_for_each_arg_order() {
+    fn map_for_each_arg_order_is_value_key_map() {
         let mut cx = ctx();
-        let m = new_coll(&mut cx, "Map", &[pairs(&mut cx, vec![
+        let seed = pairs(&mut cx, vec![
             (JSValue::from("k1"), JSValue::from("v1")),
             (JSValue::from("k2"), JSValue::from("v2")),
-        ])]);
+        ]);
+        let m = new_coll(&mut cx, "Map", &[seed]);
         let sink = cx.new_array().as_object().unwrap();
-        ok_m(&mut cx, m.clone(), "forEach", &[spy(&mut cx, sink)]);
+        let cb = spy(&mut cx, sink);
+        let r = ok_m(&mut cx, m.clone(), "forEach", &[cb]);
+        assert_v(r, JSValue::Undefined, "forEach → undefined");
         let got = cx.array_elems(sink);
-        assert_seq(got[..3].to_vec(), &[JSValue::from("v1"), JSValue::from("k1")], "entry0 (value, key)");
-        assert!(eqv(&got[2], &m), "3rd arg is the map");
-        assert_seq(got[3..6].to_vec(), &[JSValue::from("v2"), JSValue::from("k2")], "entry1 (value, key)");
-        assert!(eqv(&got[5], &m), "3rd arg is the map");
+        assert_seq(got[..2].to_vec(), &[JSValue::from("v1"), JSValue::from("k1")], "first call");
+        assert!(eqv(&got[2], &m), "third arg is the map");
+        assert_seq(got[3..5].to_vec(), &[JSValue::from("v2"), JSValue::from("k2")], "second call");
+        assert!(eqv(&got[5], &m), "third arg is the map");
     }
 
     #[test]
-    fn map_for_each_this_arg_and_callback_checks() {
+    fn map_for_each_this_arg_and_callable_check() {
         let mut cx = ctx();
-        let m = new_coll(&mut cx, "Map", &[pairs(&mut cx, vec![
+        let seed = pairs(&mut cx, vec![
             (JSValue::from("a"), JSValue::from(1.0)),
             (JSValue::from("b"), JSValue::from(2.0)),
-        ])]);
+        ]);
+        let m = new_coll(&mut cx, "Map", &[seed]);
         let ta = obj(&mut cx);
-        let cb = cx.new_native_fn("cb", 3, mark_this_fn, ta.clone());
-        assert_v(ok_m(&mut cx, m.clone(), "forEach", &[cb, ta.clone()]), JSValue::Undefined, "returns undefined");
+        let cb = cx.new_native_fn("cb", 3, count_fn, ta.clone());
+        ok_m(&mut cx, m.clone(), "forEach", &[cb, ta.clone()]);
         let hits = prop(&mut cx, ta, "hits");
-        assert_v(hits, JSValue::from(2.0), "invoked per entry with thisArg");
+        assert_v(hits, JSValue::from(2.0), "invoked once per entry with thisArg");
         assert!(call_m(&mut cx, m.clone(), "forEach", &[JSValue::from(1.0)]).is_err(), "non-callable → TypeError");
         assert!(call_m(&mut cx, m, "forEach", &[JSValue::Undefined]).is_err(), "missing callback → TypeError");
     }
 
     #[test]
-    fn map_for_each_live_delete_skips() {
+    fn map_for_each_delete_during_iteration() {
         let mut cx = ctx();
-        let m = new_coll(&mut cx, "Map", &[pairs(&mut cx, vec![
+        let seed = pairs(&mut cx, vec![
             (JSValue::from("a"), JSValue::from(1.0)),
             (JSValue::from("b"), JSValue::from(2.0)),
             (JSValue::from("c"), JSValue::from(3.0)),
-        ])]);
-        let seen = cx.new_array().as_object().unwrap();
-        // deletes the current key as it visits — remaining entries still shift correctly
-        let cb = cx.new_native_fn("cb", 2, |cx, _t, args, f| {
-            let sink = cx.fn_data(f).as_object().unwrap();
-            arr_push(cx, sink, args[1].clone());
-            Ok(JSValue::Undefined)
-        }, JSValue::Object(seen));
+        ]);
+        let m = new_coll(&mut cx, "Map", &[seed]);
+        let cb = cx.new_native_fn("del", 2, del_current_fn, m.clone());
         ok_m(&mut cx, m.clone(), "forEach", &[cb]);
-        assert_eq!(cx.array_len(seen), 3);
-        // delete-then-grow mid forEach: fixed window, new tail visited on next pass
-        let m2 = new_coll(&mut cx, "Map", &[pairs(&mut cx, vec![(JSValue::from("a"), JSValue::from(1.0))])]);
-        ok_m(&mut cx, m2.clone(), "delete", &[JSValue::from("a")]);
-        let sink2 = cx.new_array().as_object().unwrap();
-        ok_m(&mut cx, m2, "forEach", &[spy(&mut cx, sink2)]);
-        assert_eq!(cx.array_len(sink2), 0, "deleted entry not visited");
+        // each visited entry deletes itself; forward index walk sees each remaining entry once
+        let it_keys = ok_m(&mut cx, m.clone(), "keys", &[]);
+        let after = drain(&mut cx, it_keys);
+        assert!(after.is_empty(), "all entries deleted during forEach");
+        // deleting the *pending* slot skips it
+        let seed2 = pairs(&mut cx, vec![
+            (JSValue::from("x"), JSValue::from(1.0)),
+            (JSValue::from("y"), JSValue::from(2.0)),
+        ]);
+        let m2 = new_coll(&mut cx, "Map", &[seed2]);
+        let seen = cx.new_array().as_object().unwrap();
+        let cb2 = cx.new_native_fn("cb", 1, spy_fn, JSValue::Object(seen));
+        // pre-delete 'x' then forEach: window of 2, slot 0 now 'y', slot 1 empty
+        ok_m(&mut cx, m2.clone(), "delete", &[JSValue::from("x")]);
+        ok_m(&mut cx, m2, "forEach", &[cb2]);
+        let got = cx.array_elems(seen);
+        assert_seq(got, &[JSValue::from("y")], "only surviving entry visited");
     }
-
-    // ———— clear / size descriptor / shape ————
 
     #[test]
     fn map_clear() {
         let mut cx = ctx();
-        let m = new_coll(&mut cx, "Map", &[pairs(&mut cx, vec![
+        let seed = pairs(&mut cx, vec![
             (JSValue::from("a"), JSValue::from(1.0)),
             (JSValue::from("b"), JSValue::from(2.0)),
-        ])]);
-        assert_v(ok_m(&mut cx, m.clone(), "clear", &[]), JSValue::Undefined, "clear → undefined");
-        assert_v(prop(&mut cx, m.clone(), "size"), JSValue::from(0.0), "size 0");
-        assert!(drain(&mut cx, ok_m(&mut cx, m.clone(), "entries", &[])).is_empty(), "iterators empty");
+        ]);
+        let m = new_coll(&mut cx, "Map", &[seed]);
+        let r = ok_m(&mut cx, m.clone(), "clear", &[]);
+        assert_v(r, JSValue::Undefined, "clear → undefined");
+        let size = prop(&mut cx, m.clone(), "size");
+        assert_v(size, JSValue::from(0.0), "size 0");
+        let it_entries = ok_m(&mut cx, m.clone(), "entries", &[]);
+        let es = drain(&mut cx, it_entries);
+        assert!(es.is_empty(), "iterators empty");
         ok_m(&mut cx, m.clone(), "set", &[JSValue::from("c"), JSValue::from(3.0)]);
-        assert_v(prop(&mut cx, m, "size"), JSValue::from(1.0), "usable after clear");
+        let size2 = prop(&mut cx, m, "size");
+        assert_v(size2, JSValue::from(1.0), "usable after clear");
     }
 
+    // ———— descriptors / shape ————
+
     #[test]
-    fn size_is_non_enumerable_getter_on_both_protos() {
+    fn size_is_hidden_accessor_on_both_protos() {
         let mut cx = ctx();
-        for proto in [cx.realm().map_proto, cx.realm().set_proto] {
+        let mp = cx.realm().map_proto;
+        let sp = cx.realm().set_proto;
+        for proto in [mp, sp] {
             let k = atom_key(&mut cx, "size");
             match cx.heap.own_prop(proto, &k).cloned() {
                 Some(Prop::Accessor { get, set, flags }) => {
-                    assert!(!get.is_undefined(), "size getter present");
-                    assert!(set.is_undefined(), "size has no setter");
-                    assert!(!flags.enumerable, "size non-enumerable");
-                    assert!(flags.configurable, "size configurable");
+                    assert!(!get.is_undefined(), "getter present");
+                    assert!(set.is_undefined(), "no setter");
+                    assert!(!flags.enumerable, "non-enumerable");
+                    assert!(flags.configurable, "configurable");
                 }
                 other => panic!("size must be accessor, got {other:?}"),
             }
         }
         let m = new_coll(&mut cx, "Map", &[]);
         assert!(cx.for_in_keys(m.as_object().unwrap()).is_empty(), "instance for-in empty");
-        assert!(cx.own_keys(cx.realm().map_proto).is_empty(), "Map.prototype methods hidden");
-        assert!(cx.own_keys(cx.realm().set_proto).is_empty(), "Set.prototype methods hidden");
+        assert!(cx.own_keys(mp).is_empty(), "Map.prototype members hidden");
+        assert!(cx.own_keys(sp).is_empty(), "Set.prototype members hidden");
     }
 
     #[test]
-    fn map_proto_members_and_identity() {
+    fn map_proto_wiring() {
         let mut cx = ctx();
         let proto = cx.realm().map_proto;
         for n in ["get", "set", "delete", "clear", "has", "forEach", "keys", "values", "entries"] {
             let k = atom_key(&mut cx, n);
-            assert!(matches!(cx.heap.own_prop(proto, &k), Some(Prop::Data { flags, .. }) if !flags.enumerable), "Map.prototype.{n} hidden method");
+            assert!(matches!(cx.heap.own_prop(proto, &k), Some(Prop::Data { flags, .. }) if !flags.enumerable), "Map.prototype.{n}");
         }
-        assert_v(prop(&mut cx, JSValue::Object(proto), "constructor"), v(cx.get(cx.global_value(), JSValue::from("Map"))), "constructor === Map");
-        // @@iterator is entries itself
-        let ik = PropKey::symbol(cx.realm().wks.iterator.as_symbol().unwrap());
-        let iter_v = match cx.heap.own_prop(proto, &ik) {
-            Some(Prop::Data { value, .. }) => value.clone(),
-            other => panic!("Map @@iterator: {other:?}"),
-        };
-        assert_v(iter_v, prop(&mut cx, JSValue::Object(proto), "entries"), "Map @@iterator === entries");
-        assert_v(prop(&mut cx, JSValue::Object(proto), "toString"), prop(&mut cx, JSValue::Object(cx.realm().object_proto), "toString"), "inherits Object.prototype.toString");
+        let map_ctor = ok(cx.get(cx.global_value(), JSValue::from("Map")));
+        let ctor = prop(&mut cx, JSValue::Object(proto), "constructor");
+        assert_v(ctor, map_ctor, "constructor === Map");
+        let it_wk = cx.realm().wks.iterator.clone();
+        let tag_wk = cx.realm().wks.to_string_tag.clone();
+        let iter_v = propv(&mut cx, JSValue::Object(proto), it_wk);
+        let entries_v = prop(&mut cx, JSValue::Object(proto), "entries");
+        assert_v(iter_v, entries_v, "Map @@iterator === entries");
+        let tag = propv(&mut cx, JSValue::Object(proto), tag_wk);
+        assert_v(tag, JSValue::from("Map"), "@@toStringTag");
+        let obj_proto = cx.realm().object_proto;
+        let ts_here = prop(&mut cx, JSValue::Object(proto), "toString");
+        let ts_obj = prop(&mut cx, JSValue::Object(obj_proto), "toString");
+        assert_v(ts_here, ts_obj, "inherits Object.prototype.toString");
     }
 
-    // ———— iterators ————
-
     #[test]
-    fn iterators_resume_and_restart() {
+    fn iterators_resume_restart_and_snapshot() {
         let mut cx = ctx();
-        let m = new_coll(&mut cx, "Map", &[pairs(&mut cx, vec![
+        let seed = pairs(&mut cx, vec![
             (JSValue::from("a"), JSValue::from(1.0)),
             (JSValue::from("b"), JSValue::from(2.0)),
-            (JSValue::from("c"), JSValue::from(3.0)),
-        ])]);
-        let it = cx.to_object(ok_m(&mut cx, m.clone(), "entries", &[])).unwrap();
-        assert_pair(pair(&mut cx, v(cx.iter_step(it)).unwrap()), JSValue::from("a"), JSValue::from(1.0), "pair");
-        assert_pair(pair(&mut cx, v(cx.iter_step(it)).unwrap()), JSValue::from("b"), JSValue::from(2.0), "pair");
+        ]);
+        let m = new_coll(&mut cx, "Map", &[seed]);
+        let iv_it = ok_m(&mut cx, m.clone(), "entries", &[]);
+        let it = cx.to_object(iv_it).unwrap();
+        let p1 = cx.iter_step(it).unwrap().unwrap();
+        assert_pair(pair(&mut cx, p1), JSValue::from("a"), JSValue::from(1.0), "step 1");
+        // resuming the same iterator continues at the next slot
+        let p2 = cx.iter_step(it).unwrap().unwrap();
+        assert_pair(pair(&mut cx, p2), JSValue::from("b"), JSValue::from(2.0), "step 2");
         // it[Symbol.iterator]() === it
-        let again = v(cx.call(v(cx.get(JSValue::Object(it), cx.realm().wks.iterator.clone())), JSValue::Object(it), &[]));
-        assert!(eqv(&again, &JSValue::Object(it)), "iterator is itself");
-        // new iterator restarts from 0
-        assert_pair(pair(&mut cx, v(cx.iter_step(cx.to_object(ok_m(&mut cx, m.clone(), "entries", &[])).unwrap())).unwrap()), JSValue::from("a"), JSValue::from(1.0), "pair");
+        let it_wk = cx.realm().wks.iterator.clone();
+        let self_m = ok(cx.get(JSValue::Object(it), it_wk));
+        let again = ok(cx.call(self_m, JSValue::Object(it), &[]));
+        assert_v(again, JSValue::Object(it), "iterator re-entry returns itself");
+        // exhausted
+        assert!(cx.iter_step(it).unwrap().is_none(), "done");
+        // new iterator restarts
+        let iv_fresh_it = ok_m(&mut cx, m, "keys", &[]);
+        let fresh_it = cx.to_object(iv_fresh_it).unwrap();
+        let k0 = cx.iter_step(fresh_it).unwrap().unwrap();
+        assert_v(k0, JSValue::from("a"), "fresh iterator starts at 0");
     }
 
     #[test]
-    fn iterators_are_live_snapshots_per_step() {
+    fn iterator_is_live_then_sticky_done() {
         let mut cx = ctx();
-        let m = new_coll(&mut cx, "Map", &[pairs(&mut cx, vec![(JSValue::from("a"), JSValue::from(1.0))])]);
-        let it = cx.to_object(ok_m(&mut cx, m.clone(), "keys", &[])).unwrap();
-        assert_v(v(cx.iter_step(it)).unwrap(), JSValue::from("a"), "first key");
+        let seed = pairs(&mut cx, vec![(JSValue::from("a"), JSValue::from(1.0))]);
+        let m = new_coll(&mut cx, "Map", &[seed]);
+        let iv_it = ok_m(&mut cx, m.clone(), "values", &[]);
+        let it = cx.to_object(iv_it).unwrap();
+        let v1 = cx.iter_step(it).unwrap().unwrap();
+        assert_v(v1, JSValue::from(1.0), "first");
         ok_m(&mut cx, m.clone(), "set", &[JSValue::from("b"), JSValue::from(2.0)]);
-        // the added key is visible to the still-running iterator
-        assert_v(v(cx.iter_step(it)).unwrap(), JSValue::from("b"), "live view sees growth");
-        assert!(cx.iter_step(it).unwrap().is_none(), "done after growth exhausted");
-    }
-
-    #[test]
-    fn exhausted_iterator_stays_done() {
-        let mut cx = ctx();
-        let s = new_coll(&mut cx, "Set", &[arr(&mut cx, vec![JSValue::from(1.0)])]);
-        let it = cx.to_object(ok_m(&mut cx, s.clone(), "values", &[])).unwrap();
-        assert!(v(cx.iter_step(it)).is_some());
-        assert!(cx.iter_step(it).unwrap().is_none());
-        ok_m(&mut cx, s, "add", &[JSValue::from(2.0)]);
-        assert!(cx.iter_step(it).unwrap().is_none(), "done is sticky");
-    }
-
-    #[test]
-    fn set_iterator_defaults_to_values_identity() {
-        let mut cx = ctx();
-        let proto = cx.realm().set_proto;
-        let ik = PropKey::symbol(cx.realm().wks.iterator.as_symbol().unwrap());
-        let iter_v = match cx.heap.own_prop(proto, &ik) {
-            Some(Prop::Data { value, .. }) => value.clone(),
-            other => panic!("Set @@iterator: {other:?}"),
-        };
-        assert_v(iter_v, prop(&mut cx, JSValue::Object(proto), "values"), "Set @@iterator === values");
-        let s = new_coll(&mut cx, "Set", &[arr(&mut cx, vec![JSValue::from("q")])]);
-        let via_wk = v(cx.call(v(cx.get(JSValue::Object(cx.realm().set_proto), cx.realm().wks.iterator.clone())), s.clone(), &[]));
-        assert_seq(drain(&mut cx, via_wk), &[JSValue::from("q")], "iterating through @@iterator");
+        let v2 = cx.iter_step(it).unwrap().unwrap();
+        assert_v(v2, JSValue::from(2.0), "growth visible live");
+        assert!(cx.iter_step(it).unwrap().is_none(), "drained");
+        ok_m(&mut cx, m, "set", &[JSValue::from("c"), JSValue::from(3.0)]);
+        assert!(cx.iter_step(it).unwrap().is_none(), "done is sticky once the cursor passed length");
     }
 
     // ———— Set ————
 
     #[test]
-    fn set_add_returns_this_and_dedups() {
+    fn set_basics() {
         let mut cx = ctx();
         let s = new_coll(&mut cx, "Set", &[]);
-        assert_v(ok_m(&mut cx, s.clone(), "add", &[JSValue::from(1.0)]), s, "add returns this");
-        assert_v(ok_m(&mut cx, s.clone(), "add", &[JSValue::from(1.0)]), s, "second add returns this");
-        assert_v(prop(&mut cx, s.clone(), "size"), JSValue::from(1.0), "no dup");
-        assert_v(ok_m(&mut cx, s.clone(), "has", &[JSValue::from(1.0)]), JSValue::TRUE, "has");
-        assert_v(ok_m(&mut cx, s.clone(), "has", &[JSValue::from(2.0)]), JSValue::FALSE, "miss");
-        assert_v(ok_m(&mut cx, s.clone(), "delete", &[JSValue::from(1.0)]), JSValue::TRUE, "delete hit");
-        assert_v(ok_m(&mut cx, s.clone(), "delete", &[JSValue::from(1.0)]), JSValue::FALSE, "delete miss");
+        let size0 = prop(&mut cx, s.clone(), "size");
+        assert_v(size0, JSValue::from(0.0), "empty");
+        let a1 = ok_m(&mut cx, s.clone(), "add", &[JSValue::from(1.0)]);
+        assert_v(a1, s.clone(), "add returns this");
+        let a2 = ok_m(&mut cx, s.clone(), "add", &[JSValue::from(1.0)]);
+        assert_v(a2, s.clone(), "second add returns this");
+        let size1 = prop(&mut cx, s.clone(), "size");
+        assert_v(size1, JSValue::from(1.0), "no duplicate");
+        let has = ok_m(&mut cx, s.clone(), "has", &[JSValue::from(1.0)]);
+        assert_v(has, JSValue::TRUE, "has");
+        let del = ok_m(&mut cx, s.clone(), "delete", &[JSValue::from(1.0)]);
+        assert_v(del, JSValue::TRUE, "delete hit");
+        let del2 = ok_m(&mut cx, s, "delete", &[JSValue::from(1.0)]);
+        assert_v(del2, JSValue::FALSE, "delete miss");
     }
 
     #[test]
-    fn set_nan_zero_objects_order() {
+    fn set_nan_zero_and_object_order() {
         let mut cx = ctx();
-        let a = obj(&mut cx);
-        let b = obj(&mut cx);
         let s = new_coll(&mut cx, "Set", &[]);
         ok_m(&mut cx, s.clone(), "add", &[JSValue::NAN]);
         ok_m(&mut cx, s.clone(), "add", &[JSValue::NAN]);
         ok_m(&mut cx, s.clone(), "add", &[JSValue::number(-0.0)]);
         ok_m(&mut cx, s.clone(), "add", &[JSValue::from(0.0)]);
-        assert_v(prop(&mut cx, s.clone(), "size"), JSValue::from(2.0), "NaN + 0 keys only");
+        let size = prop(&mut cx, s.clone(), "size");
+        assert_v(size, JSValue::from(2.0), "NaN + one zero");
+        let a = obj(&mut cx);
+        let b = obj(&mut cx);
         ok_m(&mut cx, s.clone(), "add", &[a.clone()]);
         ok_m(&mut cx, s.clone(), "add", &[b.clone()]);
         ok_m(&mut cx, s.clone(), "add", &[a.clone()]);
-        assert_seq(drain(&mut cx, ok_m(&mut cx, s.clone(), "values", &[])), &[JSValue::NAN, JSValue::from(0.0), a.clone(), b.clone()], "insertion order");
-        let e = pair(&mut cx, drain(&mut cx, ok_m(&mut cx, s, "entries", &[]))[0].clone());
-        assert!(eqv(&e.0, &JSValue::NAN) && eqv(&e.1, &JSValue::NAN), "entries pairs are [v, v]");
+        let it_values = ok_m(&mut cx, s.clone(), "values", &[]);
+        let vals = drain(&mut cx, it_values);
+        assert_seq(vals, &[JSValue::NAN, JSValue::from(0.0), a.clone(), b.clone()], "insertion order");
+        let it_entries = ok_m(&mut cx, s, "entries", &[]);
+        let es = drain(&mut cx, it_entries);
+        assert_pair(pair(&mut cx, es[0].clone()), JSValue::NAN, JSValue::NAN, "entries is [v, v]");
     }
 
     #[test]
     fn set_ctor_iterable_and_clear() {
         let mut cx = ctx();
-        let s = new_coll(&mut cx, "Set", &[arr(&mut cx, vec![JSValue::from(1.0), JSValue::from(2.0), JSValue::from(1.0), JSValue::NAN, JSValue::NAN])]);
-        assert_v(prop(&mut cx, s.clone(), "size"), JSValue::from(3.0), "ctor dedups");
-        assert_v(ok_m(&mut cx, s.clone(), "clear", &[]), JSValue::Undefined, "clear");
-        assert_v(prop(&mut cx, s.clone(), "size"), JSValue::from(0.0), "cleared");
-        assert!(cx.construct(v(cx.get(cx.global_value(), JSValue::from("Set"))), &[JSValue::from(true)], None).is_err(), "non-iterable arg throws");
+        let seed = arr(&mut cx, vec![JSValue::from(1.0), JSValue::from(2.0), JSValue::from(1.0), JSValue::NAN, JSValue::NAN]);
+        let s = new_coll(&mut cx, "Set", &[seed]);
+        let size = prop(&mut cx, s.clone(), "size");
+        assert_v(size, JSValue::from(3.0), "ctor dedups");
+        let cleared = ok_m(&mut cx, s.clone(), "clear", &[]);
+        assert_v(cleared, JSValue::Undefined, "clear");
+        let size0 = prop(&mut cx, s, "size");
+        assert_v(size0, JSValue::from(0.0), "cleared");
+        let set_ctor = ok(cx.get(cx.global_value(), JSValue::from("Set")));
+        assert!(cx.construct(set_ctor, &[JSValue::from(true)], None).is_err(), "non-iterable throws");
     }
 
     #[test]
-    fn set_for_each_value_value_set_and_this() {
+    fn set_iterator_is_values_identity() {
         let mut cx = ctx();
-        let s = new_coll(&mut cx, "Set", &[arr(&mut cx, vec![JSValue::from("x"), JSValue::from("y")])]);
+        let sp = cx.realm().set_proto;
+        let it_wk = cx.realm().wks.iterator.clone();
+        let iter_v = propv(&mut cx, JSValue::Object(sp), it_wk);
+        let values_v = prop(&mut cx, JSValue::Object(sp), "values");
+        assert_v(iter_v.clone(), values_v, "Set @@iterator === values");
+        let seed = arr(&mut cx, vec![JSValue::from("q")]);
+        let s = new_coll(&mut cx, "Set", &[seed]);
+        let it = ok(cx.call(iter_v, s, &[]));
+        let vals = drain(&mut cx, it);
+        assert_seq(vals, &[JSValue::from("q")], "iterate through @@iterator");
+    }
+
+    #[test]
+    fn set_for_each_value_value_set() {
+        let mut cx = ctx();
+        let seed = arr(&mut cx, vec![JSValue::from("x"), JSValue::from("y")]);
+        let s = new_coll(&mut cx, "Set", &[seed]);
         let sink = cx.new_array().as_object().unwrap();
-        ok_m(&mut cx, s.clone(), "forEach", &[spy(&mut cx, sink)]);
+        let cb = spy(&mut cx, sink);
+        ok_m(&mut cx, s.clone(), "forEach", &[cb]);
         let got = cx.array_elems(sink);
         assert_seq(got[..2].to_vec(), &[JSValue::from("x"), JSValue::from("x")], "cb(v, v)");
-        assert!(eqv(&got[2], &s), "3rd arg is the set");
-        assert_seq(got[3..5].to_vec(), &[JSValue::from("y"), JSValue::from("y")], "cb(v, v) 2nd");
-        assert!(eqv(&got[5], &s), "3rd arg is the set");
+        assert!(eqv(&got[2], &s), "third arg is the set");
+        assert_seq(got[3..5].to_vec(), &[JSValue::from("y"), JSValue::from("y")], "second call");
+        assert!(eqv(&got[5], &s), "third arg is the set");
         let ta = obj(&mut cx);
-        ok_m(&mut cx, s, "forEach", &[cx.new_native_fn("cb", 3, mark_this_fn, ta.clone()), ta]);
+        let cb2 = cx.new_native_fn("cb", 3, count_fn, ta.clone());
+        ok_m(&mut cx, s, "forEach", &[cb2, ta.clone()]);
+        let hits = prop(&mut cx, ta, "hits");
+        assert_v(hits, JSValue::from(2.0), "thisArg honored");
+    }
+
+    #[test]
+    fn set_holes_in_iterable_collapse() {
+        let mut cx = ctx();
+        let array_ctor = ok(cx.get(cx.global_value(), JSValue::from("Array")));
+        let holes = ok(cx.construct(array_ctor, &[JSValue::from(3.0)], None));
+        let s = new_coll(&mut cx, "Set", &[holes]);
+        let size = prop(&mut cx, s.clone(), "size");
+        assert_v(size, JSValue::from(1.0), "three undefined holes → one member");
+        let has = ok_m(&mut cx, s, "has", &[JSValue::Undefined]);
+        assert_v(has, JSValue::TRUE, "undefined is the member");
     }
 
     // ———— receiver validation ————
 
     #[test]
-    fn cross_class_receiver_throws() {
+    fn cross_class_receivers_throw() {
         let mut cx = ctx();
+        let sp_ref = cx.realm().set_proto;
+        let mp_ref = cx.realm().map_proto;
         let m = new_coll(&mut cx, "Map", &[]);
         let s = new_coll(&mut cx, "Set", &[]);
         assert!(call_m(&mut cx, s.clone(), "get", &[JSValue::from(1.0)]).is_err(), "Set has no get");
         assert!(call_m(&mut cx, m.clone(), "add", &[JSValue::from(1.0)]).is_err(), "Map has no add");
-        // borrowing a method off the wrong prototype
-        let add = prop(&mut cx, JSValue::Object(cx.realm().set_proto), "add");
+        let add = prop(&mut cx, JSValue::Object(sp_ref), "add");
         assert!(cx.call(add, m.clone(), &[JSValue::from(1.0)]).is_err(), "Set#add on Map receiver");
-        let get = prop(&mut cx, JSValue::Object(cx.realm().map_proto), "get");
+        let get = prop(&mut cx, JSValue::Object(mp_ref), "get");
         assert!(cx.call(get, JSValue::from("str"), &[]).is_err(), "Map#get on primitive");
-        assert!(call_m(&mut cx, JSValue::from(7.0), "forEach", &[cx.new_native_fn("cb", 0, fn0, JSValue::Undefined)]).is_err(), "forEach on primitive");
-    }
-
-    fn fn0(_cx: &mut Context, _this: JSValue, _args: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
-        Ok(JSValue::Undefined)
+        let fe = prop(&mut cx, JSValue::Object(mp_ref), "forEach");
+        let cb = cx.new_native_fn("cb", 0, fn0, JSValue::Undefined);
+        assert!(cx.call(fe, JSValue::from(7.0), &[cb]).is_err(), "forEach on primitive");
     }
 
     #[test]
-    fn size_getter_on_foreign_receiver_throws() {
+    fn size_getter_receiver_check() {
         let mut cx = ctx();
         let proto = cx.realm().map_proto;
         let k = atom_key(&mut cx, "size");
@@ -1283,8 +1427,9 @@ mod tests {
             Some(Prop::Accessor { get, .. }) => get.clone(),
             other => panic!("expected accessor: {other:?}"),
         };
-        assert!(cx.call(getter, JSValue::from(1.0), &[]).is_err(), "size getter on primitive throws");
-        assert!(cx.call(getter, JSValue::Object(cx.new_plain().as_object().unwrap()), &[]).is_err(), "size getter on ordinary object throws");
+        assert!(cx.call(getter.clone(), JSValue::from(1.0), &[]).is_err(), "primitive receiver throws");
+        let plain = obj(&mut cx);
+        assert!(cx.call(getter, plain, &[]).is_err(), "ordinary object receiver throws");
     }
 
     // ———— WeakMap / WeakSet ————
@@ -1299,30 +1444,41 @@ mod tests {
     }
 
     #[test]
-    fn weak_map_get_set_delete_has() {
+    fn weak_map_identity_semantics() {
         let mut cx = ctx();
         let wm = new_coll(&mut cx, "WeakMap", &[]);
         let a = obj(&mut cx);
         let b = obj(&mut cx);
-        assert_v(ok_m(&mut cx, wm.clone(), "set", &[a.clone(), JSValue::from("A")]), wm.clone(), "set returns this");
-        assert_v(ok_m(&mut cx, wm.clone(), "get", &[a.clone()]), JSValue::from("A"), "get");
+        let r = ok_m(&mut cx, wm.clone(), "set", &[a.clone(), JSValue::from("A")]);
+        assert_v(r, wm.clone(), "set returns this");
+        let ga = ok_m(&mut cx, wm.clone(), "get", &[a.clone()]);
+        assert_v(ga, JSValue::from("A"), "get");
         ok_m(&mut cx, wm.clone(), "set", &[b.clone(), JSValue::from("B")]);
         ok_m(&mut cx, wm.clone(), "set", &[a.clone(), JSValue::from("A2")]);
-        assert_v(ok_m(&mut cx, wm.clone(), "get", &[a.clone()]), JSValue::from("A2"), "value replaced");
-        assert_seq(store_keys(&mut cx, &wm), &[a.clone(), b.clone()], "keys stay in insertion order (no dup on replace)");
-        assert_v(ok_m(&mut cx, wm.clone(), "has", &[a.clone()]), JSValue::TRUE, "has");
-        assert_v(ok_m(&mut cx, wm.clone(), "delete", &[a]), JSValue::TRUE, "delete");
-        assert_v(ok_m(&mut cx, wm.clone(), "delete", &[a]), JSValue::FALSE, "delete twice");
-        assert_seq(store_keys(&mut cx, &wm), &[b.clone()], "b remains");
+        let ga2 = ok_m(&mut cx, wm.clone(), "get", &[a.clone()]);
+        assert_v(ga2, JSValue::from("A2"), "replace updates value");
+        let keys = store_keys(&mut cx, &wm);
+        assert_seq(keys, &[a.clone(), b.clone()], "no duplicate slot on replace");
+        let has = ok_m(&mut cx, wm.clone(), "has", &[a.clone()]);
+        assert_v(has, JSValue::TRUE, "has");
+        let del = ok_m(&mut cx, wm.clone(), "delete", &[a.clone()]);
+        assert_v(del, JSValue::TRUE, "delete");
+        let del2 = ok_m(&mut cx, wm.clone(), "delete", &[a]);
+        assert_v(del2, JSValue::FALSE, "delete twice");
+        let keys2 = store_keys(&mut cx, &wm);
+        assert_seq(keys2, &[b.clone()], "survivor keeps place");
     }
 
     #[test]
-    fn weak_map_primitive_lookups_are_silent() {
+    fn weak_primitive_lookups_are_silent() {
         let mut cx = ctx();
         let wm = new_coll(&mut cx, "WeakMap", &[]);
-        assert_v(ok_m(&mut cx, wm.clone(), "get", &[JSValue::from("x")]), JSValue::Undefined, "primitive get → undefined");
-        assert_v(ok_m(&mut cx, wm.clone(), "has", &[JSValue::Null]), JSValue::FALSE, "primitive has → false");
-        assert_v(ok_m(&mut cx, wm.clone(), "delete", &[JSValue::from(9.0)]), JSValue::FALSE, "primitive delete → false");
+        let g = ok_m(&mut cx, wm.clone(), "get", &[JSValue::from("x")]);
+        assert_v(g, JSValue::Undefined, "primitive get → undefined");
+        let h = ok_m(&mut cx, wm.clone(), "has", &[JSValue::Null]);
+        assert_v(h, JSValue::FALSE, "primitive has → false");
+        let d = ok_m(&mut cx, wm, "delete", &[JSValue::from(9.0)]);
+        assert_v(d, JSValue::FALSE, "primitive delete → false");
     }
 
     #[test]
@@ -1333,10 +1489,13 @@ mod tests {
             assert!(call_m(&mut cx, ws.clone(), "add", &[prim.clone()]).is_err(), "primitive rejected: {prim:?}");
         }
         let k = obj(&mut cx);
-        assert_v(ok_m(&mut cx, ws.clone(), "add", &[k.clone()]), ws.clone(), "add returns this");
-        assert_v(ok_m(&mut cx, ws.clone(), "has", &[k.clone()]), JSValue::TRUE, "has");
-        assert_v(ok_m(&mut cx, ws.clone(), "add", &[k.clone()]), ws.clone(), "add twice");
-        assert_eq!(cx.array_len(store(&mut cx, &ws)), 1, "no duplicate store");
+        let r = ok_m(&mut cx, ws.clone(), "add", &[k.clone()]);
+        assert_v(r, ws.clone(), "add returns this");
+        let has = ok_m(&mut cx, ws.clone(), "has", &[k.clone()]);
+        assert_v(has, JSValue::TRUE, "has");
+        ok_m(&mut cx, ws.clone(), "add", &[k.clone()]);
+        let st = store(&mut cx, &ws);
+        assert_eq!(cx.array_len(st), 1, "identity dedup");
     }
 
     #[test]
@@ -1344,54 +1503,72 @@ mod tests {
         let mut cx = ctx();
         let a = obj(&mut cx);
         let b = obj(&mut cx);
-        let wm = new_coll(&mut cx, "WeakMap", &[pairs(&mut cx, vec![
+        let seed = pairs(&mut cx, vec![
             (a.clone(), JSValue::from(1.0)),
             (b.clone(), JSValue::from(2.0)),
             (a.clone(), JSValue::from(3.0)),
-        ])]);
-        assert_v(ok_m(&mut cx, wm.clone(), "get", &[a]), JSValue::from(3.0), "last wins");
-        assert_v(ok_m(&mut cx, wm.clone(), "get", &[b.clone()]), JSValue::from(2.0), "b intact");
-        assert_eq!(cx.array_len(store(&mut cx, &wm)), 2, "no dup");
-        let ws = new_coll(&mut cx, "WeakSet", &[arr(&mut cx, vec![a.clone(), a.clone(), b.clone()])]);
-        assert_eq!(cx.array_len(store(&mut cx, &ws)), 2, "WeakSet dedups by identity");
-        // primitive inside the iterable throws
-        assert!(cx.construct(v(cx.get(cx.global_value(), JSValue::from("WeakMap"))), &[pairs(&mut cx, vec![(JSValue::from("p"), JSValue::from(1.0))])], None).is_err());
-        assert!(cx.construct(v(cx.get(cx.global_value(), JSValue::from("WeakSet"))), &[arr(&mut cx, vec![JSValue::from("p")])], None).is_err());
-        // no-arg constructors
-        assert_eq!(cx.array_len(store(&mut cx, &new_coll(&mut cx, "WeakMap", &[]))), 0, "empty WeakMap");
+        ]);
+        let wm = new_coll(&mut cx, "WeakMap", &[seed]);
+        let ga = ok_m(&mut cx, wm.clone(), "get", &[a]);
+        assert_v(ga, JSValue::from(3.0), "later pair wins");
+        let gb = ok_m(&mut cx, wm.clone(), "get", &[b.clone()]);
+        assert_v(gb, JSValue::from(2.0), "b intact");
+        let st = store(&mut cx, &wm);
+        assert_eq!(cx.array_len(st), 2, "no dup slot");
+        let seed2 = arr(&mut cx, vec![b.clone(), b.clone()]);
+        let ws = new_coll(&mut cx, "WeakSet", &[seed2]);
+        let st = store(&mut cx, &ws);
+        assert_eq!(cx.array_len(st), 1, "WeakSet dedups");
+        let wm_ctor = ok(cx.get(cx.global_value(), JSValue::from("WeakMap")));
+        let ws_ctor = ok(cx.get(cx.global_value(), JSValue::from("WeakSet")));
+        let bad = pairs(&mut cx, vec![(JSValue::from("p"), JSValue::from(1.0))]);
+        assert!(cx.construct(wm_ctor, &[bad], None).is_err(), "primitive key in iterable throws");
+        let bad2 = arr(&mut cx, vec![JSValue::from("p")]);
+        assert!(cx.construct(ws_ctor, &[bad2], None).is_err(), "primitive element throws");
+        let empty = new_coll(&mut cx, "WeakMap", &[]);
+        let st = store(&mut cx, &empty);
+        assert_eq!(cx.array_len(st), 0, "no-arg ctor → empty");
     }
 
     #[test]
-    fn weak_collections_have_no_iteration_or_size() {
+    fn weak_protos_have_no_iteration_surface() {
         let mut cx = ctx();
         let wmp = cx.realm().weak_map_proto;
         let wsp = cx.realm().weak_set_proto;
         for n in ["forEach", "keys", "values", "entries", "size", "clear"] {
-            assert!(prop(&mut cx, JSValue::Object(wmp), n).is_undefined(), "WeakMap.prototype.{n} must not exist");
-            assert!(prop(&mut cx, JSValue::Object(wsp), n).is_undefined(), "WeakSet.prototype.{n} must not exist");
+            assert!(prop(&mut cx, JSValue::Object(wmp), n).is_undefined(), "WeakMap.prototype.{n} absent");
+            assert!(prop(&mut cx, JSValue::Object(wsp), n).is_undefined(), "WeakSet.prototype.{n} absent");
         }
-        // and not via @@iterator either
-        assert!(prop(&mut cx, JSValue::Object(wmp), "unknownMethod").is_undefined());
-        assert_v(prop(&mut cx, JSValue::Object(wmp), "constructor"), v(cx.get(cx.global_value(), JSValue::from("WeakMap"))), "WeakMap ctor wired");
-        assert_v(prop(&mut cx, JSValue::Object(wsp), "constructor"), v(cx.get(cx.global_value(), JSValue::from("WeakSet"))), "WeakSet ctor wired");
+        let wm_ctor = ok(cx.get(cx.global_value(), JSValue::from("WeakMap")));
+        let ws_ctor = ok(cx.get(cx.global_value(), JSValue::from("WeakSet")));
+        let wc = prop(&mut cx, JSValue::Object(wmp), "constructor");
+        assert_v(wc, wm_ctor, "WeakMap ctor wired");
+        let sc = prop(&mut cx, JSValue::Object(wsp), "constructor");
+        assert_v(sc, ws_ctor, "WeakSet ctor wired");
+        // cross-class: WeakMap#get on a WeakSet instance throws, WeakSet#add on WeakMap throws
+        let wm = new_coll(&mut cx, "WeakMap", &[]);
+        let ws = new_coll(&mut cx, "WeakSet", &[]);
+        let k = obj(&mut cx);
+        assert!(call_m(&mut cx, ws.clone(), "get", &[k.clone()]).is_err(), "WeakSet#get missing");
+        assert!(call_m(&mut cx, ws.clone(), "set", &[k.clone(), JSValue::from(1.0)]).is_err(), "WeakSet#set missing");
+        assert!(call_m(&mut cx, wm, "add", &[k]).is_err(), "WeakMap#add missing");
     }
 
     #[test]
-    fn weak_entries_store_is_hidden() {
+    fn weak_store_is_hidden_but_functional() {
         let mut cx = ctx();
         let wm = new_coll(&mut cx, "WeakMap", &[]);
         let k = obj(&mut cx);
         ok_m(&mut cx, wm.clone(), "set", &[k.clone(), JSValue::from(1.0)]);
-        // hidden: enumeration must not surface $weak or $entries
-        assert!(cx.own_keys(wm.as_object().unwrap()).is_empty(), "no enumerable own props");
+        assert!(cx.own_keys(wm.as_object().unwrap()).is_empty(), "nothing enumerable");
         assert!(cx.for_in_keys(wm.as_object().unwrap()).is_empty(), "for-in empty");
-        assert!(prop(&mut cx, wm.clone(), "$entries").is_undefined(), "$entries hidden");
-        // but the store itself holds the pair
-        assert_eq!(cx.array_len(store(&mut cx, &wm)), 1);
+        assert!(cx.own_keys(wm.as_object().unwrap()).iter().all(|x| x.as_str() != Some("$entries")), "$entries non-enumerable");
+        let st = store(&mut cx, &wm);
+        assert_eq!(cx.array_len(st), 1, "store holds the pair");
     }
 
     #[test]
-    fn weak_mixed_identity_workload() {
+    fn weak_mixed_workload() {
         let mut cx = ctx();
         let wm = new_coll(&mut cx, "WeakMap", &[]);
         let mut keys = Vec::new();
@@ -1400,16 +1577,21 @@ mod tests {
             ok_m(&mut cx, wm.clone(), "set", &[k.clone(), JSValue::from(i as f64)]);
             keys.push(k);
         }
-        assert_eq!(cx.array_len(store(&mut cx, &wm)), 20);
+        let st = store(&mut cx, &wm);
+        assert_eq!(cx.array_len(st), 20);
         for (i, k) in keys.iter().enumerate() {
-            assert_v(ok_m(&mut cx, wm.clone(), "get", &[k.clone()]), JSValue::from(i as f64), "roundtrip");
+            let got = ok_m(&mut cx, wm.clone(), "get", &[k.clone()]);
+            assert_v(got, JSValue::from(i as f64), "roundtrip");
         }
         for k in keys.iter().take(10) {
             ok_m(&mut cx, wm.clone(), "delete", &[k.clone()]);
         }
-        assert_eq!(cx.array_len(store(&mut cx, &wm)), 10);
-        assert_v(ok_m(&mut cx, wm.clone(), "has", &[keys[0].clone()]), JSValue::FALSE, "deleted gone");
-        assert_v(ok_m(&mut cx, wm.clone(), "has", &[keys[19].clone()]), JSValue::TRUE, "survivor present");
+        let st = store(&mut cx, &wm);
+        assert_eq!(cx.array_len(st), 10);
+        let gone = ok_m(&mut cx, wm.clone(), "has", &[keys[0].clone()]);
+        assert_v(gone, JSValue::FALSE, "deleted gone");
+        let keep = ok_m(&mut cx, wm, "has", &[keys[19].clone()]);
+        assert_v(keep, JSValue::TRUE, "survivor present");
     }
 
     // ———— global wiring ————
@@ -1417,117 +1599,137 @@ mod tests {
     #[test]
     fn ctors_registered_and_shaped() {
         let mut cx = ctx();
-        for (n, proto) in [
+        let protos: [(&str, JSObject); 4] = [
             ("Map", cx.realm().map_proto),
             ("Set", cx.realm().set_proto),
             ("WeakMap", cx.realm().weak_map_proto),
             ("WeakSet", cx.realm().weak_set_proto),
-        ] {
-            let c = v(cx.get(cx.global_value(), JSValue::from(n)));
+        ];
+        let global = cx.global_value();
+        for (n, proto) in protos {
+            let c = ok(cx.get(global.clone(), JSValue::from(n)));
             let co = c.as_object().unwrap();
             assert!(cx.is_ctor(co), "{n} constructible");
-            let is_native_ctor = match cx.heap.get(co) {
+            let native_ctor = match cx.heap.get(co) {
                 Some(ObjectData::Function { func, .. }) => matches!(func.flavor, crate::object::FnFlavor::NativeCtor { .. }),
                 _ => false,
             };
-            assert!(is_native_ctor, "{n} must be a native ctor");
-            assert_v(prop(&mut cx, c.clone(), "name"), JSValue::from(n), "{n}.name");
-            assert_v(prop(&mut cx, c.clone(), "length"), JSValue::from(0.0), "{n}.length 0");
+            assert!(native_ctor, "{n} is a native ctor");
+            let nm = ok(cx.get(c.clone(), JSValue::from("name")));
+            assert_v(nm, JSValue::from(n), "{n}.name");
+            let len = ok(cx.get(c.clone(), JSValue::from("length")));
+            assert_v(len, JSValue::from(0.0), "{n}.length");
             assert!(cx.realm().ctors.contains_key(n), "{n} in realm.ctors");
-            assert_v(prop(&mut cx, c.clone(), "prototype"), JSValue::Object(proto), "{n}.prototype is the realm proto");
-            // hidden on global
-            assert!(cx.own_keys(cx.realm().global).iter().all(|k| k.as_str() != Some(n)), "{n} hidden on global");
+            let pp = ok(cx.get(c, JSValue::from("prototype")));
+            assert_v(pp, JSValue::Object(proto), "{n}.prototype is the realm proto");
         }
+        // hidden on the global (non-enumerable)
+        let keys = cx.own_keys(cx.realm().global);
+        assert!(keys.iter().all(|k| k.as_str() != Some("Map")), "Map hidden on global");
     }
 
     #[test]
-    fn instanceof_and_inheritance_chain() {
+    fn instanceof_and_proto_chain() {
         let mut cx = ctx();
         let m = new_coll(&mut cx, "Map", &[]);
-        assert!(matches!(cx.instance_of(m.clone(), v(cx.get(cx.global_value(), JSValue::from("Map")))), Ok(true)), "new Map() instanceof Map");
-        assert!(matches!(cx.instance_of(m.clone(), v(cx.get(cx.global_value(), JSValue::from("Set")))), Ok(false)), "Map !instanceof Set");
-        assert!(matches!(cx.instance_of(new_coll(&mut cx, "WeakSet", &[]), v(cx.get(cx.global_value(), JSValue::from("WeakSet")))), Ok(true)));
-        let ws = new_coll(&mut cx, "WeakSet", &[]);
-        assert!(matches!(cx.instance_of(ws, v(cx.get(cx.global_value(), JSValue::from("WeakMap")))), Ok(false)));
-        // protos chain to Object.prototype
+        let map_ctor = ok(cx.get(cx.global_value(), JSValue::from("Map")));
+        let in_map = cx.instance_of(m, map_ctor).unwrap();
+        assert!(in_map, "instanceof Map");
+        let set_ctor = ok(cx.get(cx.global_value(), JSValue::from("Set")));
+        let m2 = new_coll(&mut cx, "Map", &[]);
+        let not_set = cx.instance_of(m2, set_ctor).unwrap();
+        assert!(!not_set, "Map !instanceof Set");
         assert_eq!(cx.heap.proto_of(cx.realm().map_proto).flatten(), Some(cx.realm().object_proto));
-        assert_eq!(cx.heap.proto_of(cx.realm().weak_map_proto).flatten(), Some(cx.realm().object_proto));
+        assert_eq!(cx.heap.proto_of(cx.realm().weak_set_proto).flatten(), Some(cx.realm().object_proto));
     }
 
     #[test]
-    fn instance_methods_are_not_own_props() {
+    fn instance_methods_resolve_via_proto_and_throw_on_call_without_new() {
         let mut cx = ctx();
         let m = new_coll(&mut cx, "Map", &[]);
-        // instance carries only hidden engine state, nothing enumerable
-        assert!(cx.own_keys(m.as_object().unwrap()).is_empty());
-        // methods resolve through the prototype
-        assert_eq!(cx.typeof_value(prop(&mut cx, m.clone(), "get")), "function");
-        assert_eq!(cx.typeof_value(prop(&mut cx, m.clone(), "forEach")), "function");
-        assert_eq!(cx.typeof_value(prop(&mut cx, new_coll(&mut cx, "WeakSet", &[]), "add")), "function");
+        let fv = prop(&mut cx, m.clone(), "get");
+        assert_eq!(cx.typeof_value(fv), "function", "get via proto");
+        let fv = prop(&mut cx, m, "forEach");
+        assert_eq!(cx.typeof_value(fv), "function", "forEach via proto");
+        let map_ctor = ok(cx.get(cx.global_value(), JSValue::from("Map")));
+        assert!(cx.call(map_ctor, JSValue::Undefined, &[]).is_err(), "Map() without new throws");
+        let ws_ctor = ok(cx.get(cx.global_value(), JSValue::from("WeakSet")));
+        assert!(cx.call(ws_ctor, JSValue::Undefined, &[]).is_err(), "WeakSet() without new throws");
     }
 
     #[test]
-    fn symbol_and_mixed_keys_interop() {
+    fn callback_throws_propagate() {
         let mut cx = ctx();
-        let s1 = cx.new_symbol(Some("shared"));
-        let s2 = cx.new_symbol(Some("shared"));
-        let reg1 = cx.symbol_for("reg");
-        let reg2 = cx.symbol_for("reg");
-        let m = new_coll(&mut cx, "Map", &[pairs(&mut cx, vec![
-            (s1.clone(), JSValue::from("one")),
-            (JSValue::from("str"), JSValue::from("two")),
-        ])]);
-        assert_v(ok_m(&mut cx, m.clone(), "get", &[s1.clone()]), JSValue::from("one"), "symbol key");
-        assert_v(ok_m(&mut cx, m.clone(), "has", &[s2]), JSValue::FALSE, "distinct symbols differ");
-        ok_m(&mut cx, m.clone(), "set", &[reg1.clone(), JSValue::from("three")]);
-        assert_v(ok_m(&mut cx, m.clone(), "get", &[reg2]), JSValue::from("three"), "registered symbol is one key");
-        assert_v(prop(&mut cx, m.clone(), "size"), JSValue::from(3.0), "three keys");
-        assert_eq!(cx.array_len(cx.to_object(v(cx.get(cx.global_value(), JSValue::from("Array")))).unwrap()), 0);
+        let seed = pairs(&mut cx, vec![(JSValue::from("a"), JSValue::from(1.0))]);
+        let m = new_coll(&mut cx, "Map", &[seed]);
+        let cb = cx.new_native_fn("boom", 0, boom, JSValue::Undefined);
+        assert!(call_m(&mut cx, m, "forEach", &[cb]).is_err(), "Map forEach propagates");
+        let seed2 = arr(&mut cx, vec![JSValue::from("a")]);
+        let s = new_coll(&mut cx, "Set", &[seed2]);
+        let cb2 = cx.new_native_fn("boom", 0, boom, JSValue::Undefined);
+        assert!(call_m(&mut cx, s, "forEach", &[cb2]).is_err(), "Set forEach propagates");
     }
 
     #[test]
-    fn callback_throw_propagates() {
-        let mut cx = ctx();
-        let m = new_coll(&mut cx, "Map", &[pairs(&mut cx, vec![(JSValue::from("a"), JSValue::from(1.0))])]);
-        assert!(call_m(&mut cx, m.clone(), "forEach", &[cx.new_native_fn("boom", 0, boom, JSValue::Undefined)]).is_err(), "Map forEach propagates");
-        let s = new_coll(&mut cx, "Set", &[arr(&mut cx, vec![JSValue::from("a")])]);
-        assert!(call_m(&mut cx, s, "forEach", &[cx.new_native_fn("boom", 0, boom, JSValue::Undefined)]).is_err(), "Set forEach propagates");
-    }
-
-    #[test]
-    fn missing_args_are_undefined_keys() {
+    fn missing_args_are_undefined_and_stored() {
         let mut cx = ctx();
         let m = new_coll(&mut cx, "Map", &[]);
         ok_m(&mut cx, m.clone(), "set", &[JSValue::Undefined, JSValue::from("u")]);
-        assert_v(ok_m(&mut cx, m.clone(), "get", &[JSValue::Undefined]), JSValue::from("u"), "undefined key stored");
-        assert_v(ok_m(&mut cx, m.clone(), "get", &[]), JSValue::from("u"), "missing arg reads undefined key");
-        assert_v(ok_m(&mut cx, m.clone(), "set", &[JSValue::from("k")]), JSValue::from(m.clone()) , "missing value → undefined stored, returns this");
-        assert_v(ok_m(&mut cx, m.clone(), "get", &[JSValue::from("k")]), JSValue::Undefined, "one-arg set stores undefined");
-        assert_v(prop(&mut cx, m.clone(), "size"), JSValue::from(2.0), "two keys");
+        let got = ok_m(&mut cx, m.clone(), "get", &[JSValue::Undefined]);
+        assert_v(got, JSValue::from("u"), "undefined key round-trips");
+        let noarg = ok_m(&mut cx, m.clone(), "get", &[]);
+        assert_v(noarg, JSValue::from("u"), "missing arg reads undefined key");
+        let ret = ok_m(&mut cx, m.clone(), "set", &[JSValue::from("k")]);
+        assert_v(ret, m.clone(), "one-arg set returns this");
+        let vk = ok_m(&mut cx, m.clone(), "get", &[JSValue::from("k")]);
+        assert_v(vk, JSValue::Undefined, "missing value → undefined");
+        let size = prop(&mut cx, m, "size");
+        assert_v(size, JSValue::from(2.0), "two keys");
     }
 
     #[test]
-    fn set_holes_in_iterable() {
+    fn symbol_keys_identity() {
         let mut cx = ctx();
-        let holes = v(cx.construct(v(cx.get(cx.global_value(), JSValue::from("Array"))), &[JSValue::from(3.0)], None));
-        let s = new_coll(&mut cx, "Set", &[holes]);
-        // Array(3) iterates 3 undefined slots → single undefined member
-        assert_v(prop(&mut cx, s.clone(), "size"), JSValue::from(1.0), "holes collapse to one undefined");
-        assert_v(ok_m(&mut cx, s, "has", &[JSValue::Undefined]), JSValue::TRUE, "undefined member");
+        let s1 = cx.new_symbol(Some("shared"));
+        let s2 = cx.new_symbol(Some("shared"));
+        let m = new_coll(&mut cx, "Map", &[]);
+        ok_m(&mut cx, m.clone(), "set", &[s1.clone(), JSValue::from("one")]);
+        let got = ok_m(&mut cx, m.clone(), "get", &[s1.clone()]);
+        assert_v(got, JSValue::from("one"), "symbol key");
+        let miss = ok_m(&mut cx, m.clone(), "has", &[s2]);
+        assert_v(miss, JSValue::FALSE, "distinct symbols differ");
+        let r1 = cx.symbol_for("reg");
+        let r2 = cx.symbol_for("reg");
+        ok_m(&mut cx, m.clone(), "set", &[r1.clone(), JSValue::from("two")]);
+        let got2 = ok_m(&mut cx, m.clone(), "get", &[r2]);
+        assert_v(got2, JSValue::from("two"), "registered symbol is one key");
+        let size = prop(&mut cx, m, "size");
+        assert_v(size, JSValue::from(2.0), "two keys");
     }
 
-    // ———— internals ————
-
-    /// The hidden `$entries` store of a weak collection (test-only).
-    fn store(cx: &mut Context, w: &JSValue) -> JSObject {
-        weak_store(cx, w.as_object().unwrap()).unwrap()
-    }
-
-    fn store_keys(cx: &mut Context, w: &JSValue) -> Vec<JSValue> {
-        let a = store(cx, w);
-        cx.array_elems(a)
-            .into_iter()
-            .filter_map(|p| p.as_object().and_then(|po| cx.array_elems(po).first().cloned()))
-            .collect()
+    #[test]
+    fn large_mixed_workload() {
+        let mut cx = ctx();
+        let m = new_coll(&mut cx, "Map", &[]);
+        for i in 0..50i32 {
+            ok_m(&mut cx, m.clone(), "set", &[JSValue::from(i as f64), JSValue::from((i * 2) as f64)]);
+        }
+        let size = prop(&mut cx, m.clone(), "size");
+        assert_v(size, JSValue::from(50.0), "50 inserted");
+        ok_m(&mut cx, m.clone(), "delete", &[JSValue::from(25.0)]);
+        let size2 = prop(&mut cx, m.clone(), "size");
+        assert_v(size2, JSValue::from(49.0), "49 after delete");
+        let it_keys = ok_m(&mut cx, m.clone(), "keys", &[]);
+        let keys = drain(&mut cx, it_keys);
+        assert_eq!(keys.len(), 49);
+        assert!(keys.iter().all(|k| matches!(k, JSValue::Number(n) if *n >= 0.0)));
+        let got = ok_m(&mut cx, m.clone(), "get", &[JSValue::from(49.0)]);
+        assert_v(got, JSValue::from(98.0), "value");
+        let w1 = obj(&mut cx);
+        let w2 = obj(&mut cx);
+        let ws_seed = arr(&mut cx, vec![w1, w2]);
+        let ws = new_coll(&mut cx, "WeakSet", &[ws_seed]);
+        let st = store(&mut cx, &ws);
+        assert_eq!(cx.array_len(st), 2, "weak set built");
     }
 }

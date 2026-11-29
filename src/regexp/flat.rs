@@ -1,9 +1,11 @@
-//! Flat program encoding: instruction set with absolute-index targets.
+//! Flat instruction set + program containers.
 //!
-//! Follows the reference engine's structure (flat instruction array, capture
-//! slots, undo log, explicit backtrack frame stack). Zero-width assertions run
-//! their bodies as isolated anchored sub-matches (forward scan for
-//! lookbehinds), so no backward-mode opcodes are required.
+//! A program is a flat `Vec<Inst>`; every instruction carries its own
+//! `next` continuation index (absolute, so appends never invalidate earlier
+//! code). Quantifier cycles are created by reserving the loop-head slot
+//! before emitting the body (see `compile.rs`), lookaround bodies are
+//! compiled with a special `EndAt` terminator and run by the VM as isolated
+//! sub-matches (`vm.rs`), so no backward-mode opcodes are required.
 
 /// Group-index sentinel ("none").
 pub const ANY_GROUP: u8 = 0xFF;
@@ -13,103 +15,78 @@ pub const INF: u32 = u32::MAX;
 pub const MAX_CAPTURES: usize = 99;
 /// Parser nesting cap.
 pub const MAX_DEPTH: u32 = 200;
-/// ReDoS guard: VM instruction steps before the engine gives up (no-match).
+/// ReDoS guard: total VM instruction steps before the run aborts no-match.
 pub const STEP_BUDGET: u64 = 1_000_000_000;
+/// Register slot marker used for the lookaround anchor position slot.
+pub const REG_ANY: u8 = 0xFF;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub enum Op {
-    /// Consume one code point (astral consumes a surrogate pair).
-    /// a = code point, b = ci flag.
-    Char,
-    /// Consume one UTF-16 code unit (astral literals in non-unicode mode).
-    /// a = unit, b = ci flag.
-    Unit,
-    /// Sorted merged code-point ranges `chars[a..a+b]`; b_len in `len`.
-    /// ci compares canonicalized input.
-    Range,
-    /// `.` — any code point except line terminators.
-    Dot,
+pub enum Inst {
+    /// Consume one UTF-16 code unit exactly (astral literals in non-unicode
+    /// mode compile to two `Unit`s; unicode-mode literals are `Char`).
+    Unit { u: u16, ci: bool, next: u32 },
+    /// Consume one code point; surrogate pairs consume two units (unicode).
+    Char { c: u32, ci: bool, next: u32 },
+    /// Sorted merged code-point ranges `chars[start..start+len]`; `ci`
+    /// compares `canonicalize(input)`; `neg` complements.
+    Range { start: u32, len: u32, ci: bool, neg: bool, next: u32 },
+    /// `.` — any code point except line terminators (`s` folds to `Any`).
+    Dot { next: u32 },
     /// Any code point.
-    Any,
-    /// `[\t\n\v\f\r ]` + u-mode extras (b!=0 => unicode set).
-    Space,
-    /// negated `\s`.
-    NotSpace,
-    /// `\w` (b!=0 => unicode Word; else ASCII word).
-    Word,
-    /// negated `\w`.
-    NotWord,
-    /// `^`; a!=0 multiline.
-    Bol,
-    /// `$`; a!=0 multiline.
-    Eol,
-    /// `\b`; a!=0 => `\B` (ASCII word classes, as in the reference engine).
-    WordB,
-    /// Save capture group `a` start at current position.
-    Save,
-    /// Unset capture group `a` (quantifier iteration reset).
-    Clear,
-    /// Register init: `regs[a] = b` (undo-tracked).
-    SetReg,
-    /// Counted loop head (reference-engine loop semantics).
-    Loop,
-    /// Alternative branch point: first branch `x`, second `y`, continuation
-    /// `next`; `b != 0` => second branch preferred (lazy alternatives).
-    Alt,
-    /// Unconditional jump to `x`.
-    Jump,
-    /// Hit-marker placed at the close of a lookaround body: unwinds the
-    /// enclosing look frame (success path).
-    LookHit,
-    /// Zero-width assertion: body is the region `(self, x)`; on success the
-    /// machine continues at `next`. `b != 0` negated, `c-ish` via `y`:
-    /// y = body region end. `a` bit0 = negated, bit1 = lookbehind
-    /// (forward-scan anchored).
-    Look,
-    /// Back-reference to capture group `a` (empty match when unset, as in
-    /// the reference engine); b!=0 ci.
-    Backref,
-    /// Never-matching class (empty class after complement analysis).
-    ClassNever,
-    /// Successful match: finalizes capture slots (group 0 start comes from
-    /// the run origin).
+    Any { next: u32 },
+    /// `\s` / `\S`.
+    Space { neg: bool, next: u32 },
+    /// `\w` / `\W` (`prog.unicode` selects the class).
+    Word { neg: bool, next: u32 },
+    /// `^` (multiline variant from `prog.multiline`).
+    Bol { next: u32 },
+    /// `$` (multiline variant from `prog.multiline`).
+    Eol { next: u32 },
+    /// `\b` / `\B`.
+    WordB { neg: bool, next: u32 },
+    /// Record group `n` start (undo-tracked).
+    Save { n: u8, next: u32 },
+    /// Record group `n` end (undo-tracked).
+    SaveEnd { n: u8, next: u32 },
+    /// Greedy alternative: `first` preferred, `second` fallback.
+    Alt { first: u32, second: u32, next: u32 },
+    /// Lazy alternative (quantified-lazy path): `second` preferred.
+    AltLazy { first: u32, second: u32, next: u32 },
+    /// Unconditional jump (loops).
+    Jump { target: u32 },
+    /// Zero-width assertion: `neg`/`back` kind, body = program region
+    /// `[self.head, self.end)` terminated by `EndAt`; `next` continues.
+    Look {
+        neg: bool,
+        back: bool,
+        head: u32,
+        end: u32,
+        /// capture group range recorded by the body (inner groups)
+        cap_lo: u8,
+        cap_hi: u8,
+        next: u32,
+    },
+    /// Body terminator for lookaround regions; the VM treats reaching it as
+    /// sub-match success (pos must equal the recorded anchor).
+    EndAt { next: u32 },
+    /// Back-reference to group `n`: unset groups fail to match (reference
+    /// engine behavior).
+    Backref { n: u8, ci: bool, next: u32 },
+    /// Never-match marker (empty class / `{0}` quantifier).
+    Never { next: u32 },
+    /// Match success.
     Match,
-}
-
-/// One instruction word. `next` = continuation.
-#[derive(Clone, Copy, Debug)]
-pub struct Inst {
-    pub op: Op,
-    pub a: u32,
-    pub b: u32,
-    pub x: u32,
-    pub y: u32,
-    pub next: u32,
-}
-
-impl Inst {
-    #[inline]
-    pub fn new(op: Op, a: u32, b: u32, x: u32, y: u32) -> Inst {
-        Inst { op, a, b, x, y, next: 0 }
-    }
-    #[inline]
-    pub fn simple(op: Op) -> Inst {
-        Inst { op, a: 0, b: 0, x: 0, y: 0, next: 0 }
-    }
 }
 
 pub struct Prog {
     pub code: Vec<Inst>,
-    /// Code-point range tables (sorted, merged) shared by `Range` insts.
+    /// Code-point range tables (sorted, merged) shared by Range insts.
     pub chars: Vec<(u32, u32)>,
     /// Capture group count including group 0.
     pub capture_count: usize,
-    /// Quantifier registers (counter + guard-pos pair each).
-    pub reg_count: u32,
     pub has_lookbehind: bool,
     /// Named capture groups (name, 1-based group index).
     pub names: Vec<(String, usize)>,
-    /// Mode flags resolved at compile time.
     pub unicode: bool,
     pub ignore_case: bool,
     pub multiline: bool,

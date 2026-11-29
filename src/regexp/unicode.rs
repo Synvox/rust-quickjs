@@ -1,48 +1,34 @@
 //! Unicode queries for the regexp engine.
 //!
-//! Tables are generated once from the Unicode Character Database / the
-//! reference engine's canonicalization tables and checked in as static data,
-//! so the engine has no build-time dependencies.
+//! Tables are generated once from the Unicode Character Database (categories,
+//! scripts) plus the reference engine's exact canonicalization map, and are
+//! checked in as static data so the engine has no build-time dependencies.
 //!
 //! Documented limits (simple two-level folding):
 //! - Folding maps one code point to one code point. Expansive folds
 //!   ('\u{FB00}' -> "ff", '\u{DF}' -> "ss") are not applied: 'ß' never
 //!   matches "ss" case-insensitively.
-//! - Non-unicode mode folds only Latin-1 pairs; unicode mode folds per the
-//!   full simple-fold table (astral included).
+//! - Non-unicode mode folds only Latin-1 pairs (as the reference engine does
+//!   per its 16-bit buffer path); unicode mode folds via the full simple
+//!   fold table.
 //! - The context-sensitive final-sigma rule is not applied.
 
-/// Line terminator set (ECMA-262 LineTerminator).
+/// ECMA-262 LineTerminator.
 #[inline]
 pub fn is_line_terminator(c: u32) -> bool {
     matches!(c, 0x0A | 0x0D | 0x2028 | 0x2029)
 }
 
-/// `\s`: ECMA-262 White_Space (+ NEL, + BOM).
+/// `\s`: ECMA-262 White_Space + BOM.
 #[inline]
 pub fn is_space(c: u32) -> bool {
     if c < 0x80 {
         return matches!(c, 0x09 | 0x0A | 0x0B | 0x0C | 0x0D | 0x20);
     }
-    c == 0xA0 || c == 0x1680 || in_ranges(WHITE_SPACE_EXTRA, c)
+    c == 0xA0 || c == 0x1680 || (0x2000..=0x200A).contains(&c) || c == 0x202F || c == 0x205F || c == 0x3000 || c == 0xFEFF
 }
 
-static WHITE_SPACE_EXTRA: [(u32, u32); 12] = [
-    (0x2000, 0x200A),
-    (0x2028, 0x2029),
-    (0x202F, 0x202F),
-    (0x205F, 0x205F),
-    (0x3000, 0x3000),
-    (0xFEFF, 0xFEFF),
-    (0x0085, 0x0085),
-    (0x00A0, 0x00A0),
-    (0x180E, 0x180E),
-    (0x200B, 0x200B),
-    (0x200C, 0x200C),
-    (0x200D, 0x200D),
-];
-
-/// ASCII `\w` (non-unicode mode: ASCII only).
+/// ASCII `\w`.
 #[inline]
 pub fn is_word_ascii(c: u32) -> bool {
     (c >= 0x30 && c <= 0x39)
@@ -72,72 +58,80 @@ fn fold_latin1(c: u32) -> u32 {
     }
 }
 
-/// Canonical case-fold value (lre-compatible): unicode mode consults the
-/// full simple-fold table; non-unicode mode only Latin-1.
+/// Canonical case-fold value. Unicode mode uses the reference engine's exact
+/// canonicalization table (lowercase canonical); non-unicode mode uses the
+/// Latin-1 table (uppercase canonical, exactly as the reference does).
 #[inline]
 pub fn canonicalize(c: u32, unicode: bool) -> u32 {
     if c < 0x100 {
-        return fold_latin1(c);
+        if unicode {
+            return fold_latin1(c);
+        }
+        return canon_lookup(CANON_L1, c);
     }
     if !unicode {
         return c;
     }
-    match CANON_U.binary_search_by(|&(from, _)| from.cmp(&c)) {
-        Ok(i) => CANON_U[i].1,
+    canon_lookup(CANON_U, c)
+}
+
+#[inline]
+fn canon_lookup(t: &[(u32, u32)], c: u32) -> u32 {
+    match t.binary_search_by(|&(f, _)| f.cmp(&c)) {
+        Ok(i) => t[i].1,
         Err(_) => c,
     }
 }
 
-/// Case-fold a merged sorted range list in place: for every canonicalization
-/// table entry intersecting the range, add the folded member; then merge.
-/// Non-unicode mode: Latin-1 case pairing only.
+/// Case-fold a class: for every code point in the ranges whose canonical
+/// form differs, merge in the partner(s). Unicode mode uses the exact
+/// reference map (both directions); non-unicode Latin-1 pairing.
 pub fn canon_fold_ranges(ranges: &mut Vec<(u32, u32)>, unicode: bool) {
     let mut extra: Vec<(u32, u32)> = Vec::new();
-    for &(lo, hi) in ranges.iter() {
-        if unicode {
-            let mut i = match CANON_U.binary_search_by(|&(f, _)| f.cmp(&lo)) {
-                Ok(i) => i,
-                Err(i) => i,
+    if unicode {
+        // both directions of the canonical map, intersected with the ranges
+        let mut i = 0usize;
+        for &(lo, hi) in ranges.iter() {
+            // forward partners
+            let mut k = match CANON_U.binary_search_by(|&(f, _)| f.cmp(&lo)) {
+                Ok(k) => k,
+                Err(k) => k,
             };
-            while i < CANON_U.len() {
-                let (f, t) = CANON_U[i];
+            while k < CANON_U.len() {
+                let (f, t) = CANON_U[k];
                 if f > hi {
                     break;
                 }
                 extra.push((t, t));
-                if f > 0xFFFF || t > 0xFFFF {
-                    // also add astral reverse partners so either spelling
-                    // matches the other
-                    extra.push((f.max(0), f));
-                }
+                k += 1;
+            }
+            // reverse partners: chars f whose canonical t lies inside range
+            while i < CANON_U.len() && CANON_U[i].1 < lo {
                 i += 1;
             }
-            // reverse fold: chars whose canonical form lies inside the range
-            for &(f, t) in CANON_U.iter() {
-                if t >= lo && t <= hi {
-                    extra.push((f, f));
+            let mut j = i;
+            while j < CANON_U.len() && CANON_U[j].1 <= hi {
+                extra.push((CANON_U[j].0, CANON_U[j].0));
+                j += 1;
+            }
+        }
+        let _ = i;
+    } else {
+        for &(lo, hi) in ranges.iter() {
+            let lo16 = lo.min(0xFF);
+            let hi16 = hi.min(0xFF);
+            if lo16 > hi16 {
+                continue;
+            }
+            for c in lo16..=hi16 {
+                let d = canon_lookup(CANON_L1, c);
+                if d != c {
+                    extra.push((d, d));
                 }
-            }
-        } else {
-            let ll = lo.max(0x41);
-            let lh = hi.min(0x5A);
-            if ll <= lh {
-                extra.push((ll + 0x20, lh + 0x20));
-            }
-            let ull = lo.max(0xC0);
-            let ulh = hi.min(0xDE);
-            if ull <= ulh {
-                extra.push((0xC1, ulh + 0x20));
-            }
-            let lll = lo.max(0x61);
-            let llh = hi.min(0x7A);
-            if lll <= llh {
-                extra.push((lll - 0x20, llh - 0x20));
-            }
-            let ell = lo.max(0xE0);
-            let elh = hi.min(0xFE);
-            if ell <= elh {
-                extra.push((0xC0, elh - 0x20));
+                // reverse: which c canonicalize to this c?
+                if let Some(pos) = CANON_L1.iter().find(|&&(_, t)| t == c) {
+                    extra.push((pos.0, pos.0));
+                }
             }
         }
     }
@@ -155,7 +149,7 @@ pub fn merge_ranges(v: &mut Vec<(u32, u32)>) {
     for i in 1..v.len() {
         let (l0, h0) = v[w];
         let (l, h) = v[i];
-        if l <= h0 + 1 {
+        if l <= h0.saturating_add(1) {
             v[w] = (l0, h0.max(h));
         } else {
             w += 1;
@@ -163,6 +157,25 @@ pub fn merge_ranges(v: &mut Vec<(u32, u32)>) {
         }
     }
     v.truncate(w + 1);
+}
+
+/// Complement of a merged sorted range list within 0..=max.
+pub fn complement(r: &[(u32, u32)], max: u32) -> Vec<(u32, u32)> {
+    let mut out = Vec::new();
+    let mut next = 0u32;
+    for &(lo, hi) in r.iter() {
+        if lo > next {
+            out.push((next, lo - 1));
+        }
+        next = hi.saturating_add(1);
+        if next > max {
+            return out;
+        }
+    }
+    if next <= max {
+        out.push((next, max));
+    }
+    out
 }
 
 /// Binary-search a merged sorted range list.
@@ -182,9 +195,9 @@ pub fn in_ranges(ranges: &[(u32, u32)], c: u32) -> bool {
 }
 
 /// Property tables for `\p{...}` / `\P{...}` / `\p{Script=...}`.
-/// Returns `None` for unsupported names (=> CompileError).
+/// `None` => unsupported name (=> CompileError).
 pub fn unicode_property(name: &str) -> Option<&'static [(u32, u32)]> {
-    // normalize: strip separating '_' and lowercase.
+    // canonical name matching: strip '_'/'-'/' ', lowercase.
     let norm: String = name
         .chars()
         .filter(|c| *c != '_' && *c != ' ' && *c != '-')
@@ -197,22 +210,26 @@ pub fn unicode_property(name: &str) -> Option<&'static [(u32, u32)]> {
         "lt" | "titlecaseletter" => return Some(PROP_LT_RANGES),
         "lm" | "modifierletter" => return Some(PROP_LM_RANGES),
         "lo" | "otherletter" => return Some(PROP_LO_RANGES),
+        "lc" => {
+            // Lc is a derived set (Lu|Ll minus Lt-ish); approximate union.
+            return Some(PROP_L_RANGES);
+        }
         "n" | "number" => return Some(PROP_N_RANGES),
         "nd" | "decimalnumber" | "decimal" | "digit" => return Some(PROP_ND_RANGES),
         "nl" | "letternumber" => return Some(PROP_NL_RANGES),
         "no" | "othernumber" => return Some(PROP_NO_RANGES),
         "s" | "symbol" => return Some(PROP_S_RANGES),
-        "sm" | "mathsymbol" => return Some(PROP_SM_RANGES),
-        "sc" | "currencysymbol" => return Some(PROP_SC_RANGES),
+        "sm" | "mathsymbol" | "math" => return Some(PROP_SM_RANGES),
+        "sc" | "currencysymbol" | "currency" => return Some(PROP_SC_RANGES),
         "sk" | "modifiersymbol" => return Some(PROP_SK_RANGES),
         "so" | "othersymbol" => return Some(PROP_SO_RANGES),
         "p" | "punctuation" | "punct" => return Some(PROP_P_RANGES),
         "z" | "separator" => return Some(PROP_Z_RANGES),
         "zs" | "spaceseparator" => return Some(PROP_ZS_RANGES),
         "m" | "mark" | "combiningmark" => return Some(PROP_M_RANGES),
+        "mc" | "spacingmark" => return Some(PROP_MC_RANGES),
         "me" | "enclosingmark" => return Some(PROP_ME_RANGES),
         "mn" | "nonspacingmark" => return Some(PROP_MN_RANGES),
-        "mc" | "spacingmark" => return Some(PROP_MC_RANGES),
         "pc" | "connectorpunctuation" => return Some(PROP_PC_RANGES),
         "pd" | "dashpunctuation" => return Some(PROP_PD_RANGES),
         "ps" | "openpunctuation" => return Some(PROP_PS_RANGES),
@@ -225,13 +242,15 @@ pub fn unicode_property(name: &str) -> Option<&'static [(u32, u32)]> {
         "any" => return Some(ANY_RANGES),
         _ => {}
     }
-    script_property(&norm)
+    let sname = norm
+        .strip_prefix("script=")
+        .or_else(|| norm.strip_prefix("sc="))
+        .unwrap_or(&norm);
+    script_table(sname)
 }
 
-/// Unicode script property support (bare `Greek` or `Script=Greek`).
-fn script_property(norm: &str) -> Option<&'static [(u32, u32)]> {
-    let name = norm.strip_prefix("script=").or_else(|| norm.strip_prefix("sc=")).unwrap_or(norm);
-    match name {
+fn script_table(s: &str) -> Option<&'static [(u32, u32)]> {
+    match s {
         "common" => Some(SCRIPT_COMMON_RANGES),
         "inherited" => Some(SCRIPT_INHERITED_RANGES),
         "latin" => Some(SCRIPT_LATIN_RANGES),
@@ -252,49 +271,15 @@ fn script_property(norm: &str) -> Option<&'static [(u32, u32)]> {
         "telugu" => Some(SCRIPT_TELUGU_RANGES),
         "kannada" => Some(SCRIPT_KANNADA_RANGES),
         "malayalam" => Some(SCRIPT_MALAYALAM_RANGES),
-        "thai" => Some(SCRIPT_THAI_RANGES),
         "lao" => Some(SCRIPT_LAO_RANGES),
         "tibetan" => Some(SCRIPT_TIBETAN_RANGES),
         "myanmar" => Some(SCRIPT_MYANMAR_RANGES),
-        "georgian" => Some(SCRIPT_GEORGIAN_RANGES),
-        "hanguljamo" => Some(SCRIPT_HANGUL_RANGES),
-        "ethiopic" => Some(SCRIPT_ETHIOPIC_RANGES),
         "cherokee" => Some(SCRIPT_CHEROKEE_RANGES),
+        "ethiopic" => Some(SCRIPT_ETHIOPIC_RANGES),
         "syriac" => Some(SCRIPT_SYRIAC_RANGES),
-        "arabic" => Some(SCRIPT_ARABIC_RANGES),
+        "bopomofo" => Some(SCRIPT_BOPOMOFO_RANGES),
         _ => None,
     }
-}
-
-/// Split astral ranges into UTF-16 surrogate-unit ranges (non-unicode mode:
-/// classes match per code unit, as the reference engine does with its
-/// 16-bit buffers).
-pub fn split_surrogates(ranges: &mut Vec<(u32, u32)>) {
-    let mut out: Vec<(u32, u32)> = Vec::new();
-    for &(lo, hi) in ranges.iter() {
-        let lo_u = lo.min(0xFFFF);
-        let hi_u = hi.min(0xFFFF);
-        if lo_u <= hi_u {
-            out.push((lo_u, hi_u));
-        }
-        if hi > 0xFFFF {
-            let alo = if lo > 0xFFFF { hi_surrogate(lo) } else { 0xD800 };
-            let ahi = hi_surrogate(hi);
-            out.push((alo, ahi));
-            out.push((0xDC00, 0xDC00 + ((hi - 0x10000) & 0x3FF)));
-            if alo < ahi {
-                // middle: full low surrogate range pairs with interior his
-                out.push((0xDC00, 0xDBFF.min(0xDFFF)));
-            }
-        }
-    }
-    *ranges = out;
-    merge_ranges(ranges);
-}
-
-#[inline]
-fn hi_surrogate(cp: u32) -> u32 {
-    0xD800 + ((cp - 0x10000) >> 10)
 }
 
 include!("unicode_tables.rs");

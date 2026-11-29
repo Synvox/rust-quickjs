@@ -54,13 +54,17 @@ pub fn install(cx: &mut Context, realm: &mut Realm) {
     let fn_proto = realm.function_proto;
 
     let base = cx.alloc_proto(ObjKind::Error, "Error", Some(obj_proto));
-    let ctor = make_ctor(cx, "Error", 1, base, fn_proto);
+    let error_ctor = make_ctor(cx, "Error", 1, base, fn_proto, fn_proto);
     realm.error_protos.insert("Error", base);
-    attach_ctor(cx, realm, "Error", ctor);
+    attach_ctor(cx, realm, "Error", error_ctor.clone());
 
+    // subclass ctors inherit the Error *constructor* (native engines:
+    // Object.getPrototypeOf(TypeError) === Error), so `TypeError instanceof
+    // Error` holds and subclass ctors stay callable/constructible
+    let parent = error_ctor.as_object().unwrap();
     for &(name, len) in CLASSES {
         let proto = cx.alloc_proto(ObjKind::Error, name, Some(base));
-        let ctor = make_ctor(cx, name, len, proto, fn_proto);
+        let ctor = make_ctor(cx, name, len, proto, parent, fn_proto);
         realm.error_protos.insert(name, proto);
         attach_ctor(cx, realm, name, ctor);
     }
@@ -74,12 +78,14 @@ fn def(cx: &mut Context, o: JSObject, key: &str, val: JSValue, flags: PropFlags)
 /// Native ctor whose auto-allocated prototype is swapped for the realm-owned
 /// `proto` (the auto object's slot is recycled), plus the proto's own
 /// `name`/`message`/`toString`.
-fn make_ctor(cx: &mut Context, name: &'static str, length: usize, proto: JSObject, fn_proto: JSObject) -> JSValue {
+/// `parent` is `Function.prototype` for `%Error` itself, the `Error` ctor for
+/// subclasses (native-engine inheritance shape).
+fn make_ctor(cx: &mut Context, name: &'static str, length: usize, proto: JSObject, parent: JSObject, fn_proto: JSObject) -> JSValue {
     let ctor_v = cx.new_native_ctor(name, length, error_construct, JSValue::Undefined, Some((ObjKind::Error, name)));
     let ctor = ctor_v.as_object().unwrap();
-    // new_native_ctor linked to the skeleton Function.prototype during install
+    // relink off the skeleton: %Error -> Function.prototype, subclasses -> Error ctor
     if let Some(ObjectData::Function { proto: cp, .. }) = cx.heap.get_mut(ctor) {
-        *cp = Some(fn_proto);
+        *cp = Some(parent);
     }
     let proto_key = PropKey::Atom(Atom::from("prototype"));
     if let Some(Prop::Data { value: JSValue::Object(auto), .. }) = cx.heap.own_prop(ctor, &proto_key) {
@@ -283,10 +289,19 @@ mod tests {
         assert!(cx.instance_of(ae, base_v.clone()).unwrap(), "AggregateError instanceof Error");
         assert!(!cx.instance_of(JSValue::int(1), base_v.clone()).unwrap(), "number never instanceof");
         assert!(!cx.instance_of(JSValue::from("x"), base_v.clone()).unwrap(), "string never instanceof");
-        let te_proto = JSValue::Object(cx.realm().error_protos["TypeError"]);
-        assert!(cx.instance_of(te_proto.clone(), base_v).unwrap(), "TypeError.prototype instanceof Error");
-        let objp = JSValue::Object(cx.realm().object_proto);
-        assert!(cx.instance_of(te_proto, objp).unwrap(), "TypeError.prototype instanceof Object.prototype");
+        // Constructor inheritance shape (native engines): Object.getPrototypeOf
+        // (TypeError) === Error, so subclass ctors chain onto the Error ctor.
+        // A ctor is NOT `instanceof Error` (its chain is Error->Function.prototype,
+        // which never contains Error.prototype); its *instances* are.
+        let te_proto_o = cx.realm().error_protos["TypeError"];
+        assert_eq!(cx.heap.proto_of(te_proto_o).flatten(), Some(cx.realm().error_protos["Error"]), "TypeError.prototype -> Error.prototype");
+        let te_ctor = g(&mut cx, "TypeError");
+        let te_ctor_o = te_ctor.as_object().unwrap();
+        let base_o = base_v.as_object().unwrap();
+        assert_eq!(cx.heap.proto_of(te_ctor_o).flatten(), Some(base_o), "Object.getPrototypeOf(TypeError) === Error");
+        assert!(!cx.instance_of(te_ctor.clone(), base_v.clone()).unwrap(), "ctor TypeError !instanceof Error (JS)");
+        let terr2 = build(&mut cx, "TypeError", &[JSValue::from("z")]);
+        assert!(cx.instance_of(terr2, te_ctor).unwrap(), "instance instanceof TypeError");
     }
 
     #[test]

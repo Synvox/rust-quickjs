@@ -15,7 +15,7 @@ use std::rc::Rc;
 // ——————————————————————————————————————————————————————————— helpers ———
 
 #[inline]
-fn is_array_v(cx: &Context, v: JSValue) -> bool {
+fn is_array_v(cx: &Context, v: &JSValue) -> bool {
     matches!(v.as_object().and_then(|o| cx.heap.get(o)), Some(ObjectData::Array { .. }))
 }
 
@@ -200,7 +200,7 @@ fn chain_has(cx: &Context, start: Option<JSObject>) -> bool {
 // ——————————————————————————————————————————————————————————— statics ———
 
 fn array_is_array(cx: &mut Context, _this: JSValue, args: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
-    Ok(JSValue::Bool(args.first().map_or(false, |a| is_array_v(cx, a.clone()))))
+    Ok(JSValue::Bool(args.first().map_or(false, |a| is_array_v(cx, a))))
 }
 
 fn array_of(cx: &mut Context, _this: JSValue, args: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
@@ -292,9 +292,13 @@ fn iter_next(cx: &mut Context, this: JSValue, _args: &[JSValue], f: JSObject) ->
         "keys" => Ok(step_obj(cx, false, JSValue::from(cur as f64))),
         "entries" => {
             let v = get_at(cx, ao, cur)?;
-            Ok(step_obj(cx, false, new_arr(cx, vec![JSValue::from(cur as f64), v])))
+            let pair = new_arr(cx, vec![JSValue::from(cur as f64), v]);
+            Ok(step_obj(cx, false, pair))
         }
-        _ => Ok(step_obj(cx, false, get_at(cx, ao, cur)?)),
+        _ => {
+            let v = get_at(cx, ao, cur)?;
+            Ok(step_obj(cx, false, v))
+        }
     }
 }
 
@@ -725,7 +729,7 @@ fn spread_into(cx: &mut Context, v: JSValue, out: &mut Vec<JSValue>) -> JsResult
     };
     let sc = cx.get(v.clone(), cx.realm().wks.is_concat_spreadable.clone())?;
     let spread = if sc.is_undefined() {
-        is_array_v(cx, v)
+        is_array_v(cx, &v)
     } else {
         Context::to_boolean(sc)
     };
@@ -974,7 +978,7 @@ fn array_sort(cx: &mut Context, this: JSValue, args: &[JSValue], _f: JSObject) -
 // ——————————————————————————————————————————————————————————— flattening ———
 
 fn flatten_into(cx: &mut Context, src: JSValue, depth: usize, out: &mut Vec<JSValue>) -> JsResult<()> {
-    if depth > 0 && is_array_v(cx, src) {
+    if depth > 0 && is_array_v(cx, &src) {
         let so = src.as_object().unwrap();
         let len = len_of(cx, so)?;
         for i in 0..len {
@@ -1029,7 +1033,7 @@ fn array_flat_map(cx: &mut Context, this: JSValue, args: &[JSValue], _f: JSObjec
 
 // ——————————————————————————————————————————————————————————— install ———
 
-fn species_get(cx: &mut Context, this: JSValue, _args: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
+fn species_get(_cx: &mut Context, this: JSValue, _args: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
     Ok(this)
 }
 

@@ -50,7 +50,7 @@ fn def_acc(cx: &mut Context, proto: JSObject, name: &str, get: Getter) {
     cx.define_accessor(proto, PropKey::Atom(key), g, JSValue::Undefined, PropFlags::ACCESSOR);
 }
 
-fn as_regexp(cx: &mut Context, this: JSValue) -> JsResult<JSObject> {
+fn as_regexp(cx: &mut Context, this: &JSValue) -> JsResult<JSObject> {
     match this.as_object() {
         Some(o) => match cx.heap.get(o) {
             Some(ObjectData::RegExp { .. }) => Ok(o),
@@ -61,7 +61,7 @@ fn as_regexp(cx: &mut Context, this: JSValue) -> JsResult<JSObject> {
 }
 
 fn flags_of(cx: &mut Context, this: JSValue) -> JsResult<Rc<str>> {
-    let o = as_regexp(cx, this)?;
+    let o = as_regexp(cx, &this)?;
     match cx.heap.get(o) {
         Some(ObjectData::RegExp { flags, .. }) => Ok(flags.clone()),
         _ => Err(JsError::type_err("not a RegExp")),
@@ -69,7 +69,7 @@ fn flags_of(cx: &mut Context, this: JSValue) -> JsResult<Rc<str>> {
 }
 
 fn acc_source(cx: &mut Context, this: JSValue, _args: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
-    let o = as_regexp(cx, this)?;
+    let o = as_regexp(cx, &this)?;
     match cx.heap.get(o) {
         Some(ObjectData::RegExp { source, .. }) => Ok(JSValue::Str(source.clone())),
         _ => Err(JsError::type_err("not a RegExp")),
@@ -147,7 +147,7 @@ fn str_of_flags(cx: &mut Context, v: JSValue) -> JsResult<Rc<str>> {
 
 fn last_index(cx: &mut Context, o: JSObject) -> JsResult<usize> {
     let k = cx.intern("lastIndex");
-    let v = cx.get_obj(o, PropKey::Atom(k)).ok();
+    let v = cx.get_obj(o, JSValue::Str(k.0.clone())).ok();
     let n = match v {
         Some(v) => cx.to_number(v)?,
         None => 0.0,
@@ -162,7 +162,7 @@ fn last_index(cx: &mut Context, o: JSObject) -> JsResult<usize> {
 
 fn set_last_index(cx: &mut Context, o: JSObject, v: usize) {
     let k = cx.intern("lastIndex");
-    let _ = cx.set_obj(o, PropKey::Atom(k), JSValue::number(v as f64), false);
+    let _ = cx.set_obj(o, JSValue::Str(k.0.clone()), JSValue::number(v as f64), false);
 }
 
 /// Run the engine on (pattern owner `o`, receiver string). Zero-length
@@ -242,7 +242,7 @@ fn build_match_array(cx: &mut Context, mi: &MatchInfo, re: &Rc<RegExpData>, utf:
 }
 
 fn regexp_exec(cx: &mut Context, this: JSValue, args: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
-    let o = as_regexp(cx, this)?;
+    let o = as_regexp(cx, &this)?;
     let (re, flags_s) = match cx.heap.get(o) {
         Some(ObjectData::RegExp { re, flags, .. }) => (re.clone(), flags.clone()),
         _ => return Err(JsError::type_err("not a RegExp")),
@@ -261,14 +261,13 @@ fn regexp_test(cx: &mut Context, this: JSValue, args: &[JSValue], f: JSObject) -
 }
 
 fn regexp_to_string(cx: &mut Context, this: JSValue, _args: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
-    let src = acc_source(cx, this, &[], this_nothing(cx))?;
-    let flags = flags_of(cx, this)?;
-    let src_s = match src {
-        JSValue::Str(s) => s,
-        _ => Rc::from("(?:)"),
+    let o = as_regexp(cx, &this)?;
+    let (src_s, flags) = match cx.heap.get(o) {
+        Some(ObjectData::RegExp { source, flags, .. }) => (source.clone(), flags.clone()),
+        _ => return Err(JsError::type_err("not a RegExp")),
     };
     let full = format!("/{src_s}/{flags}");
-    Ok(JSValue::from(Rc::<str>::from(full.as_str())))
+    Ok(JSValue::Str(Rc::from(full.as_str())))
 }
 
 fn this_nothing(cx: &Context) -> JSObject {
@@ -278,7 +277,7 @@ fn this_nothing(cx: &Context) -> JSObject {
 // ——— well-known symbol methods (simplified semantics; documented gaps) ———
 
 fn regexp_match_method(cx: &mut Context, this: JSValue, args: &[JSValue], f: JSObject) -> JsResult<JSValue> {
-    let o = as_regexp(cx, this)?;
+    let o = as_regexp(cx, &this)?;
     let (re, flags_s) = match cx.heap.get(o) {
         Some(ObjectData::RegExp { re, flags, .. }) => (re.clone(), flags.clone()),
         _ => return Err(JsError::type_err("not a RegExp")),
@@ -307,7 +306,7 @@ fn regexp_match_method(cx: &mut Context, this: JSValue, args: &[JSValue], f: JSO
         let full = cx.get(m.clone(), JSValue::from("0")).unwrap_or(JSValue::Undefined);
         if let Some(ao) = out.as_object() {
             let len = cx.array_len(ao);
-            let _ = cx.set_obj(ao, PropKey::Index(len), full, false);
+            let _ = cx.set_obj(ao, JSValue::number(len as f64), full, false);
         }
         // exec_one already advanced lastIndex (incl. zero-length +1 guard)
     }
@@ -323,10 +322,10 @@ fn regexp_replace_method(cx: &mut Context, _this: JSValue, _args: &[JSValue], _f
 }
 
 fn regexp_search_method(cx: &mut Context, this: JSValue, args: &[JSValue], f: JSObject) -> JsResult<JSValue> {
-    let o = as_regexp(cx, this)?;
+    let o = as_regexp(cx, &this)?;
     let saved = last_index(cx, o)?;
     let input = cx.to_string(args.first().cloned().unwrap_or(JSValue::Undefined))?;
-    let m = regexp_exec(cx, this, &[JSValue::from(Rc::<str>::from(input.as_str()))], f)?;
+    let m = regexp_exec(cx, this, &[JSValue::Str(Rc::from(&*input))], f)?;
     // search leaves lastIndex untouched
     set_last_index(cx, o, saved);
     if m.is_null() {
