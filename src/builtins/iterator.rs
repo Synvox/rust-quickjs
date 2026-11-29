@@ -185,9 +185,9 @@ mod tests {
         let iter_ns = JSValue::from("Iterator");
         assert!(cx.get(JSValue::Object(g), iter_ns.clone()).unwrap().is_undefined());
         assert!(!cx.has(JSValue::Object(g), iter_ns).unwrap());
-        // ... while %IteratorPrototype%.next is in place
+        // ... while %IteratorPrototype%.next is in place (hidden, so `has`)
         let proto = cx.realm().iterator_proto;
-        assert!(cx.own_keys(proto).iter().any(|k| k.as_str() == Some("next")));
+        assert!(cx.has(JSValue::Object(proto), JSValue::from("next")).unwrap());
     }
 
     #[test]

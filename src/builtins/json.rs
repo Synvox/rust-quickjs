@@ -651,14 +651,11 @@ fn push_escaped(out: &mut String, s: &str) {
 mod tests {
     use super::*;
 
-    fn key(cx: &mut Context, s: &str) -> JSValue {
-        JSValue::from(s)
-    }
-
     /// Call a JSON static method: `JSON.parse` / `JSON.stringify`.
     fn call(cx: &mut Context, name: &str, args: &[JSValue]) -> JsResult<JSValue> {
         let json = cx.get(cx.global_value(), JSValue::from("JSON"))?;
-        cx.call(json, json.clone(), args)
+        let f = cx.get(json.clone(), JSValue::from(name))?;
+        cx.call(f, json, args)
     }
 
     fn parse(cx: &mut Context, s: &str) -> JSValue {
@@ -779,7 +776,7 @@ mod tests {
         let mut cx = Context::new();
         let v = parse(&mut cx, r#"{"k":1,"k":2,"k":3}"#);
         let o = v.as_object().unwrap();
-        assert_eq!(num_of(cx.get(v.clone(), key(&mut cx, "k")).unwrap()), 3.0);
+        assert_eq!(num_of(cx.get(v.clone(), JSValue::from("k")).unwrap()), 3.0);
         assert_eq!(keys(&mut cx, o), ["k"]);
     }
 
@@ -790,7 +787,7 @@ mod tests {
         let o = a.as_object().unwrap();
         assert_eq!(cx.array_len(o), 6);
         assert!(matches!(cx.array_elems(o)[4], JSValue::Object(_)));
-        assert_eq!(num_of(cx.array_elems(o)[0]), 1.0);
+        assert_eq!(num_of(cx.array_elems(o)[0].clone()), 1.0);
     }
 
     #[test]
@@ -806,7 +803,7 @@ mod tests {
         let mut cx = Context::new();
         let src = "\u{0009}{\u{000b}\"a\"\u{000c}:\u{feff}1\u{00a0}\u{2028}\u{3000}}\u{205f}";
         let v = parse(&mut cx, src);
-        assert_eq!(num_of(cx.get(v, key(&mut cx, "a")).unwrap()), 1.0);
+        assert_eq!(num_of(cx.get(v.clone(), JSValue::from("a")).unwrap()), 1.0);
     }
 
     #[test]
@@ -924,7 +921,7 @@ mod tests {
     #[test]
     fn parse_non_string_arg_is_coerced() {
         let mut cx = Context::new();
-        assert_eq!(num_of(call(&mut cx, "parse", &[JSValue::number(12)]).unwrap()), 12.0);
+        assert_eq!(num_of(call(&mut cx, "parse", &[JSValue::number(12.0)]).unwrap()), 12.0);
     }
 
     // ——— parse: reviver ———
@@ -940,9 +937,9 @@ mod tests {
         }
         let r = cx.new_native_fn("rev", 2, rev, JSValue::Undefined);
         let v = call(&mut cx, "parse", &[JSValue::from(r#"{"a":1,"b":[2,3]}"#), r]).unwrap();
-        assert_eq!(num_of(cx.get(v.clone(), key(&mut cx, "a")).unwrap()), 2.0);
-        let arr = cx.get(v, key(&mut cx, "b")).unwrap();
-        assert_eq!(num_of(cx.array_elems(arr.as_object().unwrap())[1]), 4.0);
+        assert_eq!(num_of(cx.get(v.clone(), JSValue::from("a")).unwrap()), 2.0);
+        let arr = cx.get(v.clone(), JSValue::from("b")).unwrap();
+        assert_eq!(num_of(cx.array_elems(arr.as_object().unwrap())[1].clone()), 4.0);
     }
 
     #[test]
@@ -973,7 +970,7 @@ mod tests {
         }
         let r = cx.new_native_fn("rev", 2, rev, JSValue::Undefined);
         let v = call(&mut cx, "parse", &[JSValue::from(r#"{"a":[1,2],"b":7}"#), r]).unwrap();
-        assert_eq!(str_of(cx.get(v, key(&mut cx, "a")).unwrap()), "paired");
+        assert_eq!(str_of(cx.get(v.clone(), JSValue::from("a")).unwrap()), "paired");
     }
 
     // ——— stringify: primitives ———
@@ -981,7 +978,7 @@ mod tests {
     #[test]
     fn stringify_primitives() {
         let mut cx = Context::new();
-        assert_eq!(stringify(&mut cx, JSValue::number(1)).unwrap(), "1");
+        assert_eq!(stringify(&mut cx, JSValue::number(1.0)).unwrap(), "1");
         assert_eq!(stringify(&mut cx, JSValue::number(1.5)).unwrap(), "1.5");
         assert_eq!(stringify(&mut cx, JSValue::TRUE).unwrap(), "true");
         assert_eq!(stringify(&mut cx, JSValue::FALSE).unwrap(), "false");
@@ -1017,14 +1014,14 @@ mod tests {
     fn stringify_skips_undefined_and_function_in_object() {
         let mut cx = Context::new();
         let o = cx.new_plain().as_object().unwrap();
-        add(&mut cx, o, "a", JSValue::number(1));
+        add(&mut cx, o, "a", JSValue::number(1.0));
         add(&mut cx, o, "b", JSValue::Undefined);
         fn noop(_cx: &mut Context, _t: JSValue, _a: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
             Ok(JSValue::Undefined)
         }
         let f = cx.new_native_fn("f", 0, noop, JSValue::Undefined);
         add(&mut cx, o, "fn", f);
-        add(&mut cx, o, "c", JSValue::number(2));
+        add(&mut cx, o, "c", JSValue::number(2.0));
         assert_eq!(stringify(&mut cx, JSValue::Object(o)).unwrap(), r#"{"a":1,"c":2}"#);
     }
 
@@ -1032,7 +1029,7 @@ mod tests {
     fn stringify_skips_symbol_keys_and_symbol_values() {
         let mut cx = Context::new();
         let o = cx.new_plain().as_object().unwrap();
-        add(&mut cx, o, "a", JSValue::number(1));
+        add(&mut cx, o, "a", JSValue::number(1.0));
         let sym = cx.new_symbol(Some("z"));
         let sp = PropKey::Symbol(sym.as_symbol().unwrap());
         cx.define_value(o, sp, JSValue::TRUE, PropFlags::DEFAULT);
@@ -1050,13 +1047,8 @@ mod tests {
             Ok(JSValue::Undefined)
         }
         let f = cx.new_native_fn("f", 0, noop, JSValue::Undefined);
-        let a = cx.new_array_of(vec![
-            JSValue::number(1),
-            JSValue::Undefined,
-            f,
-            cx.new_symbol(Some("s")),
-            JSValue::number(2),
-        ]);
+        let sym = cx.new_symbol(Some("s"));
+        let a = cx.new_array_of(vec![JSValue::number(1.0), JSValue::Undefined, f, sym, JSValue::number(2.0)]);
         assert_eq!(stringify(&mut cx, a).unwrap(), "[1,null,null,null,2]");
     }
 
@@ -1064,9 +1056,9 @@ mod tests {
     fn stringify_skips_non_enumerable() {
         let mut cx = Context::new();
         let o = cx.new_plain().as_object().unwrap();
-        add(&mut cx, o, "shown", JSValue::number(1));
+        add(&mut cx, o, "shown", JSValue::number(1.0));
         let hid = PropKey::Atom(cx.intern("hidden"));
-        cx.define_value(o, hid, JSValue::number(2), PropFlags { writable: true, enumerable: false, configurable: true });
+        cx.define_value(o, hid, JSValue::number(2.0), PropFlags { writable: true, enumerable: false, configurable: true });
         assert_eq!(stringify(&mut cx, JSValue::Object(o)).unwrap(), r#"{"shown":1}"#);
     }
 
@@ -1081,7 +1073,7 @@ mod tests {
         let o = cx.new_plain().as_object().unwrap();
         let tj = cx.new_native_fn("toJSON", 1, hook, JSValue::Undefined);
         add(&mut cx, o, "toJSON", tj);
-        add(&mut cx, o, "x", JSValue::number(9));
+        add(&mut cx, o, "x", JSValue::number(9.0));
         assert_eq!(stringify(&mut cx, JSValue::Object(o)).unwrap(), "\"hooked\"");
     }
 
@@ -1132,7 +1124,7 @@ mod tests {
     fn stringify_shared_subtree_is_not_a_cycle() {
         let mut cx = Context::new();
         let shared = cx.new_plain().as_object().unwrap();
-        add(&mut cx, shared, "v", JSValue::number(1));
+        add(&mut cx, shared, "v", JSValue::number(1.0));
         let o = cx.new_plain().as_object().unwrap();
         add(&mut cx, o, "a", JSValue::Object(shared));
         add(&mut cx, o, "b", JSValue::Object(shared));
@@ -1149,7 +1141,7 @@ mod tests {
     fn stringify_indent_two() {
         let mut cx = Context::new();
         let o = parse(&mut cx, r#"{"a":1,"b":{"c":2}}"#);
-        assert_eq!(sp(&mut cx, o, JSValue::number(2)), "{\n  \"a\": 1,\n  \"b\": {\n    \"c\": 2\n  }\n}");
+        assert_eq!(sp(&mut cx, o, JSValue::number(2.0)), "{\n  \"a\": 1,\n  \"b\": {\n    \"c\": 2\n  }\n}");
     }
 
     #[test]
@@ -1158,7 +1150,7 @@ mod tests {
         let mut cx = Context::new();
         let v = parse(&mut cx, "[[{\"x\":1,\"y\":{},\"z\":[]},2,3]]");
         assert_eq!(
-            sp(&mut cx, v, JSValue::number(1)),
+            sp(&mut cx, v, JSValue::number(1.0)),
             "[\n [\n  {\n   \"x\": 1,\n   \"y\": {},\n   \"z\": []\n  },\n  2,\n  3\n ]\n]"
         );
     }
@@ -1174,16 +1166,17 @@ mod tests {
     fn stringify_space_clamped_to_ten() {
         let mut cx = Context::new();
         let o = parse(&mut cx, r#"{"x":1}"#);
-        assert_eq!(sp(&mut cx, o, JSValue::number(100)), format!("{{\n{}\"x\": 1\n}}", " ".repeat(10)));
-        assert_eq!(sp(&mut cx, o, JSValue::from("x".repeat(50))), format!("{{\n{}\"x\": 1\n}}", "x".repeat(10)));
+        assert_eq!(sp(&mut cx, o.clone(), JSValue::number(100.0)), format!("{{\n{}\"x\": 1\n}}", " ".repeat(10)));
+        let gap = "x".repeat(50);
+        assert_eq!(sp(&mut cx, o.clone(), JSValue::from(std::rc::Rc::from(gap.as_str()))), format!("{{\n{}\"x\": 1\n}}", "x".repeat(10)));
     }
 
     #[test]
     fn stringify_space_zero_and_negative_and_nan() {
         let mut cx = Context::new();
         let o = parse(&mut cx, r#"{"x":1}"#);
-        assert_eq!(sp(&mut cx, o.clone(), JSValue::number(0)), "{\"x\":1}");
-        assert_eq!(sp(&mut cx, o.clone(), JSValue::number(-5)), "{\"x\":1}");
+        assert_eq!(sp(&mut cx, o.clone(), JSValue::number(0.0)), "{\"x\":1}");
+        assert_eq!(sp(&mut cx, o.clone(), JSValue::number(-5.0)), "{\"x\":1}");
         assert_eq!(sp(&mut cx, o.clone(), JSValue::NAN), "{\"x\":1}");
         assert_eq!(sp(&mut cx, o, JSValue::from("")), "{\"x\":1}");
     }
@@ -1199,14 +1192,14 @@ mod tests {
     fn stringify_empty_containers_stay_compact() {
         let mut cx = Context::new();
         let o = parse(&mut cx, "{\"a\":{},\"b\":[]}");
-        assert_eq!(sp(&mut cx, o, JSValue::number(2)), "{\n  \"a\": {},\n  \"b\": []\n}");
+        assert_eq!(sp(&mut cx, o, JSValue::number(2.0)), "{\n  \"a\": {},\n  \"b\": []\n}");
     }
 
     #[test]
     fn stringify_nested_array_indent() {
         let mut cx = Context::new();
         let v = parse(&mut cx, r#"[{"a":1}]"#);
-        assert_eq!(sp(&mut cx, v, JSValue::number(1)), "[\n {\n  \"a\": 1\n }\n]");
+        assert_eq!(sp(&mut cx, v, JSValue::number(1.0)), "[\n {\n  \"a\": 1\n }\n]");
     }
 
     // ——— stringify: replacer ———
@@ -1242,11 +1235,11 @@ mod tests {
     #[test]
     fn replacer_array_dedups_and_coerces() {
         let mut cx = Context::new();
-        let arr = cx.new_array_of(vec![JSValue::from("a"), JSValue::from("a"), JSValue::number(0)]);
+        let arr = cx.new_array_of(vec![JSValue::from("a"), JSValue::from("a"), JSValue::number(0.0)]);
         let o = cx.new_plain().as_object().unwrap();
-        add(&mut cx, o, "a", JSValue::number(1));
+        add(&mut cx, o, "a", JSValue::number(1.0));
         add(&mut cx, o, "0", JSValue::from("zero"));
-        add(&mut cx, o, "skip", JSValue::number(9));
+        add(&mut cx, o, "skip", JSValue::number(9.0));
         let out = call(&mut cx, "stringify", &[JSValue::Object(o), arr, JSValue::Undefined]).unwrap();
         assert_eq!(str_of(out), r#"{"a":1,"0":"zero"}"#);
     }
@@ -1285,7 +1278,7 @@ mod tests {
     fn stringify_escapes_key_strings() {
         let mut cx = Context::new();
         let o = cx.new_plain().as_object().unwrap();
-        add(&mut cx, o, "a\nb", JSValue::number(1));
+        add(&mut cx, o, "a\nb", JSValue::number(1.0));
         assert_eq!(stringify(&mut cx, JSValue::Object(o)).unwrap(), "{\"a\\nb\":1}");
     }
 
@@ -1301,7 +1294,7 @@ mod tests {
     fn stringify_primitive_wrapper_unwraps() {
         let mut cx = Context::new();
         let n = cx.heap.alloc(ObjectData::Wrapper {
-            shape: Shape::new(ObjKind::Number, Atom::from("Number")),
+            shape: Shape::new(ObjKind::Number, crate::value::Atom::from("Number")),
             proto: Some(cx.realm().number_proto),
             props: PropMap::new(),
             prim: JSValue::number(7.5),
@@ -1313,7 +1306,7 @@ mod tests {
     fn stringify_number_object_via_valueof() {
         let mut cx = Context::new();
         let s = cx.heap.alloc(ObjectData::Wrapper {
-            shape: Shape::new(ObjKind::String, Atom::from("String")),
+            shape: Shape::new(ObjKind::String, crate::value::Atom::from("String")),
             proto: Some(cx.realm().string_proto),
             props: PropMap::new(),
             prim: JSValue::from("wrapped"),
@@ -1325,17 +1318,14 @@ mod tests {
     fn json_namespace_shape() {
         let mut cx = Context::new();
         let json = cx.get(cx.global_value(), JSValue::from("JSON")).unwrap();
-        let o = json.as_object().unwrap();
-        let tag = cx.get(json, cx.realm().wks.to_string_tag.clone()).unwrap();
+        let tag = cx.get(json.clone(), cx.realm().wks.to_string_tag.clone()).unwrap();
         assert_eq!(str_of(tag), "JSON");
         // parse/stringify are callable functions with spec lengths
-        let p = cx.get(json, JSValue::from("parse")).unwrap();
-        let po = p.as_object().unwrap();
-        assert!(cx.is_ctor(po) == false);
-        let len = cx.get(p, JSValue::from("length")).unwrap();
-        assert_eq!(num_of(len), 2.0);
-        let sf = cx.get(json, JSValue::from("stringify")).unwrap();
-        assert_eq!(num_of(cx.get(sf, JSValue::from("length")).unwrap()), 3.0);
-        assert!(matches!(cx.call(p, json, &[JSValue::from("1")]).unwrap(), JSValue::Number(_)));
+        let p = cx.get(json.clone(), JSValue::from("parse")).unwrap();
+        let sf = cx.get(json.clone(), JSValue::from("stringify")).unwrap();
+        assert_eq!(num_of(cx.get(p.clone(), JSValue::from("length")).unwrap()), 2.0);
+        assert_eq!(num_of(cx.get(sf.clone(), JSValue::from("length")).unwrap()), 3.0);
+        assert_eq!(num_of(cx.call(p, json.clone(), &[JSValue::from("1")]).unwrap()), 1.0);
+        assert_eq!(str_of(cx.call(sf, json, &[JSValue::number(2.0)]).unwrap()), "2");
     }
 }

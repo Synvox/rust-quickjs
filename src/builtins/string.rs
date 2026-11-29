@@ -1498,7 +1498,7 @@ mod tests {
         assert_eq!(sv(directu(&mut cx, m_char_at, &s, &[u(4)])), "");
         // spec ToIntegerOrInfinity(NaN) == 0 -> first char
         assert_eq!(sv(directu(&mut cx, m_char_at, &s, &[JSValue::NAN])), "a");
-        assert_eq!(num(directu(&mut cx, m_char_code_at, &s, &[JSValue::NAN])), 0x61.0);
+        assert_eq!(num(directu(&mut cx, m_char_code_at, &s, &[JSValue::NAN])), 97.0);
         // at() with negatives
         assert_eq!(sv(directu(&mut cx, m_at, "abc", &[i(-1)])), "c");
         assert_eq!(sv(directu(&mut cx, m_at, &s, &[i(-4)])), "a");

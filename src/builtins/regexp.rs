@@ -60,7 +60,7 @@ fn as_regexp(cx: &mut Context, this: &JSValue) -> JsResult<JSObject> {
     }
 }
 
-fn flags_of(cx: &mut Context, this: JSValue) -> JsResult<Rc<str>> {
+fn flags_of(cx: &mut Context, this: &JSValue) -> JsResult<Rc<str>> {
     let o = as_regexp(cx, &this)?;
     match cx.heap.get(o) {
         Some(ObjectData::RegExp { flags, .. }) => Ok(flags.clone()),
@@ -77,13 +77,13 @@ fn acc_source(cx: &mut Context, this: JSValue, _args: &[JSValue], _f: JSObject) 
 }
 
 fn acc_flags(cx: &mut Context, this: JSValue, _args: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
-    Ok(JSValue::Str(flags_of(cx, this)?))
+    Ok(JSValue::Str(flags_of(cx, &this)?))
 }
 
 macro_rules! flag_getter {
     ($name:ident, $field:ident) => {
         fn $name(cx: &mut Context, this: JSValue, _args: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
-            let f = flags_of(cx, this)?;
+            let f = flags_of(cx, &this)?;
             Ok(JSValue::Bool(LreFlags::parse(&f).$field))
         }
     };
@@ -313,12 +313,230 @@ fn regexp_match_method(cx: &mut Context, this: JSValue, args: &[JSValue], f: JSO
     Ok(out)
 }
 
-fn regexp_match_all_method(cx: &mut Context, _this: JSValue, _args: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
-    Err(JsError::type_err("RegExp[Symbol.matchAll] not yet supported"))
+/// @@matchAll: eager array of full match arrays (no iterator — documented
+/// simplification; the spec returns an iterator, this returns the same
+/// results drained). Requires /g per spec.
+fn regexp_match_all_method(cx: &mut Context, this: JSValue, args: &[JSValue], f: JSObject) -> JsResult<JSValue> {
+    let flags_s = flags_of(cx, &this)?;
+    let flags = LreFlags::parse(&flags_s);
+    if !flags.global {
+        return Err(JsError::type_err("RegExp[Symbol.matchAll] requires the global flag"));
+    }
+    let input = cx.to_string(args.first().cloned().unwrap_or(JSValue::Undefined))?;
+    let out = cx.new_array_of(Vec::new());
+    // reset lastIndex per spec entry semantics
+    if let Ok(o) = as_regexp(cx, &this) {
+        set_last_index(cx, o, 0);
+    }
+    loop {
+        let m = regexp_exec(cx, this.clone(), &[JSValue::Str(Rc::from(&*input))], f)?;
+        if m.is_null() {
+            break;
+        }
+        if let Some(ao) = out.as_object() {
+            let len = cx.array_len(ao);
+            let _ = cx.set_obj(ao, JSValue::number(len as f64), m.clone(), false);
+        }
+        if let Some(mo) = m.as_object() {
+            if last_index(cx, mo)? == 0 {
+                break; // safety against engine zero-length at end
+            }
+        }
+    }
+    Ok(out)
 }
 
-fn regexp_replace_method(cx: &mut Context, _this: JSValue, _args: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
-    Err(JsError::type_err("RegExp[Symbol.replace] not yet supported"))
+/// @@replace(str, replaceValue): engine-driven; replacement string honors
+/// $1 $& $` $' $$; function replacers get (match, ...groups, offset, input).
+fn regexp_replace_method(cx: &mut Context, this: JSValue, args: &[JSValue], f: JSObject) -> JsResult<JSValue> {
+    let o = as_regexp(cx, &this)?;
+    let (re, flags_s) = match cx.heap.get(o) {
+        Some(ObjectData::RegExp { re, flags, .. }) => (re.clone(), flags.clone()),
+        _ => return Err(JsError::type_err("not a RegExp")),
+    };
+    let re = match re {
+        Some(re) => re,
+        None => return Err(JsError::type_err("invalid RegExp")),
+    };
+    let flags = LreFlags::parse(&flags_s);
+    let input = cx.to_string(args.first().cloned().unwrap_or(JSValue::Undefined))?;
+    let rf = args.get(1).cloned().unwrap_or(JSValue::Undefined);
+    let utf: Vec<u16> = input.encode_utf16().collect();
+
+    let mut out = String::new();
+    let mut last = 0usize;
+    let mut pos = if flags.global || flags.sticky { last_index(cx, o)? } else { 0 };
+    if flags.global {
+        set_last_index(cx, o, 0);
+    }
+    loop {
+        if pos > utf.len() {
+            break;
+        }
+        let matched = re.execute(&utf, if flags.global || flags.sticky { pos } else { pos });
+        let Some(mi) = matched else { break };
+        let (ms, me) = mi.caps[0].map(|c| (c.start, c.end)).unwrap_or((pos, pos));
+        if flags.global || flags.sticky {
+            pos = if me == ms { ms + 1 } else { me };
+            set_last_index(cx, o, pos);
+        }
+        out.push_str(&String::from_utf16_lossy(&utf[last.min(utf.len())..ms.min(utf.len())]));
+        let rep = build_replacement(cx, &re, &mi, &utf, &input, rf.clone())?;
+        out.push_str(&rep);
+        last = me;
+        if !(flags.global || flags.sticky) {
+            break;
+        }
+        if me == ms && pos > utf.len() {
+            break;
+        }
+    }
+    out.push_str(&String::from_utf16_lossy(&utf[last.min(utf.len())..]));
+    Ok(JSValue::Str(Rc::from(out.as_str())))
+}
+
+fn build_replacement(cx: &mut Context, re: &Rc<RegExpData>, mi: &MatchInfo, utf: &[u16], input: &str, rf: JSValue) -> JsResult<String> {
+    if let Some(fo) = rf.as_object() {
+        if cx.is_callable(fo) {
+            let mut argv: Vec<JSValue> = Vec::new();
+            for c in mi.caps.iter() {
+                argv.push(match c {
+                    Some(cap) => {
+                        let s = String::from_utf16_lossy(&utf[cap.start.min(utf.len())..cap.end.min(utf.len())]);
+                        JSValue::Str(Rc::from(s.as_str()))
+                    }
+                    None => JSValue::Undefined,
+                });
+            }
+            argv.push(JSValue::number(mi.caps[0].map(|c| c.start).unwrap_or(0) as f64));
+            argv.push(JSValue::Str(Rc::from(input)));
+            // named groups object (spec: extra arg when named groups exist)
+            let mut named = false;
+            for gi in 1..mi.caps.len() {
+                if re.group_name(gi).is_some() {
+                    named = true;
+                    break;
+                }
+            }
+            if named {
+                let go = cx.new_plain();
+                if let Some(g) = go.as_object() {
+                    for gi in 1..mi.caps.len() {
+                        if let Some(name) = re.group_name(gi) {
+                            let val = match mi.caps.get(gi) {
+                                Some(Some(cap)) => {
+                                    let s = String::from_utf16_lossy(&utf[cap.start.min(utf.len())..cap.end.min(utf.len())]);
+                                    JSValue::Str(Rc::from(s.as_str()))
+                                }
+                                _ => JSValue::Undefined,
+                            };
+                            let nk = cx.intern(name);
+                            cx.define_value(g, PropKey::Atom(nk), val, PropFlags::DEFAULT);
+                        }
+                    }
+                }
+                argv.push(go);
+            }
+            let r = cx.call(rf, JSValue::Undefined, &argv)?;
+            return Ok(cx.to_string(r)?.to_string());
+        }
+    }
+    let rs = cx.to_string(rf)?;
+    // $-substitution over replacement string (UTF-16 aware on code points)
+    let mut out = String::new();
+    let chars: Vec<char> = rs.chars().collect();
+    let mut i = 0usize;
+    while i < chars.len() {
+        let c = chars[i];
+        if c != '$' {
+            out.push(c);
+            i += 1;
+            continue;
+        }
+        let next = *chars.get(i + 1).unwrap();
+        match next {
+            '$' => {
+                out.push('$');
+                i += 2;
+            }
+            '&' => {
+                let (ms, me) = mi.caps[0].map(|c| (c.start, c.end)).unwrap_or((0, 0));
+                out.push_str(&String::from_utf16_lossy(&utf[ms.min(utf.len())..me.min(utf.len())]));
+                i += 2;
+            }
+            '`' => {
+                let ms = mi.caps[0].map(|c| c.start).unwrap_or(0);
+                out.push_str(&String::from_utf16_lossy(&utf[..ms.min(utf.len())]));
+                i += 2;
+            }
+            '\'' => {
+                let me = mi.caps[0].map(|c| c.end).unwrap_or(0);
+                out.push_str(&String::from_utf16_lossy(&utf[me.min(utf.len())..]));
+                i += 2;
+            }
+            '0'..='9' => {
+                // two-digit group numbers if valid, else one
+                let mut idxs: Vec<usize> = Vec::new();
+                let d0 = next as u8 - b'0';
+                if let Some(&c2) = chars.get(i + 2) {
+                    if c2.is_ascii_digit() {
+                        let n2 = (d0 as usize) * 10 + (c2 as u8 - b'0') as usize;
+                        if n2 > 0 && n2 < re.capture_count() {
+                            idxs.push(n2);
+                        }
+                    }
+                }
+                if idxs.is_empty() {
+                    let n1 = d0 as usize;
+                    if n1 > 0 && n1 < re.capture_count() {
+                        idxs.push(n1);
+                    } else {
+                        // literal $d
+                        out.push('$');
+                        out.push(next);
+                        i += 2;
+                        continue;
+                    }
+                }
+                let gi = idxs[0];
+                match mi.caps.get(gi) {
+                    Some(Some(cap)) => out.push_str(&String::from_utf16_lossy(&utf[cap.start.min(utf.len())..cap.end.min(utf.len())])),
+                    _ => out.push_str(""),
+                }
+                i += if gi >= 10 { 3 } else { 2 };
+            }
+            '<' => {
+                // $<name>
+                let mut j = i + 2;
+                let mut name = String::new();
+                while j < chars.len() && chars[j] != '>' {
+                    name.push(chars[j]);
+                    j += 1;
+                }
+                if j < chars.len() {
+                    if let Some(gi) = re.group_index(&name) {
+                        match mi.caps.get(gi) {
+                            Some(Some(cap)) => out.push_str(&String::from_utf16_lossy(&utf[cap.start.min(utf.len())..cap.end.min(utf.len())])),
+                            _ => {}
+                        }
+                        i = j + 1;
+                        continue;
+                    }
+                    out.push('$');
+                    out.push('<');
+                    i += 2;
+                } else {
+                    out.push('$');
+                    i += 1;
+                }
+            }
+            _ => {
+                out.push('$');
+                i += 1;
+            }
+        }
+    }
+    Ok(out)
 }
 
 fn regexp_search_method(cx: &mut Context, this: JSValue, args: &[JSValue], f: JSObject) -> JsResult<JSValue> {
@@ -335,6 +553,75 @@ fn regexp_search_method(cx: &mut Context, this: JSValue, args: &[JSValue], f: JS
     Ok(JSValue::number(cx.to_number(idx)?))
 }
 
-fn regexp_split_method(cx: &mut Context, _this: JSValue, _args: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
-    Err(JsError::type_err("RegExp[Symbol.split] not yet supported"))
+/// @@split(str, limit): engine-driven split with capture groups interleaved
+/// per spec; zero-length matches advance the search position.
+fn regexp_split_method(cx: &mut Context, this: JSValue, args: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
+    let o = as_regexp(cx, &this)?;
+    let (re, flags_s) = match cx.heap.get(o) {
+        Some(ObjectData::RegExp { re, flags, .. }) => (re.clone(), flags.clone()),
+        _ => return Err(JsError::type_err("not a RegExp")),
+    };
+    let re = match re {
+        Some(re) => re,
+        None => return Err(JsError::type_err("invalid RegExp")),
+    };
+    let input = cx.to_string(args.first().cloned().unwrap_or(JSValue::Undefined))?;
+    let limit = match args.get(1) {
+        Some(v) if !v.is_undefined() => {
+            let n = cx.to_number(v.clone())?;
+            if n.is_nan() {
+                usize::MAX
+            } else {
+                crate::number::to_integer(n).max(0.0) as usize
+            }
+        }
+        _ => usize::MAX,
+    };
+    let utf: Vec<u16> = input.encode_utf16().collect();
+    let out = cx.new_array_of(Vec::new());
+    let mut elems: Vec<JSValue> = Vec::new();
+    let mut last = 0usize;
+    let mut pos = 0usize;
+    while elems.len() < limit {
+        if pos > utf.len() {
+            break;
+        }
+        // always non-sticky semantics for split: search from pos
+        let matched = re.execute(&utf, pos);
+        let Some(mi) = matched else { break };
+        let (ms, me) = mi.caps[0].map(|c| (c.start, c.end)).unwrap_or((pos, pos));
+        if ms == utf.len() && ms == pos && ms == me {
+            break; // trailing zero-length
+        }
+        if ms == me {
+            // zero-length at pos: emit text since last, advance pos by 1
+            if ms != last || elems.is_empty() {
+                elems.push(JSValue::Str(Rc::from(String::from_utf16_lossy(&utf[last.min(utf.len())..ms.min(utf.len())]).as_str())));
+            }
+            last = ms;
+            pos = ms + 1;
+            continue;
+        }
+        elems.push(JSValue::Str(Rc::from(String::from_utf16_lossy(&utf[last.min(utf.len())..ms.min(utf.len())]).as_str())));
+        for c in mi.caps.iter().skip(1) {
+            if elems.len() >= limit {
+                break;
+            }
+            elems.push(match c {
+                Some(cap) => JSValue::Str(Rc::from(String::from_utf16_lossy(&utf[cap.start.min(utf.len())..cap.end.min(utf.len())]).as_str())),
+                None => JSValue::Undefined,
+            });
+        }
+        last = me;
+        pos = me;
+    }
+    if elems.len() < limit {
+        elems.push(JSValue::Str(Rc::from(String::from_utf16_lossy(&utf[last.min(utf.len())..]).as_str())));
+    }
+    if let Some(ao) = out.as_object() {
+        for (i, e) in elems.into_iter().enumerate() {
+            let _ = cx.set_obj(ao, JSValue::number(i as f64), e, false);
+        }
+    }
+    Ok(out)
 }

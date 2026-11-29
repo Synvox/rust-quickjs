@@ -977,16 +977,19 @@ fn array_sort(cx: &mut Context, this: JSValue, args: &[JSValue], _f: JSObject) -
 
 // ——————————————————————————————————————————————————————————— flattening ———
 
-fn flatten_into(cx: &mut Context, src: JSValue, depth: usize, out: &mut Vec<JSValue>) -> JsResult<()> {
-    if depth > 0 && is_array_v(cx, &src) {
-        let so = src.as_object().unwrap();
-        let len = len_of(cx, so)?;
-        for i in 0..len {
-            let v = get_at(cx, so, i)?;
-            flatten_into(cx, v, depth - 1, out)?;
+/// FlattenIntoArray: per element, `depth > 0 && IsArray` recurses with
+/// `depth - 1`; anything else is appended.
+fn flatten_elements(cx: &mut Context, src: JSObject, depth: usize, out: &mut Vec<JSValue>) -> JsResult<()> {
+    let len = len_of(cx, src)?;
+    let mut i = 0usize;
+    while i < len {
+        let v = get_at(cx, src, i)?;
+        if depth > 0 && is_array_v(cx, &v) {
+            flatten_elements(cx, v.as_object().unwrap(), depth - 1, out)?;
+        } else {
+            out.push(v);
         }
-    } else {
-        out.push(src);
+        i += 1;
     }
     Ok(())
 }
@@ -1013,7 +1016,7 @@ fn array_flat(cx: &mut Context, this: JSValue, args: &[JSValue], _f: JSObject) -
         }
     };
     let mut out: Vec<JSValue> = Vec::new();
-    flatten_into(cx, JSValue::Object(o), depth, &mut out)?;
+    flatten_elements(cx, o, depth, &mut out)?;
     Ok(new_arr(cx, out))
 }
 
@@ -1026,7 +1029,12 @@ fn array_flat_map(cx: &mut Context, this: JSValue, args: &[JSValue], _f: JSObjec
     for i in 0..len {
         let v = get_at(cx, o, i)?;
         let mapped = cx.call(cb.clone(), ta.clone(), &[v, JSValue::from(i as f64), JSValue::Object(o)])?;
-        flatten_into(cx, mapped, 1, &mut out)?;
+        // FlattenIntoArray(source, sourceLen, 0, targetIndex, 1): depth-1, so
+        // only one array level is spliced in; non-arrays pass through.
+        match mapped.as_object() {
+            Some(mo) if is_array_v(cx, &mapped) => flatten_elements(cx, mo, 0, &mut out)?,
+            _ => out.push(mapped),
+        }
     }
     Ok(new_arr(cx, out))
 }
@@ -1129,6 +1137,16 @@ pub fn install(cx: &mut Context, realm: &mut Realm) {
 mod tests {
     use super::*;
 
+    /// JSValue has no `PartialEq`: primitives compare SameValue, objects by
+    /// identity (`seq`).
+    fn sv(a: &JSValue, b: &JSValue) -> bool {
+        a.same_value(b) || seq(a, b)
+    }
+
+    fn svs(a: &[JSValue], b: &[JSValue]) -> bool {
+        a.len() == b.len() && a.iter().zip(b).all(|(x, y)| sv(x, y))
+    }
+
     fn ctx() -> Context {
         Context::new()
     }
@@ -1137,17 +1155,21 @@ mod tests {
         new_arr(cx, xs.iter().map(|n| JSValue::Number(*n)).collect())
     }
 
-    fn call_m(cx: &mut Context, r: JSValue, name: &str, args: &[JSValue]) -> JsResult<JSValue> {
+    fn call_m(cx: &mut Context, r: &JSValue, name: &str, args: &[JSValue]) -> JsResult<JSValue> {
         let f = cx.get(r.clone(), JSValue::from(name))?;
-        cx.call(f, r, args)
+        cx.call(f, r.clone(), args)
     }
 
     fn call_s(cx: &mut Context, name: &str, args: &[JSValue]) -> JsResult<JSValue> {
-        let array = cx.get(cx.global_value(), JSValue::from("Array"))?;
-        cx.call(array, array.clone(), args)
+        let ctor = cx.get(cx.global_value(), JSValue::from("Array"))?;
+        if name == "Array" {
+            return cx.call(ctor.clone(), JSValue::Undefined, args);
+        }
+        let m = cx.get(ctor.clone(), JSValue::from(name))?;
+        cx.call(m, ctor, args)
     }
 
-    fn elems(cx: &mut Context, v: JSValue) -> Vec<JSValue> {
+    fn elems(cx: &Context, v: &JSValue) -> Vec<JSValue> {
         cx.array_elems(v.as_object().unwrap())
     }
 
@@ -1155,115 +1177,156 @@ mod tests {
         cx.new_native_fn(name, 2, f, JSValue::Undefined)
     }
 
+    fn val_at(cx: &mut Context, o: &JSValue, key: &str) -> JSValue {
+        cx.get(o.clone(), JSValue::from(key)).unwrap()
+    }
+
     #[test]
     fn ctor_call_and_new() {
         let mut cx = ctx();
-        let a = call_s("Array", &[JSValue::from(3.0)]).unwrap();
+        let a = call_s(&mut cx, "Array", &[JSValue::from(3.0)]).unwrap();
         assert_eq!(cx.array_len(a.as_object().unwrap()), 3);
-        assert!(elems(&mut cx, a).is_empty()); // sparse holes
-        let b = call_s("Array", &[JSValue::from(1.0), JSValue::from(2.0)]).unwrap();
-        assert_eq!(elems(&mut cx, b), vec![JSValue::from(1.0), JSValue::from(2.0)]);
+        assert!(elems(&cx, &a).is_empty()); // sparse: holes
+        let b = call_s(&mut cx, "Array", &[JSValue::from(1.0), JSValue::from(2.0)]).unwrap();
+        let be = elems(&cx, &b);
+        assert!(svs(&be, &[JSValue::from(1.0), JSValue::from(2.0)]));
+        // constructed form: `new Array(4)` → construct path through call
         let ctor = cx.get(cx.global_value(), JSValue::from("Array")).unwrap();
         let n = cx.construct(ctor.clone(), &[JSValue::from(4.0)], Some(ctor.clone())).unwrap();
         assert_eq!(cx.array_len(n.as_object().unwrap()), 4);
         assert!(is_array_v(&cx, &n));
-        assert!(matches!(call_s("Array", &[JSValue::from(-1.0)]), Err(JsError::Range(_))));
-        assert!(matches!(call_s("Array", &[JSValue::from(1.5)]), Err(JsError::Range(_))));
-        assert!(matches!(call_s("Array", &[JSValue::from(f64::INFINITY)]), Err(JsError::Range(_))));
-        let single = call_s("Array", &[JSValue::from("x")]).unwrap();
-        assert_eq!(elems(&mut cx, single), vec![JSValue::from("x")]);
+        let neg = call_s(&mut cx, "Array", &[JSValue::from(-1.0)]);
+        assert!(matches!(neg, Err(JsError::Range(_))));
+        let frac = call_s(&mut cx, "Array", &[JSValue::from(1.5)]);
+        assert!(matches!(frac, Err(JsError::Range(_))));
+        let inf = call_s(&mut cx, "Array", &[JSValue::from(f64::INFINITY)]);
+        assert!(matches!(inf, Err(JsError::Range(_))));
+        let single = call_s(&mut cx, "Array", &[JSValue::from("x")]).unwrap();
+        let se = elems(&cx, &single);
+        assert!(svs(&se, &[JSValue::from("x")]));
     }
 
     #[test]
     fn statics() {
         let mut cx = ctx();
-        let a = call_s("of", &[JSValue::from(1.0), JSValue::from(2.0)]).unwrap();
-        assert!(matches!(call_s("isArray", &[a.clone()]).unwrap(), JSValue::Bool(true)));
-        assert!(matches!(call_s("isArray", &[JSValue::from("x")]).unwrap(), JSValue::Bool(false)));
+        let a = call_s(&mut cx, "of", &[JSValue::from(1.0), JSValue::from(2.0)]).unwrap();
+        let ia = call_s(&mut cx, "isArray", &[a.clone()]).unwrap();
+        assert!(matches!(ia, JSValue::Bool(true)));
+        let not = call_s(&mut cx, "isArray", &[JSValue::from("x")]).unwrap();
+        assert!(matches!(not, JSValue::Bool(false)));
         // from array-like
         let like = cx.new_plain().as_object().unwrap();
-        cx.set(JSValue::Object(like), JSValue::from("0"), JSValue::from(7.0), false).unwrap();
-        cx.set(JSValue::Object(like), JSValue::from("1"), JSValue::Null, false).unwrap();
-        cx.set(JSValue::Object(like), JSValue::from("length"), JSValue::from(2.0), false).unwrap();
-        let f = call_s("from", &[JSValue::Object(like)]).unwrap();
-        let e = elems(&mut cx, f);
+        let lv = JSValue::Object(like);
+        cx.set(lv.clone(), JSValue::from("0"), JSValue::from(7.0), false).unwrap();
+        cx.set(lv.clone(), JSValue::from("1"), JSValue::Null, false).unwrap();
+        cx.set(lv.clone(), JSValue::from("length"), JSValue::from(2.0), false).unwrap();
+        let f = call_s(&mut cx, "from", &[lv.clone()]).unwrap();
+        let e = elems(&cx, &f);
         assert_eq!(e.len(), 2);
-        assert_eq!(e[0], JSValue::from(7.0));
+        assert!(sv(&e[0], &JSValue::from(7.0)));
         assert!(matches!(e[1], JSValue::Null));
         // mapFn + thisArg
         let add = native(&mut cx, "wt", |cx, t, a, _f| Ok(JSValue::number(cx.to_number(t)? + cx.to_number(a[0].clone())?)));
-        let f4 = call_s("from", &[nums(&mut cx, &[1.0, 2.0]), add, JSValue::from(100.0)]).unwrap();
-        assert_eq!(elems(&mut cx, f4), vec![JSValue::from(101.0), JSValue::from(102.0)]);
+        let src = nums(&mut cx, &[1.0, 2.0]);
+        let f4 = call_s(&mut cx, "from", &[src, add, JSValue::from(100.0)]).unwrap();
+        let e4 = elems(&cx, &f4);
+        assert!(svs(&e4, &[JSValue::from(101.0), JSValue::from(102.0)]));
     }
 
     #[test]
     fn iterator_values_holes_entries_keys() {
         let mut cx = ctx();
-        // values over sparse Array(3): holes → undefined
-        let a = call_s("Array", &[JSValue::from(3.0)]).unwrap();
+        // values over sparse Array(3): holes read undefined
+        // (iter_step yields the value directly, None when done)
+        let a = call_s(&mut cx, "Array", &[JSValue::from(3.0)]).unwrap();
         let it = cx.get_iterator(a).unwrap();
         for _ in 0..3 {
-            let s = cx.iter_step(it).unwrap().unwrap();
-            let so = cx.to_object(s).unwrap();
-            assert!(matches!(cx.get(JSValue::Object(so), JSValue::from("value")).unwrap(), JSValue::Undefined));
+            let v = cx.iter_step(it).unwrap().unwrap();
+            assert!(matches!(v, JSValue::Undefined));
         }
         assert!(cx.iter_step(it).unwrap().is_none());
         // @@iterator identity: it[Symbol.iterator]() === it
         let b = nums(&mut cx, &[8.0]);
-        let it2 = cx.get_iterator(b).unwrap();
-        let again = cx.call(cx.get(JSValue::Object(it2), cx.realm().wks.iterator.clone()).unwrap(), JSValue::Object(it2), &[]).unwrap();
+        let it2 = cx.get_iterator(b.clone()).unwrap();
+        let selff = cx.get(JSValue::Object(it2), cx.realm().wks.iterator.clone()).unwrap();
+        let again = cx.call(selff, JSValue::Object(it2), &[]).unwrap();
         assert_eq!(cx.to_object(again).unwrap(), it2);
-        // entries pair
-        let pairv = cx.iter_step(it2).unwrap().unwrap();
-        let pv = cx.get(cx.to_object(pairv).unwrap(), JSValue::from("value")).unwrap();
-        assert_eq!(elems(&mut cx, pv), vec![JSValue::from(0.0), JSValue::from(8.0)]);
+        // entries pair [i, v]
+        let eit_v = call_m(&mut cx, &b.clone(), "entries", &[]).unwrap();
+        let eit = cx.to_object(eit_v).unwrap();
+        let pv = cx.iter_step(eit).unwrap().unwrap();
+        let pe = elems(&cx, &pv);
+        assert!(svs(&pe, &[JSValue::from(0.0), JSValue::from(8.0)]));
         // keys yield indices
-        let itk = cx.to_object(call_m(nums(&mut cx, &[5.0, 6.0]), "keys", &[]).unwrap()).unwrap();
-        assert_eq!(cx.get(cx.to_object(cx.iter_step(itk).unwrap().unwrap()).unwrap(), JSValue::from("value")).unwrap(), JSValue::from(0.0));
+        let kv = nums(&mut cx, &[5.0, 6.0]);
+        let itk_v = call_m(&mut cx, &kv, "keys", &[]).unwrap();
+        let itk = cx.to_object(itk_v).unwrap();
+        let v = cx.iter_step(itk).unwrap().unwrap();
+        assert!(sv(&v, &JSValue::from(0.0)));
     }
 
     #[test]
     fn push_pop_shift_unshift() {
         let mut cx = ctx();
         let a = nums(&mut cx, &[1.0, 2.0]);
-        assert_eq!(call_m(a.clone(), "push", &[JSValue::from(3.0)]).unwrap(), JSValue::from(3.0));
-        assert_eq!(call_m(a.clone(), "pop", &[]).unwrap(), JSValue::from(3.0));
-        assert_eq!(call_m(a.clone(), "shift", &[]).unwrap(), JSValue::from(1.0));
-        assert_eq!(call_m(a.clone(), "unshift", &[JSValue::from(9.0), JSValue::from(8.0)]).unwrap(), JSValue::from(3.0));
-        assert_eq!(elems(&mut cx, a), vec![JSValue::from(9.0), JSValue::from(8.0), JSValue::from(2.0)]);
-        // push onto sparse materializes holes
-        let b = call_s("Array", &[JSValue::from(2.0)]).unwrap();
-        call_m(b.clone(), "push", &[JSValue::from(5.0)]).unwrap();
+        let r1 = call_m(&mut cx, &a, "push", &[JSValue::from(3.0)]).unwrap();
+        assert!(sv(&r1, &JSValue::from(3.0)));
+        let r2 = call_m(&mut cx, &a, "pop", &[]).unwrap();
+        assert!(sv(&r2, &JSValue::from(3.0)));
+        let r3 = call_m(&mut cx, &a, "shift", &[]).unwrap();
+        assert!(sv(&r3, &JSValue::from(1.0)));
+        let r4 = call_m(&mut cx, &a, "unshift", &[JSValue::from(9.0), JSValue::from(8.0)]).unwrap();
+        assert!(sv(&r4, &JSValue::from(3.0)));
+        let ae = elems(&cx, &a);
+        assert!(svs(&ae, &[JSValue::from(9.0), JSValue::from(8.0), JSValue::from(2.0)]));
+        // push onto sparse materializes the holes
+        let b = call_s(&mut cx, "Array", &[JSValue::from(2.0)]).unwrap();
+        call_m(&mut cx, &b, "push", &[JSValue::from(5.0)]).unwrap();
         assert_eq!(cx.array_len(b.as_object().unwrap()), 3);
-        assert_eq!(elems(&mut cx, b)[2], JSValue::from(5.0));
-        assert_eq!(call_m(call_s("Array", &[JSValue::from(0.0)]).unwrap(), "pop", &[]).unwrap(), JSValue::Undefined);
-        // generic receiver push via set rules
-        let like = cx.new_plain().as_object().unwrap();
-        cx.set(JSValue::Object(like), JSValue::from("length"), JSValue::from(1.0), false).unwrap();
-        let n = call_m(JSValue::Object(like), "push", &[JSValue::from("b")]).unwrap();
-        assert_eq!(n, JSValue::from(2.0));
-        assert_eq!(&*cx.get(JSValue::Object(like), JSValue::from("1")).unwrap().as_str().unwrap(), "b");
+        let be = elems(&cx, &b);
+        assert!(sv(&be[2], &JSValue::from(5.0)));
+        let z = call_s(&mut cx, "Array", &[JSValue::from(0.0)]).unwrap();
+        let zp = call_m(&mut cx, &z, "pop", &[]).unwrap();
+        assert!(matches!(zp, JSValue::Undefined));
+        // generic receiver (array-like, proto = Array.prototype) push routes
+        // through set rules
+        // length is defined own (the read-only proto.length would no-op)
+        let ap = cx.realm().array_proto;
+        let like = cx.new_object(Some(ap)).as_object().unwrap();
+        let lv = JSValue::Object(like);
+        let lk = PropKey::from_atom(cx.intern("length"));
+        cx.define_value(like, lk, JSValue::from(1.0), PropFlags::DEFAULT);
+        let n = call_m(&mut cx, &lv, "push", &[JSValue::from("b")]).unwrap();
+        assert!(sv(&n, &JSValue::from(2.0)));
+        let at1 = val_at(&mut cx, &lv, "1");
+        assert_eq!(&*at1.as_str().unwrap(), "b");
     }
 
     #[test]
     fn mutation() {
         let mut cx = ctx();
         let a = nums(&mut cx, &[1.0, 2.0, 3.0, 4.0]);
-        call_m(a.clone(), "reverse", &[]).unwrap();
-        assert_eq!(elems(&mut cx, a), vec![JSValue::from(4.0), JSValue::from(3.0), JSValue::from(2.0), JSValue::from(1.0)]);
-        call_m(a.clone(), "fill", &[JSValue::from(0.0), JSValue::from(1.0), JSValue::from(3.0)]).unwrap();
-        assert_eq!(elems(&mut cx, a), vec![JSValue::from(4.0), JSValue::from(0.0), JSValue::from(0.0), JSValue::from(1.0)]);
-        let r = call_m(a.clone(), "copyWithin", &[JSValue::from(0.0), JSValue::from(-2.0)]).unwrap();
-        assert_eq!(elems(&mut cx, r), vec![JSValue::from(0.0), JSValue::from(1.0), JSValue::from(0.0), JSValue::from(1.0)]);
-        let removed = call_m(a.clone(), "splice", &[JSValue::from(1.0), JSValue::from(2.0), JSValue::from(7.0)]).unwrap();
-        assert_eq!(elems(&mut cx, removed), vec![JSValue::from(0.0), JSValue::from(1.0)]);
-        assert_eq!(elems(&mut cx, a), vec![JSValue::from(4.0), JSValue::from(7.0), JSValue::from(1.0)]);
-        let sl = call_m(a.clone(), "slice", &[JSValue::from(-2.0)]).unwrap();
-        assert_eq!(elems(&mut cx, sl), vec![JSValue::from(7.0), JSValue::from(1.0)]);
-        // splice without deleteCount deletes to end
+        call_m(&mut cx, &a, "reverse", &[]).unwrap();
+        let e1 = elems(&cx, &a);
+        assert!(svs(&e1, &[JSValue::from(4.0), JSValue::from(3.0), JSValue::from(2.0), JSValue::from(1.0)]));
+        call_m(&mut cx, &a, "fill", &[JSValue::from(0.0), JSValue::from(1.0), JSValue::from(3.0)]).unwrap();
+        let e2 = elems(&cx, &a);
+        assert!(svs(&e2, &[JSValue::from(4.0), JSValue::from(0.0), JSValue::from(0.0), JSValue::from(1.0)]));
+        let r = call_m(&mut cx, &a, "copyWithin", &[JSValue::from(0.0), JSValue::from(-2.0)]).unwrap();
+        let re = elems(&cx, &r);
+        assert!(svs(&re, &[JSValue::from(0.0), JSValue::from(1.0), JSValue::from(0.0), JSValue::from(1.0)]));
+        let removed = call_m(&mut cx, &a, "splice", &[JSValue::from(1.0), JSValue::from(2.0), JSValue::from(7.0)]).unwrap();
+        let rme = elems(&cx, &removed);
+        assert!(svs(&rme, &[JSValue::from(1.0), JSValue::from(0.0)]));
+        let ae = elems(&cx, &a);
+        assert!(svs(&ae, &[JSValue::from(0.0), JSValue::from(7.0), JSValue::from(1.0)]));
+        let sl = call_m(&mut cx, &a, "slice", &[JSValue::from(-2.0)]).unwrap();
+        let sle = elems(&cx, &sl);
+        assert!(svs(&sle, &[JSValue::from(7.0), JSValue::from(1.0)]));
+        // splice without deleteCount deletes to the end
         let sp = nums(&mut cx, &[1.0, 2.0, 3.0]);
-        let rem = call_m(sp.clone(), "splice", &[JSValue::from(1.0)]).unwrap();
-        assert_eq!(elems(&mut cx, rem).len(), 2);
+        let rem = call_m(&mut cx, &sp, "splice", &[JSValue::from(1.0)]).unwrap();
+        assert_eq!(elems(&cx, &rem).len(), 2);
         assert_eq!(cx.array_len(sp.as_object().unwrap()), 1);
     }
 
@@ -1271,58 +1334,81 @@ mod tests {
     fn sort() {
         let mut cx = ctx();
         let a = new_arr(&mut cx, vec![JSValue::from(10.0), JSValue::from(9.0), JSValue::Undefined, JSValue::from(1.0)]);
-        call_m(a.clone(), "sort", &[]).unwrap();
-        assert_eq!(elems(&mut cx, a), vec![JSValue::from(1.0), JSValue::from(10.0), JSValue::from(9.0), JSValue::Undefined]);
+        call_m(&mut cx, &a, "sort", &[]).unwrap();
+        let ae = elems(&cx, &a);
+        assert!(svs(&ae, &[JSValue::from(1.0), JSValue::from(10.0), JSValue::from(9.0), JSValue::Undefined]));
         let cmp = native(&mut cx, "cmp", |cx, _t, args, _f| Ok(JSValue::number(cx.to_number(args[0].clone())? - cx.to_number(args[1].clone())?)));
         let b = nums(&mut cx, &[3.0, 1.0, 2.0]);
-        call_m(b.clone(), "sort", &[cmp]).unwrap();
-        assert_eq!(elems(&mut cx, b), vec![JSValue::from(1.0), JSValue::from(2.0), JSValue::from(3.0)]);
-        // stable on ties
+        call_m(&mut cx, &b, "sort", &[cmp]).unwrap();
+        let be = elems(&cx, &b);
+        assert!(svs(&be, &[JSValue::from(1.0), JSValue::from(2.0), JSValue::from(3.0)]));
+        // ties keep insertion order (stable)
         let cmp0 = native(&mut cx, "cmp0", |_cx, _t, _a, _f| Ok(JSValue::from(0.0)));
         let c = nums(&mut cx, &[1.0, 2.0, 3.0]);
-        call_m(c.clone(), "sort", &[cmp0]).unwrap();
-        assert_eq!(elems(&mut cx, c), vec![JSValue::from(1.0), JSValue::from(2.0), JSValue::from(3.0)]);
-        // comparator throws → propagates
+        call_m(&mut cx, &c, "sort", &[cmp0]).unwrap();
+        let ce = elems(&cx, &c);
+        assert!(svs(&ce, &[JSValue::from(1.0), JSValue::from(2.0), JSValue::from(3.0)]));
+        // comparator exceptions propagate
         let boom = native(&mut cx, "boom", |_cx, _t, _a, _f| Err(JsError::type_err("nope")));
-        assert!(call_m(nums(&mut cx, &[2.0, 1.0]), "sort", &[boom]).is_err());
+        let bad = nums(&mut cx, &[2.0, 1.0]);
+        assert!(call_m(&mut cx, &bad, "sort", &[boom]).is_err());
         // non-callable non-undefined comparator → TypeError
-        assert!(call_m(nums(&mut cx, &[1.0]), "sort", &[JSValue::from(5.0)]).is_err());
+        let one = nums(&mut cx, &[1.0]);
+        assert!(call_m(&mut cx, &one, "sort", &[JSValue::from(5.0)]).is_err());
     }
 
     #[test]
     fn join_concat() {
         let mut cx = ctx();
         let a = new_arr(&mut cx, vec![JSValue::from("a"), JSValue::Undefined, JSValue::Null, JSValue::from("d")]);
-        assert_eq!(&*cx.to_string(call_m(a.clone(), "join", &[]).unwrap()).unwrap(), "a,,null,d");
-        assert_eq!(&*cx.to_string(call_m(a.clone(), "toString", &[]).unwrap()).unwrap(), "a,,null,d");
-        assert_eq!(&*cx.to_string(call_m(a.clone(), "join", &[JSValue::from("-")]).unwrap()).unwrap(), "a--null-d");
-        let c = call_m(new_arr(&mut cx, vec![JSValue::from("x")]), "concat", &[nums(&mut cx, &[1.0]), JSValue::from("y")]).unwrap();
-        assert_eq!(elems(&mut cx, c).len(), 3);
-        assert_eq!(elems(&mut cx, c)[1], JSValue::from(1.0));
-        assert_eq!(elems(&mut cx, c)[2], JSValue::from("y"));
-        // @@isConcatSpreadable true spreads an ordinary object
+        let j = call_m(&mut cx, &a, "join", &[]).unwrap();
+        assert_eq!(&*cx.to_string(j).unwrap(), "a,,,d");
+        let ts = call_m(&mut cx, &a, "toString", &[]).unwrap();
+        assert_eq!(&*cx.to_string(ts).unwrap(), "a,,,d");
+        let jd = call_m(&mut cx, &a, "join", &[JSValue::from("-")]).unwrap();
+        assert_eq!(&*cx.to_string(jd).unwrap(), "a---d");
+        let x1 = new_arr(&mut cx, vec![JSValue::from("x")]);
+        let one = nums(&mut cx, &[1.0]);
+        let c = call_m(&mut cx, &x1, "concat", &[one, JSValue::from("y")]).unwrap();
+        let ce = elems(&cx, &c);
+        assert_eq!(ce.len(), 3);
+        assert!(sv(&ce[1], &JSValue::from(1.0)));
+        assert!(sv(&ce[2], &JSValue::from("y")));
+        // @@isConcatSpreadable === true spreads an ordinary object
         let sp = cx.new_plain().as_object().unwrap();
         let wk = cx.realm().wks.is_concat_spreadable.clone();
         cx.define_value(sp, PropKey::symbol(wk.as_symbol().unwrap()), JSValue::Bool(true), PropFlags::DEFAULT);
-        cx.set(JSValue::Object(sp), JSValue::from("0"), JSValue::from(42.0), false).unwrap();
-        cx.set(JSValue::Object(sp), JSValue::from("length"), JSValue::from(1.0), false).unwrap();
-        let c2 = call_m(new_arr(&mut cx, vec![]), "concat", &[JSValue::Object(sp)]).unwrap();
-        assert_eq!(elems(&mut cx, c2), vec![JSValue::from(42.0)]);
+        let spv = JSValue::Object(sp);
+        cx.set(spv.clone(), JSValue::from("0"), JSValue::from(42.0), false).unwrap();
+        cx.set(spv.clone(), JSValue::from("length"), JSValue::from(1.0), false).unwrap();
+        let empty = new_arr(&mut cx, vec![]);
+        let c2 = call_m(&mut cx, &empty, "concat", &[spv]).unwrap();
+        let c2e = elems(&cx, &c2);
+        assert!(svs(&c2e, &[JSValue::from(42.0)]));
     }
 
     #[test]
     fn lookups() {
         let mut cx = ctx();
         let a = new_arr(&mut cx, vec![JSValue::from("x"), JSValue::NAN, JSValue::from("z")]);
-        assert!(matches!(call_m(a.clone(), "includes", &[JSValue::NAN]).unwrap(), JSValue::Bool(true)));
-        assert!(matches!(call_m(a.clone(), "indexOf", &[JSValue::NAN]).unwrap(), JSValue::Number(n) if n == -1.0));
-        assert_eq!(call_m(a.clone(), "indexOf", &[JSValue::from("z")]).unwrap(), JSValue::from(2.0));
-        assert_eq!(call_m(a.clone(), "lastIndexOf", &[JSValue::from("x")]).unwrap(), JSValue::from(0.0));
-        assert!(matches!(call_m(a.clone(), "lastIndexOf", &[JSValue::from("x"), JSValue::from(-1.0)]).unwrap(), JSValue::Number(n) if n == -1.0));
-        assert_eq!(call_m(a.clone(), "at", &[JSValue::from(-1.0)]).unwrap(), JSValue::from("z"));
-        assert!(matches!(call_m(a.clone(), "at", &[JSValue::from(99.0)]).unwrap(), JSValue::Undefined));
-        assert!(matches!(call_m(a.clone(), "includes", &[JSValue::from("z"), JSValue::from(2.0)]).unwrap(), JSValue::Bool(true)));
-        assert!(matches!(call_m(a.clone(), "includes", &[JSValue::from("x"), JSValue::from(1.0)]).unwrap(), JSValue::Bool(false)));
+        let inc = call_m(&mut cx, &a, "includes", &[JSValue::NAN]).unwrap();
+        assert!(matches!(inc, JSValue::Bool(true)));
+        let io = call_m(&mut cx, &a, "indexOf", &[JSValue::NAN]).unwrap();
+        assert!(matches!(io, JSValue::Number(n) if n == -1.0));
+        let iz = call_m(&mut cx, &a, "indexOf", &[JSValue::from("z")]).unwrap();
+        assert!(sv(&iz, &JSValue::from(2.0)));
+        let lix = call_m(&mut cx, &a, "lastIndexOf", &[JSValue::from("x")]).unwrap();
+        assert!(sv(&lix, &JSValue::from(0.0)));
+        let lix2 = call_m(&mut cx, &a, "lastIndexOf", &[JSValue::from("x"), JSValue::from(-1.0)]).unwrap();
+        assert!(sv(&lix2, &JSValue::from(0.0)));
+        let atr = call_m(&mut cx, &a, "at", &[JSValue::from(-1.0)]).unwrap();
+        assert!(sv(&atr, &JSValue::from("z")));
+        let aof = call_m(&mut cx, &a, "at", &[JSValue::from(99.0)]).unwrap();
+        assert!(matches!(aof, JSValue::Undefined));
+        let inc2 = call_m(&mut cx, &a, "includes", &[JSValue::from("z"), JSValue::from(2.0)]).unwrap();
+        assert!(matches!(inc2, JSValue::Bool(true)));
+        let inc3 = call_m(&mut cx, &a, "includes", &[JSValue::from("x"), JSValue::from(1.0)]).unwrap();
+        assert!(matches!(inc3, JSValue::Bool(false)));
     }
 
     #[test]
@@ -1330,35 +1416,54 @@ mod tests {
         let mut cx = ctx();
         let v = nums(&mut cx, &[1.0, 2.0, 3.0, 4.0]);
         let dbl = native(&mut cx, "dbl", |cx, _t, a, _f| Ok(JSValue::number(cx.to_number(a[0].clone())? * 2.0)));
-        assert_eq!(elems(&mut cx, call_m(v.clone(), "map", &[dbl]).unwrap())[3], JSValue::from(8.0));
+        let m = call_m(&mut cx, &v, "map", &[dbl]).unwrap();
+        let me = elems(&cx, &m);
+        assert!(sv(&me[3], &JSValue::from(8.0)));
         let even = native(&mut cx, "even", |_cx, _t, a, _f| Ok(JSValue::Bool(matches!(a[0], JSValue::Number(n) if n % 2.0 == 0.0))));
-        assert!(matches!(call_m(v.clone(), "every", &[even.clone()]).unwrap(), JSValue::Bool(false)));
-        assert!(matches!(call_m(v.clone(), "some", &[even.clone()]).unwrap(), JSValue::Bool(true)));
-        assert_eq!(elems(&mut cx, call_m(v.clone(), "filter", &[even]).unwrap()).len(), 2);
+        let ev = call_m(&mut cx, &v, "every", &[even.clone()]).unwrap();
+        assert!(matches!(ev, JSValue::Bool(false)));
+        let so = call_m(&mut cx, &v, "some", &[even.clone()]).unwrap();
+        assert!(matches!(so, JSValue::Bool(true)));
+        let fi = call_m(&mut cx, &v, "filter", &[even]).unwrap();
+        assert_eq!(elems(&cx, &fi).len(), 2);
         let add = native(&mut cx, "add", |cx, _t, a, _f| Ok(JSValue::number(cx.to_number(a[0].clone())? + cx.to_number(a[1].clone())?)));
-        assert_eq!(call_m(v.clone(), "reduce", &[add.clone()]).unwrap(), JSValue::from(10.0));
-        assert_eq!(call_m(v.clone(), "reduceRight", &[add.clone(), JSValue::from(100.0)]).unwrap(), JSValue::from(110.0));
-        assert!(call_m(nums(&mut cx, &[]), "reduce", &[add]).is_err());
+        let rd = call_m(&mut cx, &v, "reduce", &[add.clone()]).unwrap();
+        assert!(sv(&rd, &JSValue::from(10.0)));
+        let rr = call_m(&mut cx, &v, "reduceRight", &[add.clone(), JSValue::from(100.0)]).unwrap();
+        assert!(sv(&rr, &JSValue::from(110.0)));
+        let empty = nums(&mut cx, &[]);
+        assert!(call_m(&mut cx, &empty, "reduce", &[add]).is_err());
         let tru = native(&mut cx, "tru", |_cx, _t, _a, _f| Ok(JSValue::Bool(true)));
-        assert_eq!(call_m(v.clone(), "find", &[tru]).unwrap(), JSValue::from(1.0));
-        assert_eq!(call_m(v.clone(), "findIndex", &[tru]).unwrap(), JSValue::from(0.0));
+        let fo = call_m(&mut cx, &v, "find", &[tru.clone()]).unwrap();
+        assert!(sv(&fo, &JSValue::from(1.0)));
+        let fi2 = call_m(&mut cx, &v, "findIndex", &[tru]).unwrap();
+        assert!(sv(&fi2, &JSValue::from(0.0)));
     }
 
     #[test]
     fn flattening() {
         let mut cx = ctx();
-        let outer = new_arr(&mut cx, vec![JSValue::from(1.0), new_arr(&mut cx, vec![JSValue::from(2.0)])]);
-        assert_eq!(elems(&mut cx, call_m(outer.clone(), "flat", &[]).unwrap()).len(), 2);
-        let deep = new_arr(&mut cx, vec![new_arr(&mut cx, vec![nums(&mut cx, &[3.0])])]);
-        assert_eq!(elems(&mut cx, call_m(deep.clone(), "flat", &[JSValue::from(1.0)]).unwrap()).len(), 1);
-        let flat1 = call_m(deep.clone(), "flat", &[JSValue::from(2.0)]).unwrap();
-        assert_eq!(elems(&mut cx, flat1), vec![JSValue::from(3.0)]);
-        assert_eq!(elems(&mut cx, call_m(deep.clone(), "flat", &[JSValue::from(0.0)]).unwrap()).len(), 1);
+        let inner = new_arr(&mut cx, vec![JSValue::from(2.0)]);
+        let outer = new_arr(&mut cx, vec![JSValue::from(1.0), inner]);
+        let fl = call_m(&mut cx, &outer, "flat", &[]).unwrap();
+        assert_eq!(elems(&cx, &fl).len(), 2);
+        let inner3 = nums(&mut cx, &[3.0]);
+        let mid = new_arr(&mut cx, vec![inner3]);
+        let deep = new_arr(&mut cx, vec![mid]);
+        let f1 = call_m(&mut cx, &deep, "flat", &[JSValue::from(1.0)]).unwrap();
+        assert_eq!(elems(&cx, &f1).len(), 1);
+        let f2 = call_m(&mut cx, &deep, "flat", &[JSValue::from(2.0)]).unwrap();
+        let f2e = elems(&cx, &f2);
+        assert!(svs(&f2e, &[JSValue::from(3.0)]));
+        let f0 = call_m(&mut cx, &deep, "flat", &[JSValue::from(0.0)]).unwrap();
+        assert_eq!(elems(&cx, &f0).len(), 1);
         let mkpair = native(&mut cx, "mkpair", |cx, _t, a, _f| {
             let n = cx.to_number(a[0].clone())?;
             Ok(new_arr(cx, vec![JSValue::number(n), JSValue::number(n)]))
         });
-        assert_eq!(elems(&mut cx, call_m(nums(&mut cx, &[1.0, 2.0]), "flatMap", &[mkpair]).unwrap()).len(), 4);
+        let two = nums(&mut cx, &[1.0, 2.0]);
+        let fm = call_m(&mut cx, &two, "flatMap", &[mkpair]).unwrap();
+        assert_eq!(elems(&cx, &fm).len(), 4);
     }
 
     #[test]
@@ -1370,23 +1475,23 @@ mod tests {
             let k = PropKey::from_atom(cx.intern(n));
             assert!(cx.heap.own_prop(proto, &k).is_some(), "missing proto method {n}");
         }
-        // @@iterator === values
+        // @@iterator === values (same function object)
         let ik = PropKey::symbol(cx.realm().wks.iterator.as_symbol().unwrap());
         let vk = PropKey::from_atom(cx.intern("values"));
         match (cx.heap.own_prop(proto, &ik), cx.heap.own_prop(proto, &vk)) {
-            (Some(Prop::Data { value: a, .. }), Some(Prop::Data { value: b, .. })) => assert_eq!(a, b),
+            (Some(Prop::Data { value: a, .. }), Some(Prop::Data { value: b, .. })) => assert_eq!(a.as_object().unwrap(), b.as_object().unwrap()),
             _ => panic!("iterator/values"),
         }
-        // length 0 read-only
-        let k = PropKey::from_atom(cx.intern("length"));
-        match cx.heap.own_prop(proto, &k) {
+        // prototype length === 0, read-only
+        let lk = PropKey::from_atom(cx.intern("length"));
+        match cx.heap.own_prop(proto, &lk) {
             Some(Prop::Data { value, flags }) => {
-                assert_eq!(*value, JSValue::from(0.0));
+                assert!(sv(value, &JSValue::from(0.0)));
                 assert!(!flags.writable && !flags.enumerable && !flags.configurable);
             }
             _ => panic!("length"),
         }
-        // unscopables
+        // @@unscopables keys
         let uk = PropKey::symbol(cx.realm().wks.unscopables.as_symbol().unwrap());
         let uo = match cx.heap.own_prop(proto, &uk) {
             Some(Prop::Data { value: JSValue::Object(o), .. }) => *o,
@@ -1405,10 +1510,11 @@ mod tests {
         let a = nums(&mut cx, &[1.0, 2.0, 3.0]);
         // engine length shrink truncates dense elems (relied on)
         cx.set(JSValue::Object(a.as_object().unwrap()), JSValue::from("length"), JSValue::from(1.0), false).unwrap();
-        assert_eq!(elems(&mut cx, a).len(), 1);
-        call_m(a.clone(), "push", &[JSValue::from(9.0)]).unwrap();
-        assert_eq!(elems(&mut cx, a), vec![JSValue::from(1.0), JSValue::from(9.0)]);
-        let same = call_m(a.clone(), "reverse", &[]).unwrap();
+        assert_eq!(elems(&cx, &a).len(), 1);
+        call_m(&mut cx, &a, "push", &[JSValue::from(9.0)]).unwrap();
+        let ae = elems(&cx, &a);
+        assert!(svs(&ae, &[JSValue::from(1.0), JSValue::from(9.0)]));
+        let same = call_m(&mut cx, &a, "reverse", &[]).unwrap();
         assert_eq!(same.as_object().unwrap(), a.as_object().unwrap());
     }
 }

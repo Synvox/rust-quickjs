@@ -30,8 +30,8 @@ fn arg(args: &[JSValue], i: usize) -> JSValue {
     args.get(i).cloned().unwrap_or(JSValue::Undefined)
 }
 
-fn recv(cx: &mut Context, this: JSValue) -> JsResult<JSObject> {
-    cx.to_object(this)
+fn recv(cx: &mut Context, this: &JSValue) -> JsResult<JSObject> {
+    cx.to_object(this.clone())
 }
 
 fn bool_v(b: bool) -> JSValue {
@@ -57,9 +57,9 @@ fn iterator_key(cx: &mut Context) -> PropKey {
 
 /// `this` must carry a TypedArray view; the fields are copied out so callers
 /// never hold a borrow on `cx.heap` across re-entrant `call`s.
-fn ta_view(cx: &Context, this: JSValue) -> JsResult<(JSObject, usize, usize, ElementType)> {
+fn ta_view(cx: &Context, this: &JSValue) -> JsResult<(JSObject, usize, usize, ElementType)> {
     match this {
-        JSValue::Object(o) => match cx.heap.get(o) {
+        JSValue::Object(o) => match cx.heap.get(*o) {
             Some(ObjectData::TypedArray { view, .. }) => Ok((view.buffer, view.byte_offset, view.length, view.elem)),
             _ => Err(JsError::type_err("not a typed array")),
         },
@@ -67,20 +67,20 @@ fn ta_view(cx: &Context, this: JSValue) -> JsResult<(JSObject, usize, usize, Ele
     }
 }
 
-fn ta_recv(cx: &mut Context, this: JSValue) -> JsResult<(JSObject, usize, usize, ElementType)> {
-    let v = ta_view(cx, this)?;
+fn ta_recv(cx: &mut Context, this: &JSValue) -> JsResult<(JSObject, usize, usize, ElementType)> {
+    let v = ta_view(cx, &this)?;
     Ok(v)
 }
 
 /// Live element length (0 when the view has no elements; still validates `this`).
 fn ta_len(cx: &Context, this: JSValue) -> JsResult<usize> {
-    Ok(ta_view(cx, this)?.2)
+    Ok(ta_view(cx, &this)?.2)
 }
 
 /// Bytes of the view window + `(offset, len, elem)`; RangeError/TypeError if
 /// detached (spec ValidateTypedArray).
-fn ta_bytes(cx: &mut Context, this: JSValue) -> JsResult<(Vec<u8>, usize, usize, ElementType)> {
-    let (buffer, byte_offset, len, elem) = ta_view(cx, this)?;
+fn ta_bytes(cx: &mut Context, this: &JSValue) -> JsResult<(Vec<u8>, usize, usize, ElementType)> {
+    let (buffer, byte_offset, len, elem) = ta_view(cx, &this)?;
     match cx.heap.get(buffer) {
         Some(ObjectData::ArrayBuffer { data, .. }) if !data.detached => {
             let end = byte_offset + len * elem.size();
@@ -124,7 +124,7 @@ fn ta_elems(cx: &mut Context, ta: JSObject, len: usize) -> JsResult<Vec<JSValue>
 
 /// Receiver's own prototype (the concrete `Uint8Array.prototype` &c.), falling
 /// back to the shared intrinsic proto.
-fn recv_proto(cx: &Context, this: JSValue) -> Option<JSObject> {
+fn recv_proto(cx: &Context, this: &JSValue) -> Option<JSObject> {
     let o = this.as_object()?;
     cx.heap.proto_of(o).flatten()
 }
@@ -320,8 +320,8 @@ fn ta_ctor(cx: &mut Context, _this_new: JSObject, args: &[JSValue], f: JSObject)
 
     // form 3 — (buffer, byteOffset?, length?)
     if let Some(b) = a0.as_object() {
-        if let Some(ObjectData::ArrayBuffer { data, detached }) = cx.heap.get(b) {
-            if *detached {
+        if let Some(ObjectData::ArrayBuffer { data, .. }) = cx.heap.get(b) {
+            if data.detached {
                 return Err(JsError::type_err("detached ArrayBuffer"));
             }
             let bytes = data.bytes.len();
@@ -393,27 +393,27 @@ fn big_int_ctor(cx: &mut Context, _this_new: JSObject, _args: &[JSValue], _f: JS
 // ———————————————————————————————————— shared proto getters ———
 
 fn g_buffer(cx: &mut Context, this: JSValue, _args: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
-    Ok(JSValue::Object(ta_recv(cx, this)?.0))
+    Ok(JSValue::Object(ta_recv(cx, &this)?.0))
 }
 fn g_byte_offset(cx: &mut Context, this: JSValue, _args: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
-    Ok(num(ta_recv(cx, this)?.1 as f64))
+    Ok(num(ta_recv(cx, &this)?.1 as f64))
 }
 fn g_length(cx: &mut Context, this: JSValue, _args: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
-    Ok(num(ta_recv(cx, this)?.2 as f64))
+    Ok(num(ta_recv(cx, &this)?.2 as f64))
 }
 fn g_byte_length(cx: &mut Context, this: JSValue, _args: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
-    let (_, _, len, elem) = ta_recv(cx, this)?;
+    let (_, _, len, elem) = ta_recv(cx, &this)?;
     Ok(num((len * elem.size()) as f64))
 }
 fn g_bytes_per_element(cx: &mut Context, this: JSValue, _args: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
-    Ok(num(ta_recv(cx, this)?.3.size() as f64))
+    Ok(num(ta_recv(cx, &this)?.3.size() as f64))
 }
 
 // ——————————————————————————————————— mutating methods ———
 
 fn ta_fill(cx: &mut Context, this: JSValue, args: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
     let (o, len) = {
-        let (_, _, len, _) = ta_recv(cx, this)?;
+        let (_, _, len, _) = ta_recv(cx, &this)?;
         (this.as_object().unwrap(), len)
     };
     let start = rel_index(cx, arg(args, 1), len, 0)?;
@@ -426,7 +426,7 @@ fn ta_fill(cx: &mut Context, this: JSValue, args: &[JSValue], _f: JSObject) -> J
 }
 
 fn ta_copy_within(cx: &mut Context, this: JSValue, args: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
-    let (bytes, off, len, elem) = ta_bytes(cx, this)?;
+    let (bytes, off, len, elem) = ta_bytes(cx, &this)?;
     let es = elem.size();
     let target = rel_index(cx, arg(args, 0), len, 0)?;
     let start = rel_index(cx, arg(args, 1), len, 0)?;
@@ -441,7 +441,7 @@ fn ta_copy_within(cx: &mut Context, this: JSValue, args: &[JSValue], _f: JSObjec
     let d = target * es;
     let s = start * es;
     fresh[d..d + count * es].copy_from_slice(&bytes[s..s + count * es]);
-    let buffer = ta_view(cx, this)?.0;
+    let buffer = ta_view(cx, &this)?.0;
     if let Some(ObjectData::ArrayBuffer { data, .. }) = cx.heap.get_mut(buffer) {
         data.bytes[off..off + len * es].copy_from_slice(&fresh);
     }
@@ -449,7 +449,7 @@ fn ta_copy_within(cx: &mut Context, this: JSValue, args: &[JSValue], _f: JSObjec
 }
 
 fn ta_set(cx: &mut Context, this: JSValue, args: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
-    let len = ta_recv(cx, this)?.2;
+    let len = ta_recv(cx, &this)?.2;
     let offset = rel_index(cx, arg(args, 1), len, 0)?;
     let vals = read_source(cx, arg(args, 0))?;
     if offset + vals.len() > len {
@@ -464,7 +464,8 @@ fn ta_set(cx: &mut Context, this: JSValue, args: &[JSValue], _f: JSObject) -> Js
 
 fn ta_reverse(cx: &mut Context, this: JSValue, _args: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
     let o = this.as_object().unwrap();
-    let mut vals = ta_elems(cx, o, ta_recv(cx, this)?.2)?;
+    let _len = ta_recv(cx, &this)?.2;
+    let mut vals = ta_elems(cx, o, _len)?;
     vals.reverse();
     for (i, v) in vals.iter().enumerate() {
         cx.ta_set(o, i as u32, v.clone())?;
@@ -474,7 +475,8 @@ fn ta_reverse(cx: &mut Context, this: JSValue, _args: &[JSValue], _f: JSObject) 
 
 fn ta_sort(cx: &mut Context, this: JSValue, args: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
     let o = this.as_object().unwrap();
-    let mut vals: Vec<f64> = ta_elems(cx, o, ta_recv(cx, this)?.2)?.into_iter().map(|v| v.as_number().unwrap_or(f64::NAN)).collect();
+    let _len = ta_recv(cx, &this)?.2;
+    let mut vals: Vec<f64> = ta_elems(cx, o, _len)?.into_iter().map(|v| v.as_number().unwrap_or(f64::NAN)).collect();
     let cb = arg(args, 0);
     if cb.is_undefined() {
         // numeric ascending, NaN last; stable.
@@ -487,7 +489,7 @@ fn ta_sort(cx: &mut Context, this: JSValue, args: &[JSValue], _f: JSObject) -> J
     } else {
         let cbo = cb.as_object().ok_or_else(|| JsError::type_err("sort comparator must be a function"))?;
         let mut err: Option<JsError> = None;
-        let mut pairs: Vec<(f64, usize)> = vals.iter().copied().enumerate().collect();
+        let mut pairs: Vec<(f64, usize)> = vals.iter().copied().enumerate().map(|(i, v)| (v, i)).collect();
         pairs.sort_by(|a, b| {
             if err.is_some() {
                 return std::cmp::Ordering::Equal;
@@ -518,14 +520,15 @@ fn ta_sort(cx: &mut Context, this: JSValue, args: &[JSValue], _f: JSObject) -> J
 // ———————————————————————————— new-array methods ———
 
 fn ta_slice(cx: &mut Context, this: JSValue, args: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
-    let (bytes, _, len, elem) = ta_bytes(cx, this)?;
+    let (bytes, _, len, elem) = ta_bytes(cx, &this)?;
     let es = elem.size();
     let start = rel_index(cx, arg(args, 0), len, 0)?;
     let end = rel_index(cx, arg(args, 1), len, len as i64)?;
     let count = end.saturating_sub(start);
-    let out = new_ta(cx, recv_proto(cx, this), elem, count);
+    let proto = recv_proto(cx, &this);
+    let out = new_ta(cx, proto, elem, count);
     let oo = out.as_object().unwrap();
-    let obuf = ta_view(cx, out.clone())?.0;
+    let obuf = ta_view(cx, &out)?.0;
     if let Some(ObjectData::ArrayBuffer { data, .. }) = cx.heap.get_mut(obuf) {
         data.bytes[..count * es].copy_from_slice(&bytes[start * es..start * es + count * es]);
     }
@@ -534,12 +537,12 @@ fn ta_slice(cx: &mut Context, this: JSValue, args: &[JSValue], _f: JSObject) -> 
 }
 
 fn ta_subarray(cx: &mut Context, this: JSValue, args: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
-    let (buffer, off, len, elem) = ta_view(cx, this)?;
+    let (buffer, off, len, elem) = ta_view(cx, &this)?;
     let es = elem.size();
     let start = rel_index(cx, arg(args, 0), len, 0)?;
     let end = rel_index(cx, arg(args, 1), len, len as i64)?;
     let count = end.saturating_sub(start);
-    Ok(new_ta_view(cx, recv_proto(cx, this), elem, buffer, off + start * es, count))
+    Ok(new_ta_view(cx, recv_proto(cx, &this), elem, buffer, off + start * es, count))
 }
 
 fn callback_arg(cx: &mut Context, args: &[JSValue]) -> JsResult<JSValue> {
@@ -553,13 +556,13 @@ fn callback_arg(cx: &mut Context, args: &[JSValue]) -> JsResult<JSValue> {
 fn ta_map(cx: &mut Context, this: JSValue, args: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
     let cb = callback_arg(cx, args)?;
     let o = this.as_object().unwrap();
-    let (_, _, len, elem) = ta_recv(cx, this)?;
+    let (_, _, len, elem) = ta_recv(cx, &this)?;
     let vals = ta_elems(cx, o, len)?;
     let mut out = Vec::with_capacity(len);
     for (i, v) in vals.iter().enumerate() {
         out.push(cx.call(cb.clone(), this.clone(), &[v.clone(), num(i as f64), this.clone()])?);
     }
-    let r = new_ta(cx, recv_proto(cx, this), elem, len);
+    let r = new_ta(cx, recv_proto(cx, &this), elem, len);
     fill_ta(cx, r.clone(), &out)?;
     Ok(r)
 }
@@ -567,7 +570,7 @@ fn ta_map(cx: &mut Context, this: JSValue, args: &[JSValue], _f: JSObject) -> Js
 fn ta_filter(cx: &mut Context, this: JSValue, args: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
     let cb = callback_arg(cx, args)?;
     let o = this.as_object().unwrap();
-    let (_, _, len, elem) = ta_recv(cx, this)?;
+    let (_, _, len, elem) = ta_recv(cx, &this)?;
     let vals = ta_elems(cx, o, len)?;
     let mut out = Vec::new();
     for (i, v) in vals.iter().enumerate() {
@@ -575,7 +578,7 @@ fn ta_filter(cx: &mut Context, this: JSValue, args: &[JSValue], _f: JSObject) ->
             out.push(v.clone());
         }
     }
-    let r = new_ta(cx, recv_proto(cx, this), elem, out.len());
+    let r = new_ta(cx, recv_proto(cx, &this), elem, out.len());
     fill_ta(cx, r.clone(), &out)?;
     Ok(r)
 }
@@ -583,7 +586,8 @@ fn ta_filter(cx: &mut Context, this: JSValue, args: &[JSValue], _f: JSObject) ->
 fn ta_every(cx: &mut Context, this: JSValue, args: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
     let cb = callback_arg(cx, args)?;
     let o = this.as_object().unwrap();
-    for (i, v) in ta_elems(cx, o, ta_recv(cx, this)?.2)?.iter().enumerate() {
+    let _len = ta_recv(cx, &this)?.2;
+    for (i, v) in ta_elems(cx, o, _len)?.iter().enumerate() {
         if !Context::to_boolean(cx.call(cb.clone(), this.clone(), &[v.clone(), num(i as f64), this.clone()])?) {
             return Ok(bool_v(false));
         }
@@ -594,7 +598,8 @@ fn ta_every(cx: &mut Context, this: JSValue, args: &[JSValue], _f: JSObject) -> 
 fn ta_some(cx: &mut Context, this: JSValue, args: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
     let cb = callback_arg(cx, args)?;
     let o = this.as_object().unwrap();
-    for (i, v) in ta_elems(cx, o, ta_recv(cx, this)?.2)?.iter().enumerate() {
+    let _len = ta_recv(cx, &this)?.2;
+    for (i, v) in ta_elems(cx, o, _len)?.iter().enumerate() {
         if Context::to_boolean(cx.call(cb.clone(), this.clone(), &[v.clone(), num(i as f64), this.clone()])?) {
             return Ok(bool_v(true));
         }
@@ -605,7 +610,8 @@ fn ta_some(cx: &mut Context, this: JSValue, args: &[JSValue], _f: JSObject) -> J
 fn ta_for_each(cx: &mut Context, this: JSValue, args: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
     let cb = callback_arg(cx, args)?;
     let o = this.as_object().unwrap();
-    for (i, v) in ta_elems(cx, o, ta_recv(cx, this)?.2)?.iter().enumerate() {
+    let _len = ta_recv(cx, &this)?.2;
+    for (i, v) in ta_elems(cx, o, _len)?.iter().enumerate() {
         cx.call(cb.clone(), this.clone(), &[v.clone(), num(i as f64), this.clone()])?;
     }
     Ok(JSValue::Undefined)
@@ -614,7 +620,8 @@ fn ta_for_each(cx: &mut Context, this: JSValue, args: &[JSValue], _f: JSObject) 
 fn ta_reduce(cx: &mut Context, this: JSValue, args: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
     let cb = callback_arg(cx, args)?;
     let o = this.as_object().unwrap();
-    let vals = ta_elems(cx, o, ta_recv(cx, this)?.2)?;
+    let _len = ta_recv(cx, &this)?.2;
+    let vals = ta_elems(cx, o, _len)?;
     let mut idx = 0usize;
     let mut acc = match args.get(1) {
         Some(v) if !v.is_undefined() => v.clone(),
@@ -636,7 +643,8 @@ fn ta_reduce(cx: &mut Context, this: JSValue, args: &[JSValue], _f: JSObject) ->
 fn ta_reduce_right(cx: &mut Context, this: JSValue, args: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
     let cb = callback_arg(cx, args)?;
     let o = this.as_object().unwrap();
-    let vals = ta_elems(cx, o, ta_recv(cx, this)?.2)?;
+    let _len = ta_recv(cx, &this)?.2;
+    let vals = ta_elems(cx, o, _len)?;
     let n = vals.len();
     let mut idx = n;
     let mut acc = match args.get(1) {
@@ -659,7 +667,8 @@ fn ta_reduce_right(cx: &mut Context, this: JSValue, args: &[JSValue], _f: JSObje
 fn ta_find(cx: &mut Context, this: JSValue, args: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
     let cb = callback_arg(cx, args)?;
     let o = this.as_object().unwrap();
-    for (i, v) in ta_elems(cx, o, ta_recv(cx, this)?.2)?.iter().enumerate() {
+    let _len = ta_recv(cx, &this)?.2;
+    for (i, v) in ta_elems(cx, o, _len)?.iter().enumerate() {
         if Context::to_boolean(cx.call(cb.clone(), this.clone(), &[v.clone(), num(i as f64), this.clone()])?) {
             return Ok(v.clone());
         }
@@ -670,7 +679,8 @@ fn ta_find(cx: &mut Context, this: JSValue, args: &[JSValue], _f: JSObject) -> J
 fn ta_find_index(cx: &mut Context, this: JSValue, args: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
     let cb = callback_arg(cx, args)?;
     let o = this.as_object().unwrap();
-    for (i, v) in ta_elems(cx, o, ta_recv(cx, this)?.2)?.iter().enumerate() {
+    let _len = ta_recv(cx, &this)?.2;
+    for (i, v) in ta_elems(cx, o, _len)?.iter().enumerate() {
         if Context::to_boolean(cx.call(cb.clone(), this.clone(), &[v.clone(), num(i as f64), this.clone()])?) {
             return Ok(num(i as f64));
         }
@@ -680,7 +690,7 @@ fn ta_find_index(cx: &mut Context, this: JSValue, args: &[JSValue], _f: JSObject
 
 fn ta_includes(cx: &mut Context, this: JSValue, args: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
     let o = this.as_object().unwrap();
-    let len = ta_recv(cx, this)?.2;
+    let len = ta_recv(cx, &this)?.2;
     let start = rel_index(cx, arg(args, 1), len, 0)?;
     let search = arg(args, 0);
     for i in start..len {
@@ -693,7 +703,7 @@ fn ta_includes(cx: &mut Context, this: JSValue, args: &[JSValue], _f: JSObject) 
 
 fn ta_index_of(cx: &mut Context, this: JSValue, args: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
     let o = this.as_object().unwrap();
-    let len = ta_recv(cx, this)?.2;
+    let len = ta_recv(cx, &this)?.2;
     let start = rel_index(cx, arg(args, 1), len, 0)?;
     let search = arg(args, 0);
     for i in start..len {
@@ -706,7 +716,7 @@ fn ta_index_of(cx: &mut Context, this: JSValue, args: &[JSValue], _f: JSObject) 
 
 fn ta_last_index_of(cx: &mut Context, this: JSValue, args: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
     let o = this.as_object().unwrap();
-    let len = ta_recv(cx, this)?.2;
+    let len = ta_recv(cx, &this)?.2;
     if len == 0 {
         return Ok(num(-1.0));
     }
@@ -741,7 +751,8 @@ fn ta_join(cx: &mut Context, this: JSValue, args: &[JSValue], _f: JSObject) -> J
         v => cx.to_string(v)?,
     };
     let o = this.as_object().unwrap();
-    let vals = ta_elems(cx, o, ta_recv(cx, this)?.2)?;
+    let _len = ta_recv(cx, &this)?.2;
+    let vals = ta_elems(cx, o, _len)?;
     let mut out = String::new();
     for (i, v) in vals.iter().enumerate() {
         if i > 0 {
@@ -767,7 +778,7 @@ fn iter_self(cx: &mut Context, this: JSValue, _args: &[JSValue], _f: JSObject) -
 }
 
 fn iter_next(cx: &mut Context, this: JSValue, _args: &[JSValue], f: JSObject) -> JsResult<JSValue> {
-    let o = recv(cx, this)?;
+    let o = recv(cx, &this)?;
     let ik = PropKey::from_atom(cx.intern("$idx"));
     let mut idx = match cx.heap.own_prop(o, &ik) {
         Some(Prop::Data { value, .. }) => cx.to_number(value.clone())? as usize,
@@ -781,7 +792,7 @@ fn iter_next(cx: &mut Context, this: JSValue, _args: &[JSValue], f: JSObject) ->
         },
         _ => "values",
     };
-    let (_, _, len, _) = ta_view(cx, JSValue::Object(o))?;
+    let (_, _, len, _) = ta_view(cx, &JSValue::Object(o))?;
     if idx >= len {
         return Ok(step(cx, true, JSValue::Undefined));
     }
@@ -792,24 +803,32 @@ fn iter_next(cx: &mut Context, this: JSValue, _args: &[JSValue], f: JSObject) ->
         "keys" => Ok(step(cx, false, num(cur as f64))),
         "entries" => {
             let v = cx.ta_get(o, cur as u32)?;
-            Ok(step(cx, false, cx.new_array_of(vec![num(cur as f64), v])))
+            let pair = cx.new_array_of(vec![num(cur as f64), v]);
+            Ok(step(cx, false, pair))
         }
-        _ => Ok(step(cx, false, cx.ta_get(o, cur as u32)?)),
+        _ => {
+            let v = cx.ta_get(o, cur as u32)?;
+            Ok(step(cx, false, v))
+        }
     }
 }
 
 fn step(cx: &mut Context, done: bool, value: JSValue) -> JSValue {
     let o = cx.new_plain().as_object().unwrap();
-    cx.define_value(o, PropKey::from_atom(cx.intern("done")), bool_v(done), PropFlags::DEFAULT);
-    cx.define_value(o, PropKey::from_atom(cx.intern("value")), value, PropFlags::DEFAULT);
+    let kd = PropKey::from_atom(cx.intern("done"));
+    let kv = PropKey::from_atom(cx.intern("value"));
+    cx.define_value(o, kd, bool_v(done), PropFlags::DEFAULT);
+    cx.define_value(o, kv, value, PropFlags::DEFAULT);
     JSValue::Object(o)
 }
 
 fn make_iter(cx: &mut Context, kind: &'static str) -> JsResult<JSValue> {
     let it = cx.new_plain().as_object().unwrap();
-    cx.define_value(it, PropKey::from_atom(cx.intern("$idx")), num(0.0), PropFlags::DEFAULT);
+    let ki = PropKey::from_atom(cx.intern("$idx"));
+    cx.define_value(it, ki, num(0.0), PropFlags::DEFAULT);
     let next = cx.new_native_fn("next", 0, iter_next, JSValue::from(kind));
-    cx.define_value(it, PropKey::from_atom(cx.intern("next")), next, PropFlags::DEFAULT);
+    let kn = PropKey::from_atom(cx.intern("next"));
+    cx.define_value(it, kn, next, PropFlags::DEFAULT);
     let selff = cx.new_native_fn("[Symbol.iterator]", 0, iter_self, JSValue::Undefined);
     let sik = iterator_key(cx);
     cx.define_value(it, sik, selff, PropFlags::DEFAULT);
@@ -832,16 +851,16 @@ fn ta_entries(cx: &mut Context, this: JSValue, _args: &[JSValue], _f: JSObject) 
 /// Validate `this` is a typed array (methods that don't otherwise touch the
 /// view still must reject bad receivers).
 fn ta_touch(cx: &mut Context, this: JSValue) -> JsResult<()> {
-    ta_recv(cx, this)?;
+    ta_recv(cx, &this)?;
     Ok(())
 }
 
 // ——————————————————————————————————————————— DataView ———
 
-fn dv_view(cx: &Context, this: JSValue) -> JsResult<View> {
+fn dv_view(cx: &Context, this: &JSValue) -> JsResult<View> {
     match this {
-        JSValue::Object(o) => match cx.heap.get(o) {
-            Some(ObjectData::DataView { view, .. }) => Ok(*view),
+        JSValue::Object(o) => match cx.heap.get(*o) {
+            Some(ObjectData::DataView { view, .. }) => Ok(view.clone()),
             _ => Err(JsError::type_err("not a DataView")),
         },
         _ => Err(JsError::type_err("not an object")),
@@ -881,10 +900,11 @@ fn dv_ctor(cx: &mut Context, this_new: JSObject, args: &[JSValue], _f: JSObject)
         Some(ObjectData::Ordinary { props, .. }) => std::mem::take(props),
         _ => PropMap::new(),
     };
+    let dv_proto = cx.realm().data_view_proto;
     if let Some(od) = cx.heap.get_mut(this_new) {
         *od = ObjectData::DataView {
             shape: Shape::new(ObjKind::DataView, Atom::from("DataView")),
-            proto: Some(cx.realm().data_view_proto).or(proto),
+            proto: Some(dv_proto).or(proto),
             props,
             view: View { buffer: b, byte_offset: off, length, elem: ElementType::Uint8 },
         };
@@ -893,18 +913,18 @@ fn dv_ctor(cx: &mut Context, this_new: JSObject, args: &[JSValue], _f: JSObject)
 }
 
 fn dv_buffer(cx: &mut Context, this: JSValue, _args: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
-    Ok(JSValue::Object(dv_view(cx, this)?.buffer))
+    Ok(JSValue::Object(dv_view(cx, &this)?.buffer))
 }
 fn dv_byte_offset(cx: &mut Context, this: JSValue, _args: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
-    Ok(num(dv_view(cx, this)?.byte_offset as f64))
+    Ok(num(dv_view(cx, &this)?.byte_offset as f64))
 }
 fn dv_byte_length(cx: &mut Context, this: JSValue, _args: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
-    Ok(num(dv_view(cx, this)?.length as f64))
+    Ok(num(dv_view(cx, &this)?.length as f64))
 }
 
 /// Bounds-checked absolute byte offset of `byteOffset` into the DataView.
-fn dv_offset(cx: &mut Context, this: JSValue, byte_offset: JSValue, need: usize) -> JsResult<usize> {
-    let view = dv_view(cx, this)?;
+fn dv_offset(cx: &mut Context, this: &JSValue, byte_offset: JSValue, need: usize) -> JsResult<usize> {
+    let view = dv_view(cx, &this)?;
     let n = cx.to_number(byte_offset)?;
     if n.is_nan() || n < 0.0 || !n.is_finite() {
         return Err(JsError::range_err("Invalid DataView byte offset"));
@@ -917,8 +937,8 @@ fn dv_offset(cx: &mut Context, this: JSValue, byte_offset: JSValue, need: usize)
 }
 
 fn dv_read(cx: &mut Context, this: JSValue, args: &[JSValue], es: usize, elem: ElementType) -> JsResult<JSValue> {
-    let view = dv_view(cx, this)?;
-    let abs = dv_offset(cx, this, arg(args, 0), es)?;
+    let view = dv_view(cx, &this)?;
+    let abs = dv_offset(cx, &this, arg(args, 0), es)?;
     let le = match arg(args, 1) {
         JSValue::Undefined => false,
         v => Context::to_boolean(v),
@@ -942,8 +962,8 @@ fn dv_read(cx: &mut Context, this: JSValue, args: &[JSValue], es: usize, elem: E
 }
 
 fn dv_write(cx: &mut Context, this: JSValue, args: &[JSValue], es: usize, elem: ElementType) -> JsResult<JSValue> {
-    let view = dv_view(cx, this)?;
-    let abs = dv_offset(cx, this, arg(args, 0), es)?;
+    let view = dv_view(cx, &this)?;
+    let abs = dv_offset(cx, &this, arg(args, 0), es)?;
     let n = cx.to_number(arg(args, 1))?;
     let le = match arg(args, 2) {
         JSValue::Undefined => false,
@@ -1012,11 +1032,12 @@ pub fn install(cx: &mut Context, realm: &mut Realm) {
         hidden(cx, ab_ctor_o, "prototype", JSValue::Object(ab_proto));
         let ck = PropKey::from_atom(cx.intern("constructor"));
         cx.define_value(ab_proto, ck, ab_ctor.clone(), PropFlags::HIDDEN_CONSTRUCTOR_FOR_PROTO);
-        cx.define_value(ab_proto, tt_key(cx), JSValue::from("ArrayBuffer"), PropFlags { writable: false, enumerable: false, configurable: true });
+        { let __tt = tt_key(cx); cx.define_value(ab_proto, __tt, JSValue::from("ArrayBuffer"), PropFlags { writable: false, enumerable: false, configurable: true }); }
     }
     def_getter(cx, ab_proto, "byteLength", ab_byte_length, None);
     def_method(cx, ab_proto, "slice", 2, ab_slice);
-    hidden(cx, ab_ctor_o, "isView", cx.new_native_fn("isView", 1, ab_is_view, JSValue::Undefined));
+    let isview = cx.new_native_fn("isView", 1, ab_is_view, JSValue::Undefined);
+    hidden(cx, ab_ctor_o, "isView", isview);
     attach_ctor(cx, realm, "ArrayBuffer", ab_ctor);
 
     // ---- shared %TypedArray%.prototype ----
@@ -1057,13 +1078,14 @@ pub fn install(cx: &mut Context, realm: &mut Realm) {
         def_method(cx, ta_proto, name, len, f);
     }
     // @@iterator === values
-    let vals = match cx.heap.own_prop(ta_proto, &PropKey::from_atom(cx.intern("values"))) {
+    let kvals = PropKey::from_atom(cx.intern("values"));
+    let vals = match cx.heap.own_prop(ta_proto, &kvals) {
         Some(Prop::Data { value, .. }) => value.clone(),
         _ => JSValue::Undefined,
     };
     let ik = iterator_key(cx);
     cx.define_value(ta_proto, ik, vals, PropFlags::HIDDEN);
-    cx.define_value(ta_proto, tt_key(cx), JSValue::from("TypedArray"), PropFlags { writable: false, enumerable: false, configurable: true });
+    { let __tt = tt_key(cx); cx.define_value(ta_proto, __tt, JSValue::from("TypedArray"), PropFlags { writable: false, enumerable: false, configurable: true }); }
 
     // ---- concrete typed-array ctors (9 kinds) ----
     const ELEMS: [(&str, ElementType); 9] = [
@@ -1089,9 +1111,9 @@ pub fn install(cx: &mut Context, realm: &mut Realm) {
             *proto = Some(ta_proto);
         }
         let bp = PropKey::from_atom(cx.intern("BYTES_PER_ELEMENT"));
-        cx.define_value(co, bp, num(elem.size() as f64), PropFlags::READ_ONLY);
+        cx.define_value(co, bp.clone(), num(elem.size() as f64), PropFlags::READ_ONLY);
         cx.define_value(po, bp, num(elem.size() as f64), PropFlags::READ_ONLY);
-        cx.define_value(po, tt_key(cx), JSValue::from(name), PropFlags { writable: false, enumerable: false, configurable: true });
+        { let __tt = tt_key(cx); cx.define_value(po, __tt, JSValue::from(name), PropFlags { writable: false, enumerable: false, configurable: true }); }
         attach_ctor(cx, realm, name, ctor);
     }
 
@@ -1109,7 +1131,7 @@ pub fn install(cx: &mut Context, realm: &mut Realm) {
     {
         let ck = PropKey::from_atom(cx.intern("constructor"));
         cx.define_value(dv_proto, ck, dv_ctor.clone(), PropFlags::HIDDEN_CONSTRUCTOR_FOR_PROTO);
-        cx.define_value(dv_proto, tt_key(cx), JSValue::from("DataView"), PropFlags { writable: false, enumerable: false, configurable: true });
+        { let __tt = tt_key(cx); cx.define_value(dv_proto, __tt, JSValue::from("DataView"), PropFlags { writable: false, enumerable: false, configurable: true }); }
     }
     def_getter(cx, dv_proto, "buffer", dv_buffer, None);
     def_getter(cx, dv_proto, "byteOffset", dv_byte_offset, None);

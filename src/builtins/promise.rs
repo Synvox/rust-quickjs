@@ -806,10 +806,6 @@ mod tests {
         str_of(e.get(i).unwrap_or(&JSValue::Undefined))
     }
 
-    fn elem0(cx: &Context, snk: JSObject) -> JSValue {
-        cx.array_elems(snk).into_iter().next().unwrap_or(JSValue::Undefined)
-    }
-
     // ————— recorders (call-order sink arrays) —————
 
     fn sink(cx: &mut Context) -> JSObject {
