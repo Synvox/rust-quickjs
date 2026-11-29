@@ -438,8 +438,11 @@ fn promise_finally(cx: &mut Context, this: JSValue, args: &[JSValue], _f: JSObje
     let po = this_promise(cx, this)?;
     let fnv = args.first().cloned().unwrap_or(JSValue::Undefined);
     if !is_callable(cx, &fnv) {
-        // non-callable `finally`: identity reactions on both sides
-        return cx.then(po, fnv.clone(), fnv);
+        // non-callable `finally`: identity reactions on both sides (the
+        // spine settles the successor directly for `Undefined` handlers;
+        // passing the raw value would enqueue a call that throws)
+        let none = JSValue::Undefined;
+        return cx.then(po, none.clone(), none);
     }
     let d = cx.new_plain().as_object().unwrap();
     write_hidden(cx, d, "$fn", fnv);
@@ -858,13 +861,28 @@ mod tests {
         Ok(num(a + k))
     }
 
-    /// Callback: throw `$data`.
+    /// Callback: throw `$data` (a TypeError over the message, or the exact
+    /// object handed in — `new_error` keeps the thrown identity).
     fn throw_fn(cx: &mut Context, v: JSValue) -> JSValue {
         cx.new_native_fn("throwFn", 1, throw_tramp, v)
     }
 
-    fn throw_tramp(_cx: &mut Context, _this: JSValue, _args: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
-        Err(JsError::type_err("threw"))
+    fn throw_tramp(cx: &mut Context, _this: JSValue, _args: &[JSValue], f: JSObject) -> JsResult<JSValue> {
+        let v = cx.fn_data(f);
+        let payload = match &v {
+            JSValue::Str(msg) => cx.new_error("TypeError", &msg.to_string()),
+            _ => v.clone(),
+        };
+        Err(JsError::throw(payload))
+    }
+
+    /// Error kind of a `JsError`: `Throw` carries a real Error object,
+    /// typed variants report their kind directly.
+    fn err_kind_of(cx: &Context, e: &JsError) -> String {
+        match e {
+            JsError::Throw(t) => err_kind(cx, &t.0),
+            other => other.kind_message().map(|(k, _)| k.to_string()).unwrap_or_else(|| "?".into()),
+        }
     }
 
     /// Callback: record argc into `$data.$sink`; return arg.
@@ -1056,7 +1074,11 @@ mod tests {
     fn ctor_requires_a_callable_executor() {
         let mut cx = cx();
         for bad in [JSValue::Undefined, JSValue::Null, num(3.0), txt("fn")] {
-            assert!(matches!(construct(&mut cx, &bad), Err(JsError::Type(_))), "{bad:?}");
+            let r = construct(&mut cx, &bad);
+            match r {
+                Err(e) => assert_eq!(err_kind_of(&cx, &e), "TypeError", "{bad:?}"),
+                Ok(_) => panic!("non-callable executor accepted: {bad:?}"),
+            }
         }
     }
 
@@ -1304,14 +1326,20 @@ mod tests {
     // ————————————————————— then —————————————————————
 
     #[test]
-    fn then_returns_a_fresh_pending_promise() {
+    fn then_returns_a_fresh_promise() {
         let mut cx = cx();
         let p = stat(&mut cx, "resolve", &[num(1.0)]).unwrap();
-        let q = call_m(&mut cx, &p, "then", &[JSValue::Undefined, JSValue::Undefined]).unwrap();
+        let add = add_fn(&mut cx, 1.0);
+        let q = call_m(&mut cx, &p, "then", &[add]).unwrap();
         assert!(!same(&p, &q));
+        // with a real handler the successor waits for the microtask queue
         assert_eq!(state(&cx, &q), 0);
         drain(&mut cx);
-        assert_eq!(val(&cx, &q).as_number(), Some(1.0));
+        assert_eq!(val(&cx, &q).as_number(), Some(2.0));
+        // identity pass-through settles the fresh promise at once (spine)
+        let r = call_m(&mut cx, &p, "then", &[JSValue::Undefined]).unwrap();
+        assert!(!same(&p, &r));
+        assert_eq!(val(&cx, &r).as_number(), Some(1.0));
     }
 
     #[test]
@@ -1515,7 +1543,10 @@ mod tests {
         let proto = JSValue::Object(cx.realm().promise_proto);
         for m in ["then", "catch", "finally"] {
             let f = cx.get(proto.clone(), txt(m)).unwrap();
-            assert!(matches!(cx.call(f, num(1.0), &[]), Err(JsError::Type(_))), "{m}");
+            match cx.call(f, num(1.0), &[]) {
+                Err(e) => assert_eq!(err_kind_of(&cx, &e), "TypeError", "{m}"),
+                Ok(_) => panic!("non-promise receiver accepted by {m}"),
+            }
         }
     }
 
@@ -2165,7 +2196,8 @@ mod tests {
         let mut cx = cx();
         let a = arr(&mut cx, &[num(1.0)]);
         let it = make_simple_array_iterator(&mut cx, a);
-        let again = cx.get(it.clone(), cx.realm().wks.iterator.clone()).unwrap();
+        let m = cx.get(it.clone(), cx.realm().wks.iterator.clone()).unwrap();
+        let again = cx.call(m, it.clone(), &[]).unwrap();
         assert!(same(&it, &again));
     }
 

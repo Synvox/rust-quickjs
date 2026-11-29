@@ -1049,7 +1049,7 @@ pub fn install(cx: &mut Context, realm: &mut Realm) {
 
     // Array.prototype.length === 0 (read-only); @@toStringTag "Array".
     def(cx, proto, "length", JSValue::from(0.0), PropFlags::READ_ONLY);
-    let tt = PropKey::symbol(cx.realm().wks.to_string_tag.as_symbol().unwrap());
+    let tt = PropKey::symbol(realm.wks.to_string_tag.as_symbol().unwrap());
     cx.define_value(proto, tt, JSValue::from("Array"), PropFlags { writable: false, enumerable: false, configurable: true });
 
     // statics
@@ -1061,7 +1061,7 @@ pub fn install(cx: &mut Context, realm: &mut Realm) {
     def_hidden(cx, ctor_o, "from", m);
     // @@species getter → this
     let sp = cx.new_native_fn("get [Symbol.species]", 0, species_get, JSValue::Undefined);
-    let spk = PropKey::symbol(cx.realm().wks.species.as_symbol().unwrap());
+    let spk = PropKey::symbol(realm.wks.species.as_symbol().unwrap());
     cx.define_accessor(ctor_o, spk, sp, JSValue::Undefined, PropFlags { writable: false, enumerable: false, configurable: true });
 
     // prototype methods (hidden: writable, non-enumerable, configurable)
@@ -1108,7 +1108,7 @@ pub fn install(cx: &mut Context, realm: &mut Realm) {
         Some(Prop::Data { value, .. }) => value.clone(),
         _ => JSValue::Undefined,
     };
-    let ik = PropKey::symbol(cx.realm().wks.iterator.as_symbol().unwrap());
+    let ik = PropKey::symbol(realm.wks.iterator.as_symbol().unwrap());
     cx.define_value(proto, ik, vals, PropFlags::HIDDEN);
 
     // @@unscopables: non-enumerable, non-writable, non-configurable object
@@ -1119,7 +1119,7 @@ pub fn install(cx: &mut Context, realm: &mut Realm) {
         let k = PropKey::from_atom(cx.intern(k));
         cx.define_value(unsc, k, JSValue::Bool(true), uf);
     }
-    let uk = PropKey::symbol(cx.realm().wks.unscopables.as_symbol().unwrap());
+    let uk = PropKey::symbol(realm.wks.unscopables.as_symbol().unwrap());
     cx.define_value(proto, uk, JSValue::Object(unsc), PropFlags::READ_ONLY);
 
     crate::builtins::attach_ctor(cx, realm, "Array", ctor);

@@ -411,7 +411,7 @@ fn carry_head(cx: &mut Context, base: &Rc<Environment>, prev: &Rc<Environment>, 
 /// (per-iteration copies); otherwise the head assigns to what exists.
 fn run_enumeration(cx: &mut Context, ec: &mut ExecCtx, target: &AssignTarget, body: &Stmt, it: Option<JSObject>, keys: Option<Vec<JSValue>>) -> JsResult<JSValue> {
     let names = crate::runtime::bind_names(target);
-    let lexical = !matches!(target, AssignTarget::Member { .. }) && names.iter().any(|n| !ec.env.has(n));
+    let lexical = !matches!(target, AssignTarget::Member { .. }) && names.iter().any(|n| !ec.env.has(cx, n));
     let base = if lexical { Environment::new(Some(ec.env.clone()), false) } else { ec.env.clone() };
     let mut prev = base.clone();
     let mut i: usize = 0;
@@ -831,7 +831,7 @@ fn eval_unary(cx: &mut Context, ec: &mut ExecCtx, op: UnaryOp, arg: &Expr, loc: 
             // an undeclared name reports "undefined" instead of throwing; a
             // declared-but-TDZ name still throws (spec)
             if let Expr::Ident(a, _) = arg {
-                if !ec.env.has(a) {
+                if !ec.env.has(cx, a) {
                     return Ok(JSValue::from("undefined"));
                 }
             }

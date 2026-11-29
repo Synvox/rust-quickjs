@@ -225,7 +225,8 @@ mod tests {
         let mut cx = cx();
         let a = nums(&mut cx, &[7.0]);
         let it = make_simple_array_iterator(&mut cx, a);
-        let again = cx.get(it.clone(), cx.realm().wks.iterator.clone()).unwrap();
+        let m = cx.get(it.clone(), cx.realm().wks.iterator.clone()).unwrap();
+        let again = cx.call(m, it.clone(), &[]).unwrap();
         assert!(same_obj(&it, &again));
     }
 

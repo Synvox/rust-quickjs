@@ -1066,3 +1066,753 @@ fn parse_date_string(s: &str) -> f64 {
     }
     set_date_fields(&f7) - fl[8] as f64 * 60000.0
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mk() -> Context {
+        Context::new()
+    }
+
+    fn num_of(v: JSValue) -> f64 {
+        match v {
+            JSValue::Number(n) => n,
+            other => panic!("expected number, got {other:?}"),
+        }
+    }
+
+    fn str_of(v: JSValue) -> String {
+        v.as_str().unwrap().to_string()
+    }
+
+    /// Call a Date static: `Date.now` / `Date.parse` / `Date.UTC`.
+    fn stat(cx: &mut Context, name: &str, args: &[JSValue]) -> JsResult<JSValue> {
+        let d = cx.get(cx.global_value(), JSValue::from("Date"))?;
+        cx.call(d, d.clone(), args)
+    }
+
+    /// Construct: `new Date(...)`.
+    fn ctor(cx: &mut Context, args: &[JSValue]) -> JsResult<JSValue> {
+        let c = cx.get(cx.global_value(), JSValue::from("Date"))?;
+        cx.construct(c, args, Some(c.clone()))
+    }
+
+    /// Call an instance method.
+    fn call(cx: &mut Context, d: JSValue, name: &str, args: &[JSValue]) -> JsResult<JSValue> {
+        let f = cx.get(d.clone(), JSValue::from(name))?;
+        cx.call(f, d, args)
+    }
+
+    fn get(cx: &mut Context, d: JSValue, name: &str) -> JsResult<JSValue> {
+        call(cx, d, name, &[])
+    }
+
+    fn time(cx: &mut Context, d: JSValue) -> f64 {
+        num_of(get(cx, d.clone(), "getTime").unwrap())
+    }
+
+    fn str(cx: &mut Context, d: JSValue, name: &str) -> String {
+        str_of(get(cx, d, name).unwrap())
+    }
+
+    fn utc(cx: &mut Context, args: &[f64]) -> f64 {
+        let a: Vec<JSValue> = args.iter().map(|n| JSValue::number(*n)).collect();
+        num_of(stat(cx, "UTC", &a).unwrap())
+    }
+
+    fn parsed(cx: &mut Context, s: &str) -> f64 {
+        num_of(stat(cx, "parse", &[JSValue::from(s)]).unwrap())
+    }
+
+    fn iso(cx: &mut Context, s: &str) -> JSValue {
+        ctor(cx, &[JSValue::from(s)]).unwrap()
+    }
+
+    const ISO: &str = "2023-11-14T22:13:20.456Z";
+    const ISO_MS: f64 = 1700000000456.0;
+
+    // ——— constructor ———
+
+    #[test]
+    fn ctor_no_args_is_current_time() {
+        let mut cx = mk();
+        let before = date_now_ms();
+        let d = ctor(&mut cx, &[]).unwrap();
+        let t = time(&mut cx, d);
+        let after = date_now_ms();
+        assert!(t >= before - 5000.0 && t <= after + 5000.0, "{t} outside [{before},{after}]");
+    }
+
+    #[test]
+    fn ctor_single_ms() {
+        let mut cx = mk();
+        let d = ctor(&mut cx, &[JSValue::number(1700000000000.0)]).unwrap();
+        assert_eq!(time(&mut cx, d), 1700000000000.0);
+    }
+
+    #[test]
+    fn ctor_nan_is_invalid_date() {
+        let mut cx = mk();
+        let d = ctor(&mut cx, &[JSValue::NAN]).unwrap();
+        assert!(time(&mut cx, d.clone()).is_nan());
+        assert_eq!(str(&mut cx, d, "toString"), "Invalid Date");
+    }
+
+    #[test]
+    fn ctor_clips_out_of_range() {
+        let mut cx = mk();
+        let big = 8.64e15 + 1.0;
+        let d = ctor(&mut cx, &[JSValue::number(big)]).unwrap();
+        assert!(time(&mut cx, d).is_nan());
+        let d2 = ctor(&mut cx, &[JSValue::number(-big)]).unwrap();
+        assert!(time(&mut cx, d2).is_nan());
+    }
+
+    #[test]
+    fn ctor_iso_string() {
+        let mut cx = mk();
+        let d = iso(&mut cx, ISO);
+        assert_eq!(time(&mut cx, d), ISO_MS);
+    }
+
+    #[test]
+    fn ctor_date_only_is_utc_midnight() {
+        let mut cx = mk();
+        let d = ctor(&mut cx, &[JSValue::from("2000-01-01")]).unwrap();
+        assert_eq!(time(&mut cx, d), 946684800000.0);
+    }
+
+    #[test]
+    fn ctor_invalid_string_is_nan() {
+        let mut cx = mk();
+        let d = ctor(&mut cx, &[JSValue::from("not a date")]).unwrap();
+        assert!(time(&mut cx, d.clone()).is_nan());
+        assert_eq!(str(&mut cx, d.clone(), "toString"), "Invalid Date");
+        assert_eq!(str(&mut cx, d, "toUTCString"), "Invalid Date");
+    }
+
+    #[test]
+    fn ctor_fields_form_maps_2digit_year() {
+        let mut cx = mk();
+        // new Date(70, 0, 1): year 70 -> 1970, local == UTC (offset 0) -> epoch
+        let d = ctor(&mut cx, &[JSValue::number(70.0), JSValue::number(0.0), JSValue::number(1.0)]).unwrap();
+        assert_eq!(time(&mut cx, d.clone()), 0.0);
+        assert_eq!(num_of(get(&mut cx, d, "getFullYear")), 1970.0);
+    }
+
+    #[test]
+    fn ctor_copies_another_date() {
+        let mut cx = mk();
+        let a = iso(&mut cx, ISO);
+        let b = ctor(&mut cx, &[a]).unwrap();
+        assert_eq!(time(&mut cx, b), ISO_MS);
+    }
+
+    #[test]
+    fn ctor_plain_call_throws() {
+        // native constructors are new-only in this spine
+        let mut cx = mk();
+        let c = cx.get(cx.global_value(), JSValue::from("Date")).unwrap();
+        assert!(matches!(
+            cx.call(c, JSValue::Undefined, &[]),
+            Err(JsError::Type(_)) | Err(JsError::Throw(_))
+        ));
+    }
+
+    // ——— statics ———
+
+    #[test]
+    fn now_tracks_wall_clock() {
+        let mut cx = mk();
+        let t = num_of(stat(&mut cx, "now", &[]).unwrap());
+        let wall = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as f64;
+        assert!((t - wall).abs() < 5000.0);
+    }
+
+    #[test]
+    fn parse_matches_ctor() {
+        let mut cx = mk();
+        assert_eq!(parsed(&mut cx, ISO), ISO_MS);
+        assert!(parsed(&mut cx, "").is_nan());
+    }
+
+    #[test]
+    fn utc_christmas() {
+        let mut cx = mk();
+        assert_eq!(utc(&mut cx, &[2020.0, 11.0, 25.0]), 1608854400000.0);
+    }
+
+    #[test]
+    fn utc_epoch_and_full_args() {
+        let mut cx = mk();
+        assert_eq!(utc(&mut cx, &[1970.0]), 0.0);
+        assert_eq!(utc(&mut cx, &[2017.0, 9.0, 22.0, 18.0, 10.0, 11.0, 91.0]), 1508695811091.0);
+    }
+
+    #[test]
+    fn utc_no_args_is_nan() {
+        let mut cx = mk();
+        assert!(num_of(stat(&mut cx, "UTC", &[]).unwrap()).is_nan());
+    }
+
+    #[test]
+    fn utc_nan_propagates() {
+        let mut cx = mk();
+        assert!(num_of(stat(&mut cx, "UTC", &[JSValue::NAN]).unwrap()).is_nan());
+        assert!(utc(&mut cx, &[2017.0, f64::NAN]).is_nan());
+        assert!(utc(&mut cx, &[2017.0, 9.0, f64::NAN]).is_nan());
+    }
+
+    #[test]
+    fn utc_two_digit_year_is_1900() {
+        let mut cx = mk();
+        assert_eq!(utc(&mut cx, &[0.0]), utc(&mut cx, &[1900.0]));
+        assert_eq!(utc(&mut cx, &[50.0]), utc(&mut cx, &[1950.0]));
+        assert_eq!(utc(&mut cx, &[99.0]), utc(&mut cx, &[1999.0]));
+    }
+
+    // ——— getters ———
+
+    #[test]
+    fn getters_all_fields() {
+        let mut cx = mk();
+        let d = iso(&mut cx, ISO);
+        assert_eq!(num_of(get(&mut cx, d.clone(), "getFullYear")), 2023.0);
+        assert_eq!(num_of(get(&mut cx, d.clone(), "getMonth")), 10.0);
+        assert_eq!(num_of(get(&mut cx, d.clone(), "getDate")), 14.0);
+        assert_eq!(num_of(get(&mut cx, d.clone(), "getHours")), 22.0);
+        assert_eq!(num_of(get(&mut cx, d.clone(), "getMinutes")), 13.0);
+        assert_eq!(num_of(get(&mut cx, d.clone(), "getSeconds")), 20.0);
+        assert_eq!(num_of(get(&mut cx, d.clone(), "getMilliseconds")), 456.0);
+        assert_eq!(num_of(get(&mut cx, d.clone(), "getDay")), 2.0); // Tuesday
+        assert_eq!(num_of(get(&mut cx, d, "valueOf")), ISO_MS);
+    }
+
+    #[test]
+    fn utc_twin_getters() {
+        let mut cx = mk();
+        let d = iso(&mut cx, ISO);
+        assert_eq!(num_of(get(&mut cx, d.clone(), "getUTCFullYear")), 2023.0);
+        assert_eq!(num_of(get(&mut cx, d.clone(), "getUTCMonth")), 10.0);
+        assert_eq!(num_of(get(&mut cx, d.clone(), "getUTCDay")), 2.0);
+        assert_eq!(num_of(get(&mut cx, d, "getUTCHours")), 22.0);
+    }
+
+    #[test]
+    fn get_year_is_minus_1900() {
+        let mut cx = mk();
+        let d = iso(&mut cx, ISO);
+        assert_eq!(num_of(get(&mut cx, d, "getYear")), 123.0);
+    }
+
+    #[test]
+    fn getters_on_invalid_date_are_nan() {
+        let mut cx = mk();
+        let d = ctor(&mut cx, &[JSValue::NAN]).unwrap();
+        for name in ["getFullYear", "getMonth", "getDate", "getHours", "getDay", "getTime", "getYear"] {
+            assert!(get(&mut cx, d.clone(), name).unwrap().as_number().map_or(true, |n| n.is_nan()), "{name}");
+        }
+        assert!(get(&mut cx, d, "getTimezoneOffset").map(num_of).unwrap().is_nan());
+    }
+
+    #[test]
+    fn just_before_epoch() {
+        let mut cx = mk();
+        let d = ctor(&mut cx, &[JSValue::number(-1.0)]).unwrap();
+        assert_eq!(num_of(get(&mut cx, d.clone(), "getUTCFullYear")), 1969.0);
+        assert_eq!(num_of(get(&mut cx, d.clone(), "getUTCMonth")), 11.0);
+        assert_eq!(num_of(get(&mut cx, d.clone(), "getDate")), 31.0);
+        assert_eq!(num_of(get(&mut cx, d, "getUTCDay")), 3.0); // Wednesday
+    }
+
+    #[test]
+    fn timezone_offset_zero() {
+        let mut cx = mk();
+        let d = iso(&mut cx, ISO);
+        assert_eq!(num_of(get(&mut cx, d.clone(), "getTimezoneOffset")), 0.0);
+        // local accessors agree with their UTC twins
+        assert_eq!(num_of(get(&mut cx, d.clone(), "getHours")), num_of(get(&mut cx, d.clone(), "getUTCHours")));
+        assert_eq!(num_of(get(&mut cx, d, "getFullYear")), num_of(get(&mut cx, d.clone(), "getUTCFullYear")));
+    }
+
+    #[test]
+    fn known_weekdays() {
+        let mut cx = mk();
+        assert_eq!(num_of(get(&mut cx, iso(&mut cx, "2000-01-01T00:00:00Z"), "getUTCDay")), 6.0); // Sat
+        assert_eq!(num_of(get(&mut cx, iso(&mut cx, "2020-02-29T00:00:00Z"), "getUTCDay")), 6.0); // Sat
+        assert_eq!(num_of(get(&mut cx, iso(&mut cx, "2021-03-05T00:00:00Z"), "getUTCDay")), 5.0); // Fri
+    }
+
+    // ——— leap years / calendar math ———
+
+    #[test]
+    fn leap_day_2024() {
+        let mut cx = mk();
+        let t = utc(&mut cx, &[2024.0, 1.0, 29.0]);
+        let d = ctor(&mut cx, &[JSValue::number(t)]).unwrap();
+        assert_eq!(num_of(get(&mut cx, d.clone(), "getUTCFullYear")), 2024.0);
+        assert_eq!(num_of(get(&mut cx, d.clone(), "getUTCMonth")), 1.0);
+        assert_eq!(num_of(get(&mut cx, d, "getDate")), 29.0);
+    }
+
+    #[test]
+    fn year_2000_is_leap() {
+        let mut cx = mk();
+        let days = (utc(&mut cx, &[2001.0, 0.0, 1.0]) - utc(&mut cx, &[2000.0, 0.0, 1.0])) / 86400000.0;
+        assert_eq!(days, 366.0);
+    }
+
+    #[test]
+    fn centuries_1900_and_2100_are_common() {
+        let mut cx = mk();
+        assert_eq!((utc(&mut cx, &[1901.0, 0.0, 1.0]) - utc(&mut cx, &[1900.0, 0.0, 1.0])) / 86400000.0, 365.0);
+        assert_eq!((utc(&mut cx, &[2101.0, 0.0, 1.0]) - utc(&mut cx, &[2100.0, 0.0, 1.0])) / 86400000.0, 365.0);
+    }
+
+    #[test]
+    fn feb_30_rolls_into_march() {
+        let mut cx = mk();
+        assert_eq!(utc(&mut cx, &[2023.0, 1.0, 30.0]), utc(&mut cx, &[2023.0, 2.0, 2.0]));
+        assert_eq!(utc(&mut cx, &[2024.0, 1.0, 30.0]), utc(&mut cx, &[2024.0, 2.0, 1.0]));
+    }
+
+    #[test]
+    fn negative_month_and_day_roll_back() {
+        let mut cx = mk();
+        assert_eq!(utc(&mut cx, &[2023.0, -1.0, 1.0]), utc(&mut cx, &[2022.0, 11.0, 1.0]));
+        assert_eq!(utc(&mut cx, &[2023.0, 2.0, 0.0]), utc(&mut cx, &[2023.0, 1.0, 28.0]));
+        assert_eq!(utc(&mut cx, &[2024.0, 2.0, 0.0]), utc(&mut cx, &[2024.0, 1.0, 29.0]));
+    }
+
+    #[test]
+    fn second_minute_hour_overflow() {
+        let mut cx = mk();
+        assert_eq!(utc(&mut cx, &[2023.0, 0.0, 1.0, 0.0, 0.0, 61.0]), utc(&mut cx, &[2023.0, 0.0, 1.0, 0.0, 1.0, 1.0]));
+        assert_eq!(utc(&mut cx, &[2023.0, 0.0, 1.0, 25.0]), utc(&mut cx, &[2023.0, 0.0, 2.0, 1.0]));
+    }
+
+    #[test]
+    fn ms_granularity() {
+        let mut cx = mk();
+        assert_eq!(utc(&mut cx, &[1970.0, 0.0, 1.0]), 86400000.0);
+        assert_eq!(utc(&mut cx, &[1970.0, 0.0, 1.0, 0.0, 0.0, 1.0]), 86401000.0);
+        assert_eq!(parsed(&mut cx, "1970-01-01T00:00:00.010Z"), 10.0);
+    }
+
+    // ——— setters ———
+
+    #[test]
+    fn setter_time() {
+        let mut cx = mk();
+        let d = ctor(&mut cx, &[]).unwrap();
+        let r = call(&mut cx, d.clone(), "setTime", &[JSValue::number(1000.0)]).unwrap();
+        assert_eq!(num_of(r), 1000.0);
+        assert_eq!(time(&mut cx, d), 1000.0);
+    }
+
+    #[test]
+    fn setter_rescues_invalid() {
+        let mut cx = mk();
+        let d = ctor(&mut cx, &[JSValue::NAN]).unwrap();
+        assert!(time(&mut cx, d.clone()).is_nan());
+        call(&mut cx, d.clone(), "setTime", &[JSValue::number(0.0)]).unwrap();
+        assert_eq!(time(&mut cx, d.clone()), 0.0);
+        assert_eq!(str(&mut cx, d, "toISOString"), "1970-01-01T00:00:00.000Z");
+    }
+
+    #[test]
+    fn setter_nonfinite_arg_invalidates() {
+        let mut cx = mk();
+        let d = ctor(&mut cx, &[JSValue::number(0.0)]).unwrap();
+        assert!(call(&mut cx, d.clone(), "setHours", &[JSValue::NAN]).map(num_of).unwrap().is_nan());
+        assert!(time(&mut cx, d).is_nan());
+    }
+
+    #[test]
+    fn setter_stays_invalid_when_receiver_nan() {
+        // spec: getters/setters on an invalid date return NaN *after* argument
+        // coercion, and the receiver stays NaN.
+        let mut cx = mk();
+        let d = ctor(&mut cx, &[JSValue::NAN]).unwrap();
+        assert!(call(&mut cx, d.clone(), "setHours", &[JSValue::number(1.0)]).map(num_of).unwrap().is_nan());
+        assert!(call(&mut cx, d.clone(), "setFullYear", &[JSValue::number(2020.0)]).map(num_of).unwrap().is_nan());
+        assert!(time(&mut cx, d).is_nan());
+    }
+
+    #[test]
+    fn setter_utc_month_rolls_year() {
+        let mut cx = mk();
+        let t = utc(&mut cx, &[2023.0, 0.0, 15.0]);
+        let d = ctor(&mut cx, &[JSValue::number(t)]).unwrap();
+        call(&mut cx, d.clone(), "setUTCMonth", &[JSValue::number(12.0)]).unwrap();
+        assert_eq!(num_of(get(&mut cx, d.clone(), "getUTCFullYear")), 2024.0);
+        assert_eq!(num_of(get(&mut cx, d.clone(), "getUTCMonth")), 0.0);
+        assert_eq!(num_of(get(&mut cx, d, "getDate")), 15.0);
+    }
+
+    #[test]
+    fn setter_multi_args() {
+        let mut cx = mk();
+        let t = utc(&mut cx, &[2020.0, 0.0, 1.0]);
+        let d = ctor(&mut cx, &[JSValue::number(t)]).unwrap();
+        call(&mut cx, d.clone(), "setUTCHours", &[
+            JSValue::number(5.0),
+            JSValue::number(30.0),
+            JSValue::number(45.0),
+            JSValue::number(500.0),
+        ])
+        .unwrap();
+        assert_eq!(num_of(get(&mut cx, d.clone(), "getUTCHours")), 5.0);
+        assert_eq!(num_of(get(&mut cx, d.clone(), "getUTCMinutes")), 30.0);
+        assert_eq!(num_of(get(&mut cx, d.clone(), "getUTCSeconds")), 45.0);
+        assert_eq!(num_of(get(&mut cx, d, "getUTCMilliseconds")), 500.0);
+    }
+
+    #[test]
+    fn setter_full_year_two_digit_maps_1900() {
+        let mut cx = mk();
+        let t = utc(&mut cx, &[2023.0, 5.0, 15.0]);
+        let d = ctor(&mut cx, &[JSValue::number(t)]).unwrap();
+        call(&mut cx, d.clone(), "setFullYear", &[JSValue::number(70.0)]).unwrap();
+        assert_eq!(num_of(get(&mut cx, d, "getFullYear")), 1970.0);
+    }
+
+    #[test]
+    fn setter_year_below_100_vs_full_year() {
+        let mut cx = mk();
+        let t = utc(&mut cx, &[2023.0, 5.0, 15.0]);
+        let d = ctor(&mut cx, &[JSValue::number(t)]).unwrap();
+        call(&mut cx, d.clone(), "setYear", &[JSValue::number(99.0)]).unwrap();
+        assert_eq!(num_of(get(&mut cx, d.clone(), "getFullYear")), 1999.0);
+        // setFullYear does NOT do the 1900 window: 99 stays 99
+        call(&mut cx, d.clone(), "setFullYear", &[JSValue::number(99.0)]).unwrap();
+        assert_eq!(num_of(get(&mut cx, d, "getFullYear")), 99.0);
+    }
+
+    #[test]
+    fn setter_date_rolls_month() {
+        let mut cx = mk();
+        let t = utc(&mut cx, &[2023.0, 1.0, 28.0]); // Feb 2023, not leap
+        let d = ctor(&mut cx, &[JSValue::number(t)]).unwrap();
+        call(&mut cx, d.clone(), "setUTCDate", &[JSValue::number(29.0)]).unwrap();
+        assert_eq!(num_of(get(&mut cx, d.clone(), "getUTCMonth")), 2.0);
+        assert_eq!(num_of(get(&mut cx, d, "getDate")), 1.0);
+    }
+
+    #[test]
+    fn setter_seconds_and_ms() {
+        let mut cx = mk();
+        let t = utc(&mut cx, &[2024.0, 0.0, 1.0]);
+        let d = ctor(&mut cx, &[JSValue::number(t)]).unwrap();
+        call(&mut cx, d.clone(), "setUTCSeconds", &[JSValue::number(30.0), JSValue::number(123.0)]).unwrap();
+        assert_eq!(num_of(get(&mut cx, d.clone(), "getUTCSeconds")), 30.0);
+        assert_eq!(num_of(get(&mut cx, d, "getUTCMilliseconds")), 123.0);
+    }
+
+    // ——— formatters ———
+
+    #[test]
+    fn to_iso_roundtrips_epoch() {
+        let mut cx = mk();
+        let d = ctor(&mut cx, &[JSValue::number(1700000000000.0)]).unwrap();
+        assert_eq!(str(&mut cx, d.clone(), "toISOString"), "2023-11-14T22:13:20.000Z");
+        assert_eq!(parsed(&mut cx, "2023-11-14T22:13:20.000Z"), 1700000000000.0);
+    }
+
+    #[test]
+    fn to_iso_millis_and_zero_padding() {
+        let mut cx = mk();
+        assert_eq!(str(&mut cx, iso(&mut cx, ISO), "toISOString"), "2023-11-14T22:13:20.456Z");
+        assert_eq!(str(&mut cx, ctor(&mut cx, &[JSValue::number(0.0)]).unwrap(), "toISOString"), "1970-01-01T00:00:00.000Z");
+    }
+
+    #[test]
+    fn to_iso_nan_throws_range() {
+        let mut cx = mk();
+        let d = ctor(&mut cx, &[JSValue::NAN]).unwrap();
+        assert!(matches!(
+            get(&mut cx, d, "toISOString"),
+            Err(JsError::Range(_)) | Err(JsError::Throw(_))
+        ));
+    }
+
+    #[test]
+    fn string_formatters() {
+        let mut cx = mk();
+        let d = iso(&mut cx, "2018-01-02T23:04:46.000Z");
+        assert_eq!(str(&mut cx, d.clone(), "toString"), "Tue Jan 02 2018 23:04:46 GMT+0000");
+        assert_eq!(str(&mut cx, d.clone(), "toUTCString"), "Tue, 02 Jan 2018 23:04:46 GMT");
+        assert_eq!(str(&mut cx, d.clone(), "toGMTString"), "Tue, 02 Jan 2018 23:04:46 GMT");
+        assert_eq!(str(&mut cx, d.clone(), "toDateString"), "Tue Jan 02 2018");
+        assert_eq!(str(&mut cx, d.clone(), "toTimeString"), "23:04:46 GMT+0000");
+        assert_eq!(str(&mut cx, d.clone(), "toLocaleString"), "01/02/2018, 11:04:46 PM");
+        assert_eq!(str(&mut cx, d.clone(), "toLocaleDateString"), "01/02/2018");
+        assert_eq!(str(&mut cx, d, "toLocaleTimeString"), "11:04:46 PM");
+    }
+
+    #[test]
+    fn invalid_date_all_formatters() {
+        let mut cx = mk();
+        let d = ctor(&mut cx, &[JSValue::NAN]).unwrap();
+        for name in ["toString", "toUTCString", "toDateString", "toTimeString", "toLocaleString", "toLocaleDateString", "toLocaleTimeString"] {
+            assert_eq!(str(&mut cx, d.clone(), name), "Invalid Date", "{name}");
+        }
+    }
+
+    #[test]
+    fn locale_meridiem_boundaries() {
+        let mut cx = mk();
+        let noon = ctor(&mut cx, &[JSValue::number(utc(&mut cx, &[2024.0, 3.0, 7.0, 12.0]))]).unwrap();
+        assert!(str(&mut cx, noon, "toLocaleString").ends_with("12:00:00 PM"));
+        let midnight = ctor(&mut cx, &[JSValue::number(utc(&mut cx, &[2024.0, 3.0, 7.0, 0.0]))]).unwrap();
+        assert!(str(&mut cx, midnight, "toLocaleString").ends_with("12:00:00 AM"));
+        let one_am = ctor(&mut cx, &[JSValue::number(utc(&mut cx, &[2024.0, 3.0, 7.0, 1.0]))]).unwrap();
+        assert!(str(&mut cx, one_am, "toLocaleString").ends_with("01:00:00 AM"));
+    }
+
+    #[test]
+    fn negative_year_formatting() {
+        let mut cx = mk();
+        let d = iso(&mut cx, "-005000-01-01T00:00:00.000Z");
+        assert_eq!(num_of(get(&mut cx, d.clone(), "getUTCFullYear")), -5000.0);
+        assert_eq!(str(&mut cx, d, "toISOString"), "-005000-01-01T00:00:00.000Z");
+    }
+
+    #[test]
+    fn far_future_boundary() {
+        let mut cx = mk();
+        let d = iso(&mut cx, "9999-12-31T23:59:59.999Z");
+        assert_eq!(num_of(get(&mut cx, d.clone(), "getUTCFullYear")), 9999.0);
+        assert_eq!(num_of(get(&mut cx, d.clone(), "getUTCDay")), 5.0); // Friday
+        assert_eq!(str(&mut cx, d, "toISOString"), "9999-12-31T23:59:59.999Z");
+    }
+
+    // ——— toJSON / JSON interop ———
+
+    #[test]
+    fn to_json_returns_iso() {
+        let mut cx = mk();
+        let d = iso(&mut cx, ISO);
+        assert_eq!(str_of(call(&mut cx, d, "toJSON", &[]).unwrap()), "2023-11-14T22:13:20.456Z");
+    }
+
+    #[test]
+    fn to_json_invalid_is_null() {
+        let mut cx = mk();
+        let d = ctor(&mut cx, &[JSValue::NAN]).unwrap();
+        assert!(matches!(call(&mut cx, d, "toJSON", &[]), Ok(JSValue::Null)));
+    }
+
+    #[test]
+    fn json_stringify_date_via_tojson() {
+        let mut cx = mk();
+        let json = cx.get(cx.global_value(), JSValue::from("JSON")).unwrap();
+        let d = iso(&mut cx, ISO);
+        let out = cx.call(json, json.clone(), &[d]).unwrap();
+        assert_eq!(str_of(out), "\"2023-11-14T22:13:20.456Z\"");
+    }
+
+    #[test]
+    fn json_stringify_embedded_date() {
+        let mut cx = mk();
+        let json = cx.get(cx.global_value(), JSValue::from("JSON")).unwrap();
+        let d = iso(&mut cx, ISO);
+        let o = cx.new_plain().as_object().unwrap();
+        let k = PropKey::Atom(cx.intern("at"));
+        cx.define_value(o, k, d, PropFlags::DEFAULT);
+        let out = cx.call(json, json.clone(), &[JSValue::Object(o)]).unwrap();
+        assert_eq!(str_of(out), r#"{"at":"2023-11-14T22:13:20.456Z"}"#);
+    }
+
+    // ——— string parsing ———
+
+    #[test]
+    fn parse_iso_date_only_forms() {
+        let mut cx = mk();
+        assert_eq!(parsed(&mut cx, "1970"), 0.0);
+        assert_eq!(parsed(&mut cx, "2000"), 946684800000.0);
+        assert_eq!(parsed(&mut cx, "2000-01"), 946684800000.0);
+        assert_eq!(parsed(&mut cx, "2000-01-01"), 946684800000.0);
+    }
+
+    #[test]
+    fn parse_iso_time_forms() {
+        let mut cx = mk();
+        assert_eq!(parsed(&mut cx, "2000-01-01T00:00Z"), 946684800000.0);
+        assert_eq!(parsed(&mut cx, "2000-01-01T00:00:00Z"), 946684800000.0);
+        assert_eq!(parsed(&mut cx, "2000-01-01T00:00:00.1Z"), 946684800100.0);
+        assert_eq!(parsed(&mut cx, "2000-01-01T00:00:00.10Z"), 946684800100.0);
+        assert_eq!(parsed(&mut cx, "2000-01-01T00:00:00.100Z"), 946684800100.0);
+        assert_eq!(parsed(&mut cx, "2000-01-01T00:00:00+00:00"), 946684800000.0);
+    }
+
+    #[test]
+    fn parse_fraction_truncates() {
+        let mut cx = mk();
+        assert_eq!(parsed(&mut cx, "2020-01-01T01:01:01.1234Z"), parsed(&mut cx, "2020-01-01T01:01:01.123Z"));
+        assert_eq!(parsed(&mut cx, "2020-01-01T01:01:01.9999Z"), parsed(&mut cx, "2020-01-01T01:01:01.999Z"));
+    }
+
+    #[test]
+    fn parse_offset_shifts_instant() {
+        let mut cx = mk();
+        assert_eq!(parsed(&mut cx, "2000-01-01T00:00:00+01:00"), 946684800000.0 - 3600000.0);
+        assert_eq!(parsed(&mut cx, "2000-01-01T00:00:00-01:00"), 946684800000.0 + 3600000.0);
+        assert_eq!(parsed(&mut cx, "Jan 1 2000 00:00:00 GMT+0200"), 946684800000.0 - 7200000.0);
+    }
+
+    #[test]
+    fn parse_24_hour_boundary() {
+        let mut cx = mk();
+        // the spec allows 24:00:00.000 as end-of-day
+        assert_eq!(parsed(&mut cx, "2020-01-01T24:00:00.000Z"), utc(&mut cx, &[2020.0, 0.0, 2.0]));
+        assert!(parsed(&mut cx, "2020-01-01T24:00:01.000Z").is_nan());
+        assert!(parsed(&mut cx, "2020-01-01T24:01:00Z").is_nan());
+        assert!(parsed(&mut cx, "2020-01-01T25:00:00Z").is_nan());
+        assert!(parsed(&mut cx, "2020-01-01T00:60:00Z").is_nan());
+    }
+
+    #[test]
+    fn parse_rejects_malformed_iso_and_range() {
+        let mut cx = mk();
+        for s in ["", "13", "31", "999999", "2000-01-01T", "2000-01-01T00Z", "2000-1", "-271821", "+275761"] {
+            assert!(parsed(&mut cx, s).is_nan(), "{s} should be NaN");
+        }
+    }
+
+    #[test]
+    fn parse_expanded_year_clips() {
+        let mut cx = mk();
+        assert_eq!(parsed(&mut cx, "-271820"), -8639977881600000.0);
+        assert_eq!(parsed(&mut cx, "+275760"), 8639977881600000.0);
+        assert_eq!(parsed(&mut cx, "275760"), 8639977881600000.0);
+    }
+
+    #[test]
+    fn parse_month_name_forms() {
+        let mut cx = mk();
+        assert_eq!(parsed(&mut cx, "Jan 1 2000"), 946684800000.0);
+        assert_eq!(parsed(&mut cx, "Sat Jan 1 2000"), 946684800000.0);
+        assert_eq!(parsed(&mut cx, "December 25 2020"), 1608854400000.0);
+        assert_eq!(parsed(&mut cx, "Apr 7 2024"), utc(&mut cx, &[2024.0, 3.0, 7.0]));
+    }
+
+    #[test]
+    fn parse_am_pm() {
+        let mut cx = mk();
+        assert_eq!(parsed(&mut cx, "Apr 7 2024 1:00 PM"), utc(&mut cx, &[2024.0, 3.0, 7.0, 13.0]));
+        assert_eq!(parsed(&mut cx, "Apr 7 2024 12:00 AM"), utc(&mut cx, &[2024.0, 3.0, 7.0, 0.0]));
+        assert_eq!(parsed(&mut cx, "Apr 7 2024 12:00 PM"), utc(&mut cx, &[2024.0, 3.0, 7.0, 12.0]));
+        assert_eq!(parsed(&mut cx, "Apr 7 2024 11:59 PM"), utc(&mut cx, &[2024.0, 3.0, 7.0, 23.0, 59.0]));
+    }
+
+    #[test]
+    fn parse_abbreviated_zones() {
+        let mut cx = mk();
+        let base = utc(&mut cx, &[2018.0, 0.0, 2.0, 23.0, 4.0, 46.0]);
+        assert_eq!(parsed(&mut cx, "Tue, 02 Jan 2018 23:04:46 GMT"), base);
+        assert_eq!(parsed(&mut cx, "Tue, 02 Jan 2018 23:04:46 UTC"), base);
+        assert_eq!(parsed(&mut cx, "Tue Jan 02 2018 23:04:46 GMT+0000"), base);
+        // EDT is UTC-4: the wall time is 4h ahead of the UTC instant
+        assert_eq!(parsed(&mut cx, "Tue Jan 02 2018 23:04:46 EDT"), base + 4.0 * 3600000.0);
+    }
+
+    #[test]
+    fn parse_ignores_parenthesized_zone_and_narrow_nbsp() {
+        let mut cx = mk();
+        let base = utc(&mut cx, &[2024.0, 3.0, 7.0, 13.0]);
+        assert_eq!(parsed(&mut cx, "Apr 7 2024 1:00\u{202f}PM GMT"), base);
+        assert_eq!(parsed(&mut cx, "Apr 7 2024 1:00 PM (CET)"), utc(&mut cx, &[2024.0, 3.0, 7.0, 13.0]));
+    }
+
+    #[test]
+    fn parse_rejects_odd_separators() {
+        let mut cx = mk();
+        // some whitespace-lookalikes are spaces for the parser, others are not
+        for c in ['\u{0085}', '\u{180e}', '\u{200b}', '\u{2028}', '\u{2029}'] {
+            let s = format!("Apr 7 2024 1:00{c}PM GMT");
+            assert!(parsed(&mut cx, &s).is_nan(), "U+{:04X} must be rejected", c as u32);
+        }
+    }
+
+    #[test]
+    fn parse_corpus_roundtrip() {
+        let mut cx = mk();
+        for iso_str in ["1970-01-01T00:00:00.000Z", "2000-02-29T12:34:56.789Z", "1900-06-15T00:00:00.000Z", "2023-11-14T22:13:20.456Z"] {
+            let d = iso(&mut cx, iso_str);
+            let t = time(&mut cx, d.clone());
+            assert_eq!(parsed(&mut cx, &str(&mut cx, d.clone(), "toUTCString")), t);
+            assert_eq!(str(&mut cx, d, "toISOString"), iso_str);
+        }
+    }
+
+    #[test]
+    fn parse_returns_primitive_for_nonstring() {
+        let mut cx = mk();
+        assert_eq!(parsed(&mut cx, "2000"), 946684800000.0);
+        assert!(num_of(stat(&mut cx, "parse", &[JSValue::NULL]).unwrap()).is_nan());
+    }
+
+    // ——— wiring ———
+
+    #[test]
+    fn ctor_registered_and_constructible() {
+        let mut cx = mk();
+        let d = cx.realm().ctors.get("Date").copied();
+        assert!(d.is_some());
+        assert!(cx.is_ctor(d.unwrap()));
+    }
+
+    #[test]
+    fn instances_are_date() {
+        let mut cx = mk();
+        let d = ctor(&mut cx, &[JSValue::number(0.0)]).unwrap();
+        let dobj = d.as_object().unwrap();
+        let proto = cx.heap.proto_of(dobj).flatten();
+        assert_eq!(proto, Some(cx.realm().date_proto));
+        assert!(!cx.instance_of(JSValue::number(1.0), cx.get(cx.global_value(), JSValue::from("Date")).unwrap()).unwrap());
+    }
+
+    #[test]
+    fn object_tostring_tag_is_date() {
+        let mut cx = mk();
+        let d = ctor(&mut cx, &[JSValue::number(0.0)]).unwrap();
+        let obj = cx.get(cx.global_value(), JSValue::from("Object")).unwrap();
+        let ts = cx.get(obj, JSValue::from("toString")).unwrap();
+        assert_eq!(cx.call(ts, d, &[]).unwrap().as_str(), Some("[object Date]"));
+    }
+
+    #[test]
+    fn to_primitive_hints() {
+        let mut cx = mk();
+        let d = iso(&mut cx, ISO);
+        let tp = get(&mut cx, d.clone(), "Symbol.toPrimitive");
+        // the well-known symbol path
+        let sym = cx.realm().wks.to_primitive.clone();
+        let f = cx.get(d.clone(), sym.clone()).unwrap();
+        let fo = f.as_object().unwrap();
+        let n = cx.call(fo, d.clone(), &[JSValue::from("number")]).unwrap();
+        assert_eq!(num_of(n), ISO_MS);
+        assert!(tp.is_err()); // not reachable by name
+        let s = cx.call(cx.get(d.clone(), sym).unwrap().as_object().unwrap(), d, &[JSValue::from("default")]).unwrap();
+        assert_eq!(str_of(s), "Tue Nov 14 2023 22:13:20 GMT+0000");
+    }
+
+    #[test]
+    fn valueof_equals_gettime() {
+        let mut cx = mk();
+        let d = iso(&mut cx, ISO);
+        assert_eq!(num_of(get(&mut cx, d.clone(), "valueOf")), time(&mut cx, d.clone()));
+        assert_eq!(num_of(get(&mut cx, d, "getTime")), ISO_MS);
+    }
+
+    #[test]
+    fn epoch_millis_roundtrip() {
+        let mut cx = mk();
+        let t = 1700000000000.0;
+        let d = ctor(&mut cx, &[JSValue::number(t)]).unwrap();
+        assert_eq!(str(&mut cx, d.clone(), "toISOString"), "2023-11-14T22:13:20.000Z");
+        assert_eq!(time(&mut cx, iso(&mut cx, "2023-11-14T22:13:20.000Z")), t);
+    }
+}

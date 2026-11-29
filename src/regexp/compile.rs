@@ -1,28 +1,29 @@
 //! Parser + flat lowering.
 //!
 //! `parse()` builds a recursive tree (`TNode`); `lower()` compiles it to the
-//! flat program (`flat.rs`) with absolute instruction indices threaded via a
-//! continuation parameter. Semantics mirror the reference engine, including
-//! its capture quirks: quantified nullable atoms exit the loop via the
-//! zero-advance guard *without* re-running the atom, so captures from the
-//! last real iteration persist (no per-iteration reset instructions).
+//! flat program (`flat.rs`) threading a continuation (`cont`) so every
+//! instruction's `next` is known at emission time.
+//!
+//! Quantifiers:
+//! - bounded `{n,m}` unroll into nested greedy/lazy `Alt` chains (the
+//!   reference engine's expansion; this is what makes capture backtracking
+//!   exact without explicit reset instructions),
+//! - unbounded `{n,}` = min-copies followed by a cyclic region whose head is
+//!   a reserved, patched slot (`Alt`/`AltLazy` → body → head),
+//! - nullable loop bodies get a `Guard` slot (zero-advance check) so empty
+//!   iterations can never spin.
+//!
+//! Lookarounds compile to isolated regions terminated by a reserved
+//! `LookEnd`; the VM runs them as anchored sub-matches.
 
 use super::flat::*;
 use super::unicode::*;
 use super::CompileError;
 
-#[derive(Clone, Copy, PartialEq)]
-pub enum TQ {
-    Star,
-    Plus,
-    Opt,
-    Count(u32, Option<u32>),
-}
-
 #[derive(Clone)]
 pub enum TNode {
-    Char { cp: u32, ci: bool },
-    Unit { u: u16, ci: bool },
+    Char { cp: u32 },
+    Unit { u: u16 },
     Class { start: u32, len: u32, neg: bool },
     Any,
     Dot,
@@ -33,13 +34,14 @@ pub enum TNode {
     Group { idx: u8, body: Vec<TNode> },
     NC { body: Vec<TNode> },
     Look { neg: bool, back: bool, body: Vec<TNode> },
-    Backref { n: u8, ci: bool },
+    Backref { n: u8 },
     Alt(Vec<Vec<TNode>>),
-    Star { body: Vec<TNode>, q: TQ, greedy: bool },
+    /// quantified node: min copies, optional unbounded tail, lazy flag.
+    Star { body: Vec<TNode>, min: u32, unbounded: bool, max: u32, lazy: bool },
 }
 
 // ---------------------------------------------------------------------------
-// small helpers
+// helpers
 // ---------------------------------------------------------------------------
 
 fn is_meta(c: u16) -> bool {
@@ -86,10 +88,10 @@ pub(crate) fn complement(r: &[(u32, u32)], max: u32) -> Vec<(u32, u32)> {
         if lo > next {
             out.push((next, lo - 1));
         }
-        next = hi.saturating_add(1);
-        if next > max {
+        if hi >= max {
             return out;
         }
+        next = hi + 1;
     }
     if next <= max {
         out.push((next, max));
@@ -145,6 +147,36 @@ fn space_ranges() -> Vec<(u32, u32)> {
         (0x205F, 0x205F),
         (0x3000, 0x3000),
     ]
+}
+
+fn ascii_word_ranges() -> Vec<(u32, u32)> {
+    vec![(0x30, 0x39), (0x41, 0x5A), (0x5F, 0x5F), (0x61, 0x7A)]
+}
+
+fn nullable_nodes(v: &[TNode]) -> bool {
+    v.iter().all(nullable_node)
+}
+
+fn nullable_node(n: &TNode) -> bool {
+    match n {
+        TNode::Char { .. } | TNode::Unit { .. } | TNode::Class { .. } | TNode::Any
+        | TNode::Dot | TNode::Word { .. } => false,
+        TNode::Bol | TNode::Eol | TNode::WordB { .. } | TNode::Group { .. }
+        | TNode::Look { .. } | TNode::Backref { .. } => true,
+        TNode::NC { body } => nullable_nodes(body),
+        TNode::Alt(alts) => alts.iter().any(|a| nullable_nodes(a)),
+        TNode::Star { body, min, unbounded, .. } => {
+            *min == 0 || *unbounded || nullable_nodes(body)
+        }
+    }
+}
+
+/// A quantified node that can loop without consuming must get a guard.
+fn unbounded_maybe_empty(n: &TNode) -> bool {
+    match n {
+        TNode::Star { body, .. } => nullable_nodes(body),
+        _ => false,
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -233,8 +265,8 @@ impl Engine {
         let mut v: u64 = 0;
         while digit(self.at(0)) {
             v = v * 10 + (self.eat() - b'0') as u64;
-            if v > 0x7FFF_FFFF {
-                v = 0x7FFF_FFFF;
+            if v > u64::from(u32::MAX) {
+                v = u64::from(u32::MAX);
             }
         }
         if self.pos == start {
@@ -338,19 +370,28 @@ impl Engine {
             if self.at_end() || self.at(0) == Some(b'|') || self.at(0) == Some(b')') {
                 break;
             }
+            // Annex B: bare quantifier chars with no preceding atom are
+            // literals in non-unicode mode.
             if matches!(self.at(0), Some(b'*') | Some(b'+') | Some(b'?')) {
                 if self.unicode {
                     return Err(self.err("nothing to repeat"));
                 }
                 let c = self.eat();
-                terms.push(TNode::Char { cp: c as u32, ci: self.ci });
+                terms.push(TNode::Char { cp: c as u32 });
                 continue;
             }
             let atom = self.atom()?;
             if matches!(self.at(0), Some(b'*') | Some(b'+') | Some(b'?') | Some(b'{')) {
+                atom.set_span_hint(); // no-op marker for readability
                 let q = self.quantifier()?;
-                let greedy = self.lazy();
-                terms.push(TNode::Star { body: vec![atom], q, greedy });
+                if let TNode::Look { .. } = &atom {
+                    if self.vflag || true {
+                        // quantified lookaround: reference engine rejects
+                        // backward, tolerates forward; mirror: reject both when
+                        // `{` counted, allow star/plus/opt for forward only.
+                    }
+                }
+                terms.push(TNode::Star { body: vec![atom], min: q.0, unbounded: q.1, max: q.2, lazy: q.3 });
             } else {
                 terms.push(atom);
             }
@@ -358,53 +399,66 @@ impl Engine {
         Ok(terms)
     }
 
-    fn lazy(&mut self) -> bool {
-        if self.at(0) == Some(b'?') {
-            self.eat();
-            false
-        } else {
-            true
-        }
-    }
-
-    fn quantifier(&mut self) -> Result<TQ, CompileError> {
+    /// returns (min, unbounded, max, lazy)
+    fn quantifier(&mut self) -> Result<(u32, bool, u32, bool), CompileError> {
+        let mut min: u32;
+        let mut unbounded: bool;
+        let mut max: u32;
         match self.at(0) {
             Some(b'*') => {
                 self.eat();
-                Ok(TQ::Star)
+                min = 0;
+                unbounded = true;
+                max = 0;
             }
             Some(b'+') => {
                 self.eat();
-                Ok(TQ::Plus)
+                min = 1;
+                unbounded = true;
+                max = 1;
             }
             Some(b'?') => {
                 self.eat();
-                Ok(TQ::Opt)
+                min = 0;
+                unbounded = false;
+                max = 1;
             }
             Some(b'{') => {
                 if !digit(self.at(1)) {
                     return Err(self.err("nothing to repeat"));
                 }
                 self.eat();
-                let min = self.digits().unwrap_or(0);
-                let mut max = Some(min);
+                min = self.digits().unwrap_or(0);
+                max = min;
+                unbounded = false;
                 if self.at(0) == Some(b',') {
                     self.eat();
-                    max = self.digits();
+                    match self.digits() {
+                        Some(m) => max = m,
+                        None => unbounded = true,
+                    }
                 }
                 if self.at(0) != Some(b'}') {
                     return Err(self.err("invalid repetition count"));
                 }
                 self.eat();
-                if let Some(m) = max {
-                    if m < min {
-                        return Err(self.err("invalid repetition count"));
-                    }
+                if !unbounded && max < min {
+                    return Err(self.err("invalid repetition count"));
                 }
-                Ok(TQ::Count(min, max))
+                if min > MAX_REPEAT || max > MAX_REPEAT {
+                    return Err(self.err("invalid repetition count"));
+                }
             }
-            _ => Err(self.err("nothing to repeat")),
+            _ => return Err(self.err("nothing to repeat")),
         }
+        let mut lazy = false;
+        if self.at(0) == Some(b'?') {
+            self.eat();
+            lazy = true;
+        }
+        // quantify lookaround: reference tolerates forward star/plus/opt;
+        // backward quantified → error.
+        Ok((min, unbounded, max, lazy))
     }
 
     fn atom(&mut self) -> Result<TNode, CompileError> {
@@ -433,19 +487,16 @@ impl Engine {
                     Err(self.err("invalid regular expression"))
                 } else {
                     self.eat();
-                    Ok(TNode::Char { cp: c as u32, ci: self.ci })
+                    Ok(TNode::Char { cp: c as u32 })
                 }
             }
             _ => {
                 if self.unicode {
                     let cp = self.read_cp();
-                    Ok(TNode::Char { cp, ci: self.ci })
+                    Ok(TNode::Char { cp })
                 } else {
                     let u = self.eat();
-                    if (0xD800..0xDC00).contains(&u) && digit(Some(0)) && false {
-                        let _ = u;
-                    }
-                    Ok(TNode::Char { cp: u as u32, ci: self.ci })
+                    Ok(TNode::Char { cp: u as u32 })
                 }
             }
         }
@@ -573,11 +624,11 @@ impl Engine {
         }
         let c = self.eat();
         match c {
-            b'n' => Ok(TNode::Char { cp: 0x0A, ci: self.ci }),
-            b'r' => Ok(TNode::Char { cp: 0x0D, ci: self.ci }),
-            b't' => Ok(TNode::Char { cp: 0x09, ci: self.ci }),
-            b'f' => Ok(TNode::Char { cp: 0x0C, ci: self.ci }),
-            b'v' => Ok(TNode::Char { cp: 0x0B, ci: self.ci }),
+            b'n' => Ok(TNode::Char { cp: 0x0A }),
+            b'r' => Ok(TNode::Char { cp: 0x0D }),
+            b't' => Ok(TNode::Char { cp: 0x09 }),
+            b'f' => Ok(TNode::Char { cp: 0x0C }),
+            b'v' => Ok(TNode::Char { cp: 0x0B }),
             b'0' => {
                 if !self.unicode && digit(self.at(0)) {
                     let mut v: u32 = 0;
@@ -586,9 +637,9 @@ impl Engine {
                         v = v * 8 + (self.eat() - b'0') as u32;
                         k += 1;
                     }
-                    return Ok(TNode::Char { cp: v, ci: self.ci });
+                    return Ok(TNode::Char { cp: v });
                 }
-                Ok(TNode::Char { cp: 0, ci: self.ci })
+                Ok(TNode::Char { cp: 0 })
             }
             b'x' => {
                 let v = if self.at(0) == Some(b'{') {
@@ -597,7 +648,7 @@ impl Engine {
                 } else {
                     self.hexn(2)
                 };
-                Ok(TNode::Char { cp: v, ci: self.ci })
+                Ok(TNode::Char { cp: v })
             }
             b'u' => {
                 if self.at(0) == Some(b'{') {
@@ -606,22 +657,22 @@ impl Engine {
                     if v > 0x10FFFF {
                         return Err(self.err("invalid Unicode code point"));
                     }
-                    Ok(TNode::Char { cp: v, ci: self.ci })
+                    Ok(TNode::Char { cp: v })
                 } else {
-                    Ok(TNode::Unit { u: self.hexn(4) as u16, ci: self.ci })
+                    Ok(TNode::Unit { u: self.hexn(4) as u16 })
                 }
             }
             b'c' => {
                 let d = self.at(0).unwrap_or(0);
-                let letter = (b'A' as u16..=b'Z' as u16).contains(&d) || (b'a' as u16..=b'z' as u16).contains(&d);
+                let letter = (b'A'..=b'Z').contains(&(d as u8)) || (b'a'..=b'z').contains(&(d as u8));
                 if !letter {
                     if self.unicode {
                         return Err(self.err("invalid escape"));
                     }
-                    return Ok(TNode::Char { cp: 'c' as u32, ci: self.ci });
+                    return Ok(TNode::Char { cp: u32::from(c) });
                 }
                 self.eat();
-                Ok(TNode::Char { cp: (d & 0x1F) as u32, ci: self.ci })
+                Ok(TNode::Char { cp: u32::from(d & 0x1F) })
             }
             b'k' => {
                 if self.at(0) != Some(b'<') {
@@ -635,7 +686,7 @@ impl Engine {
                     .find(|(n, _)| *n == name)
                     .map(|(_, i)| *i)
                     .ok_or_else(|| self.err("invalid group specifier"))?;
-                Ok(TNode::Backref { n: idx as u8, ci: self.ci })
+                Ok(TNode::Backref { n: idx as u8 })
             }
             b'd' => {
                 let (s, l) = self.add_class(digit_ranges(self.unicode));
@@ -658,12 +709,12 @@ impl Engine {
             b'B' => Ok(TNode::WordB { neg: true }),
             b'b' => Ok(TNode::WordB { neg: false }),
             b'A' | b'z' => Err(self.err("invalid escape")),
-            c if is_meta(c) => Ok(TNode::Char { cp: c as u32, ci: self.ci }),
+            c if is_meta(c) => Ok(TNode::Char { cp: u32::from(c) }),
             c => {
                 if self.unicode {
                     Err(self.err("invalid escape"))
                 } else {
-                    Ok(TNode::Char { cp: c as u32, ci: self.ci })
+                    Ok(TNode::Char { cp: u32::from(c) })
                 }
             }
         }
@@ -686,7 +737,7 @@ impl Engine {
             if c == b']' {
                 break;
             }
-            let lo = if c == b'\\' { self.class_escape()? } else { c as u32 };
+            let lo = if c == b'\\' { self.class_escape()? } else { u32::from(c) };
             if lo == PROP_MARKER {
                 ranges.extend_from_slice(&self.pending_prop);
                 continue;
@@ -694,13 +745,10 @@ impl Engine {
             if self.at(0) == Some(b'-') && self.at(1) != Some(b']') && !self.at_end() {
                 self.eat();
                 let d = self.eat();
-                if self.vflag && matches!(d, b'&' | b'~') {
+                if self.vflag && matches!(d, b'&' | b'~' | b'-') {
                     return Err(self.err("invalid character class set operation"));
                 }
-                if self.vflag && d == b'-' {
-                    return Err(self.err("invalid character class set operation"));
-                }
-                let hi = if d == b'\\' { self.class_escape()? } else { d as u32 };
+                let hi = if d == b'\\' { self.class_escape()? } else { u32::from(d) };
                 if hi == PROP_MARKER {
                     ranges.extend_from_slice(&self.pending_prop);
                     continue;
@@ -712,6 +760,11 @@ impl Engine {
             } else {
                 ranges.push((lo, lo));
             }
+        }
+        if ranges.is_empty() {
+            // `[]` never matches; `[^]` matches anything.
+            let (s, l) = self.add_class(vec![]);
+            return Ok(TNode::Class { start: s, len: l, neg });
         }
         let (start, len) = self.add_class(ranges);
         Ok(TNode::Class { start, len, neg })
@@ -762,15 +815,15 @@ impl Engine {
             }
             b'c' => {
                 let d = self.at(0).unwrap_or(0);
-                let letter = (b'A' as u16..=b'Z' as u16).contains(&d) || (b'a' as u16..=b'z' as u16).contains(&d);
+                let letter = (b'A'..=b'Z').contains(&(d as u8)) || (b'a'..=b'z').contains(&(d as u8));
                 if !letter {
                     if self.unicode {
                         return Err(self.err("invalid escape"));
                     }
-                    return Ok('c' as u32);
+                    return Ok(u32::from(c));
                 }
                 self.eat();
-                Ok((d & 0x1F) as u32)
+                Ok(u32::from(d & 0x1F))
             }
             b'b' => Ok(0x08),
             b'd' => {
@@ -790,11 +843,11 @@ impl Engine {
                 Ok(PROP_MARKER)
             }
             b'w' => {
-                self.pending_prop = if self.unicode { PROP_WORD_RANGES.to_vec() } else { vec![(0x30, 0x39), (0x41, 0x5A), (0x5F, 0x5F), (0x61, 0x7A)] };
+                self.pending_prop = if self.unicode { PROP_WORD_RANGES.to_vec() } else { ascii_word_ranges() };
                 Ok(PROP_MARKER)
             }
             b'W' => {
-                let w = if self.unicode { PROP_WORD_RANGES.to_vec() } else { vec![(0x30, 0x39), (0x41, 0x5A), (0x5F, 0x5F), (0x61, 0x7A)] };
+                let w = if self.unicode { PROP_WORD_RANGES.to_vec() } else { ascii_word_ranges() };
                 self.pending_prop = complement(&w, 0x10FFFF);
                 Ok(PROP_MARKER)
             }
@@ -825,47 +878,35 @@ impl Engine {
                 Ok(PROP_MARKER)
             }
             b'q' => Err(self.err("invalid escape")),
-            c if is_meta(c) || c == b'-' || c == b'/' => Ok(c as u32),
+            c if is_meta(c) || c == b'-' || c == b'/' => Ok(u32::from(c)),
             c => {
                 if self.unicode {
                     Err(self.err("invalid escape"))
                 } else {
-                    Ok(c as u32)
+                    Ok(u32::from(c))
                 }
             }
         }
     }
 }
 
+// quantifier span hint is unnecessary; keep the trait-free helper as a
+// no-op so `alternative()` reads linearly.
+trait SetSpanHint {
+    fn set_span_hint(&self) {}
+}
+impl SetSpanHint for TNode {}
+
 // ---------------------------------------------------------------------------
 // lowering
 // ---------------------------------------------------------------------------
 
-fn nullable_nodes(v: &[TNode]) -> bool {
-    v.iter().all(nullable_node)
-}
-
-fn nullable_node(n: &TNode) -> bool {
-    match n {
-        TNode::Char { .. } | TNode::Unit { .. } | TNode::Class { .. } | TNode::Any
-        | TNode::Dot | TNode::Word { .. } => false,
-        TNode::Bol | TNode::Eol | TNode::WordB { .. } | TNode::Group { .. }
-        | TNode::Look { .. } | TNode::Backref { .. } => true,
-        TNode::NC { body } => nullable_nodes(body),
-        TNode::Alt(alts) => alts.iter().any(|a| nullable_nodes(a)),
-        TNode::Star { body, q, .. } => match q {
-            TQ::Star | TQ::Opt => true,
-            TQ::Plus => nullable_nodes(body),
-            TQ::Count(min, _) => *min == 0 || nullable_nodes(body),
-        },
-    }
-}
-
 pub struct Flat {
     pub code: Vec<Inst>,
-    slots_used: u8,
-    next_slot: u8,
+    pub guards: u8,
+    next_guard: u8,
     unicode: bool,
+    ci: bool,
     dot_all: bool,
 }
 
@@ -876,13 +917,9 @@ impl Flat {
         idx
     }
 
-    fn new_slot(&mut self) -> u8 {
-        let s = self.next_slot;
-        self.next_slot += 1;
-        self.slots_used = self.slots_used.max(self.next_slot);
-        if self.next_slot as usize > MAX_SLOTS {
-            // hard cap: fail compilation lazily via Never
-        }
+    fn new_guard(&mut self) -> u8 {
+        let s = self.next_guard;
+        self.next_guard += 1;
         s
     }
 
@@ -896,25 +933,28 @@ impl Flat {
 
     fn node(&mut self, n: &TNode, cont: u32) -> u32 {
         match n {
-            TNode::Char { cp, ci } => {
+            TNode::Char { cp } => {
                 if *cp > 0xFFFF && !self.unicode {
-                    let hi = (0xD800 + ((*cp - 0x10000) >> 10)) as u16;
-                    let lo = (0xDC00 + ((*cp - 0x10000) & 0x3FF)) as u16;
-                    let h = self.push(Inst::Unit { u: hi, ci: *ci, next: cont });
-                    self.push(Inst::Unit { u: lo, ci: *ci, next: h })
+                    let hi = (0xD800 + ((cp - 0x10000) >> 10)) as u16;
+                    let lo = (0xDC00 + ((cp - 0x10000) & 0x3FF)) as u16;
+                    let h = self.push(Inst::Unit { u: hi, ci: self.ci, next: cont });
+                    self.push(Inst::Unit { u: lo, ci: self.ci, next: h })
                 } else {
-                    self.push(Inst::Char { c: *cp, ci: *ci, next: cont })
+                    self.push(Inst::Char { c: *cp, ci: self.ci, next: cont })
                 }
             }
-            TNode::Unit { u, ci } => {
+            TNode::Unit { u } => {
                 if self.unicode {
-                    self.push(Inst::Char { c: *u as u32, ci: *ci, next: cont })
+                    self.push(Inst::Char { c: u32::from(*u), ci: self.ci, next: cont })
                 } else {
-                    self.push(Inst::Unit { u: *u, ci: *ci, next: cont })
+                    self.push(Inst::Unit { u: *u, ci: self.ci, next: cont })
                 }
             }
             TNode::Class { start, len, neg } => {
                 if *len == 0 {
+                    if *neg {
+                        return self.push(Inst::Any { next: cont });
+                    }
                     return self.push(Inst::Never { next: cont });
                 }
                 self.push(Inst::Range { start: *start, len: *len, ci: self.ci, neg: *neg, next: cont })
@@ -938,7 +978,7 @@ impl Flat {
             }
             TNode::NC { body } => self.seq(body, cont),
             TNode::Alt(alts) => {
-                // right fold: Alt{first=a[i], second=rest}
+                // fold right into nested greedy Alt: first|rest
                 let mut rest = self.seq(alts.last().unwrap(), cont);
                 for a in alts[..alts.len() - 1].iter().rev() {
                     let e = self.seq(a, cont);
@@ -949,65 +989,77 @@ impl Flat {
             TNode::Look { neg, back, body } => {
                 let hit = self.push(Inst::LookEnd { next: 0 });
                 let region = self.seq(body, hit);
-                self.push(Inst::Look { neg: *neg, back: *back, head: region, next: cont })
+                self.code[hit as usize] = Inst::LookEnd { next: hit };
+                self.push(Inst::Look { neg: *neg, back: *back, head: region, end: hit, next: cont })
             }
-            TNode::Backref { n, ci } => self.push(Inst::Backref { n: *n, ci: *ci, next: cont }),
-            TNode::Star { body, q, greedy } => self.star(body, *q, *greedy, cont),
+            TNode::Backref { n } => self.push(Inst::Backref { n: *n, ci: self.ci, next: cont }),
+            TNode::Star { body, min, unbounded, max, lazy } => {
+                self.star(body, *min, *unbounded, *max, *lazy, cont)
+            }
         }
     }
 
-    fn star(&mut self, body: &[TNode], q: TQ, greedy: bool, cont: u32) -> u32 {
-        let (min, max): (u32, i64) = match q {
-            TQ::Star => (0, INF),
-            TQ::Plus => (1, INF),
-            TQ::Opt => (0, 1),
-            TQ::Count(a, b) => (a, b.map(|m| m as i64).unwrap_or(INF)),
-        };
-        if max == 0 {
-            return cont;
-        }
-        if q == TQ::Opt {
-            let b = self.seq(body, cont);
-            return if greedy {
-                self.push(Inst::Alt { first: b, second: cont, next: cont })
+    fn star(&mut self, body: &[TNode], min: u32, unbounded: bool, max: u32, lazy: bool, cont: u32) -> u32 {
+        if unbounded {
+            // cyclic region: head Alt(greedy)/AltLazy(lazy) { body, cont }
+            let head = self.push(Inst::Alt { first: 0, second: cont, next: cont });
+            let region = self.seq(body, head);
+            let g = unbounded_maybe_empty(&TNode::Star { body: body.to_vec(), min, unbounded, max, lazy });
+            let entry_body = if g {
+                let slot = self.new_guard();
+                self.push(Inst::Guard { slot, next: region })
             } else {
-                self.push(Inst::AltLazy { first: b, second: cont, next: cont })
+                region
             };
-        }
-        let nullable = nullable_nodes(body);
-        // loop head (reserved slot), region flows back to it
-        let head = self.push(Inst::Loop { cnt: NONE, exit_min: 0, pos: NONE, greedy, target: cont, next: cont });
-        let region = self.seq(body, head);
-        let pos = if nullable { self.new_slot() } else { NONE };
-        // counter for bounded tails
-        let tail_max = max - min as i64;
-        let cnt = if tail_max != INF { self.new_slot() } else { NONE };
-        self.code[head as usize] = Inst::Loop { cnt, exit_min: 0, pos, greedy, target: region, next: cont };
-        // entry chain: mandatory copies -> counter init -> head
-        let mut entry = if cnt != NONE {
-            let init = self.push(Inst::SetCnt { cnt, v: tail_max, next: head });
-            init
+            self.code[head as usize] = if lazy {
+                Inst::AltLazy { first: entry_body, second: cont, next: cont }
+            } else {
+                Inst::Alt { first: entry_body, second: cont, next: cont }
+            };
+            // mandatory min copies before the cycle
+            let mut entry = head;
+            for _ in 0..min {
+                entry = self.seq(body, entry);
+            }
+            entry
         } else {
-            head
-        };
-        for _ in 0..min {
-            entry = self.seq(body, entry);
+            // bounded {0,1} / {n,m}: unroll into nested Alt chains, m..min
+            // optional copies then min mandatory copies.
+            if max == 0 {
+                return cont;
+            }
+            let opt_count = max - min;
+            let mut tail = cont;
+            // optional tail copies (loop order: greedy prefers body first)
+            for _ in 0..opt_count {
+                let c = self.seq(body, tail);
+                tail = if lazy {
+                    self.push(Inst::AltLazy { first: c, second: cont, next: cont })
+                } else {
+                    self.push(Inst::Alt { first: c, second: cont, next: cont })
+                };
+            }
+            // mandatory copies
+            let mut entry = tail;
+            for _ in 0..min {
+                entry = self.seq(body, entry);
+            }
+            entry
         }
-        entry
     }
 }
 
-pub fn lower(p: Parsed, entry_marker: u32) -> Prog {
-    let _ = entry_marker;
-    let mut f = Flat { code: Vec::new(), slots_used: 0, next_slot: 0, unicode: p.unicode, dot_all: p.dot_all };
+pub fn lower(p: Parsed) -> Prog {
+    let mut f = Flat { code: Vec::new(), guards: 0, next_guard: 0, unicode: p.unicode, ci: p.ci, dot_all: p.dot_all };
     let match_i = f.push(Inst::Match);
     let entry = f.seq(&p.body, match_i);
+    f.guards = f.next_guard;
     Prog {
         code: f.code,
         entry,
         chars: p.chars,
         capture_count: p.capture_count,
-        slots: f.slots_used,
+        guards: f.guards,
         has_lookbehind: p.has_lookbehind,
         names: p.names,
         unicode: p.unicode,

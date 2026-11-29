@@ -58,27 +58,30 @@ fn to_string(cx: &mut Context, this: JSValue, _args: &[JSValue], _f: JSObject) -
 
 // ——— Function.prototype.call / apply ———
 
-fn call(cx: &mut Context, _this: JSValue, args: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
-    let target = arg(args, 0);
-    if !target.is_object() || !cx.is_callable(target.as_object().unwrap()) {
-        return Err(JsError::type_err(format!("{} is not a function", cx.typeof_value(target))));
+/// `call`/`apply` receive the target as the *receiver* `this`
+/// (`f.call(thisArg, …)`); args[0] is the thisArg, never the callee.
+fn call_target(cx: &Context, this: JSValue) -> JsResult<JSObject> {
+    match this.as_object() {
+        Some(o) if cx.is_callable(o) => Ok(o),
+        _ => Err(JsError::type_err(format!("{} is not a function", cx.typeof_value(this)))),
     }
-    let this_arg = arg(args, 1);
-    cx.call(target, this_arg, &args[2..])
 }
 
-fn apply(cx: &mut Context, _this: JSValue, args: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
-    let target = arg(args, 0);
-    if !target.is_object() || !cx.is_callable(target.as_object().unwrap()) {
-        return Err(JsError::type_err(format!("{} is not a function", cx.typeof_value(target))));
-    }
-    let this_arg = arg(args, 1);
-    let list = arg(args, 2);
+fn call(cx: &mut Context, this: JSValue, args: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
+    let target = call_target(cx, this)?;
+    let this_arg = arg(args, 0);
+    cx.call(JSValue::Object(target), this_arg, &args[1..])
+}
+
+fn apply(cx: &mut Context, this: JSValue, args: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
+    let target = call_target(cx, this)?;
+    let this_arg = arg(args, 0);
+    let list = arg(args, 1);
     if list.is_nullish() {
-        return cx.call(target, this_arg, &[]);
+        return cx.call(JSValue::Object(target), this_arg, &[]);
     }
     let collected = collect_args(cx, list)?;
-    cx.call(target, this_arg, &collected)
+    cx.call(JSValue::Object(target), this_arg, &collected)
 }
 
 /// `apply` argument list: dense array fast path, else iteration.
@@ -228,7 +231,7 @@ mod tests {
     fn call_and_apply() {
         let mut cx = cx();
         let add = native(&mut cx, "add", |cx, _this, args, _f| {
-            let a = cx.to_number(args[0].clone())?;
+            let a = cx.to_number(args.first().cloned().unwrap_or(JSValue::from(0.0)))?;
             let b = cx.to_number(args.get(1).cloned().unwrap_or(JSValue::from(0.0)))?;
             Ok(JSValue::from(a + b))
         });
@@ -260,9 +263,8 @@ mod tests {
         let call = proto_method(&mut cx, "call");
         let o = cx.new_plain();
         assert!(ident(&cx.call(call.clone(), this_get.clone(), &[o.clone()]).unwrap(), &o));
-        // primitive this passes through untouched
-        let call2 = proto_method(&mut cx, "call");
-        assert!(same(&cx.call(call2, this_get, &[JSValue::from("T")]).unwrap(), &JSValue::from("T")));
+        // primitive thisArg passes through untouched
+        assert!(same(&cx.call(call, this_get, &[JSValue::from("T")]).unwrap(), &JSValue::from("T")));
     }
 
     #[test]
@@ -290,19 +292,39 @@ mod tests {
     }
 
     #[test]
-    fn bind_preserves_this_and_construct_prototype() {
+    fn bind_preserves_this() {
         let mut cx = cx();
         let this_get = native(&mut cx, "that", |_cx, this, _a, _f| Ok(this));
         let bind = proto_method(&mut cx, "bind");
         let recv = cx.new_plain();
-        let bound = cx.call(bind, this_get, &[recv.clone()]).unwrap();
+        let bound = cx.call(bind.clone(), this_get, &[recv.clone()]).unwrap();
         assert!(ident(&cx.call(bound.clone(), JSValue::Undefined, &[]).unwrap(), &recv));
-        // target exposes `prototype` -> bound exposes a fresh prototype with backlink
-        let bo = bound.as_object().unwrap();
+        // bound arguments accumulate across successive calls
+        let collect = native(&mut cx, "collect", |cx, _this, args, _f| Ok(cx.new_array_of(args.to_vec())));
+        let b2 = cx.call(bind.clone(), collect.clone(), &[JSValue::Null, JSValue::from("a"), JSValue::from("b")]).unwrap();
+        let o2 = cx.call(b2.clone(), b2.clone(), &[JSValue::from("c")]).unwrap();
+        let eo = cx.array_elems(o2.as_object().unwrap());
+        assert!(same(&eo[0], &JSValue::from("a")));
+        assert!(same(&eo[1], &JSValue::from("b")));
+        assert!(same(&eo[2], &JSValue::from("c")));
+    }
+
+    #[test]
+    fn bind_ctor_target_gets_fresh_prototype() {
+        let mut cx = cx();
+        let bind = proto_method(&mut cx, "bind");
+        // `Object` publishes a `prototype`, so its bound function does too
+        let ctor = cx.get(cx.global_value(), JSValue::from("Object")).unwrap();
+        let bound = cx.call(bind, ctor.clone(), &[JSValue::Null]).unwrap();
         let bproto = cx.get(bound.clone(), JSValue::from("prototype")).unwrap();
         assert!(matches!(bproto, JSValue::Object(_)));
         assert!(ident(&cx.get(bproto.clone(), JSValue::from("constructor")).unwrap(), &bound));
-        assert!(matches!(cx.heap.proto_of(bo), Some(Some(_))));
+        // a plain native function publishes no prototype
+        let f = native(&mut cx, "plain", |_cx, _this, _a, _f| Ok(JSValue::Undefined));
+        let bind2 = proto_method(&mut cx, "bind");
+        let nb = cx.call(bind2, f, &[JSValue::Null]).unwrap();
+        assert!(matches!(cx.get(nb.clone(), JSValue::from("prototype")).unwrap(), JSValue::Undefined));
+        assert!(matches!(cx.get(ctor, JSValue::from("prototype")).unwrap(), JSValue::Object(_)));
     }
 
     #[test]

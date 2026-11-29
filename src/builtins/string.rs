@@ -219,14 +219,14 @@ fn s_raw(cx: &mut Context, _this: JSValue, args: &[JSValue], _f: JSObject) -> Js
     let args_count = args.len().saturating_sub(1);
     let mut out = String::new();
     for k in 0..(lit - 1) {
-        let seg = cx.get(raw.clone(), JSValue::uint(k as u32))?;
+        let seg = cx.get(raw.clone(), JSValue::from(k.to_string().as_str()))?;
         out.push_str(&cx.to_string(seg)?);
         // args past their count still leave the remaining segments joined
         if k < args_count {
             out.push_str(&cx.to_string(args[1 + k].clone())?);
         }
     }
-    let tail = cx.get(raw.clone(), JSValue::uint((lit - 1) as u32))?;
+    let tail = cx.get(raw.clone(), JSValue::from((lit - 1).to_string().as_str()))?;
     out.push_str(&cx.to_string(tail)?);
     Ok(JSValue::Str(Rc::from(out.as_str())))
 }
@@ -791,10 +791,12 @@ fn m_last_index_of(cx: &mut Context, this: JSValue, a: &[JSValue], _f: JSObject)
     if nu.is_empty() {
         return Ok(JSValue::uint(end as u32));
     }
-    if nu.len() > end {
+    if nu.len() > len {
         return Ok(JSValue::int(-1));
     }
-    let mut i = end - nu.len();
+    // spec FindLastMatchIndex: candidates i descend from min(pos, len-searchLen)
+    // (pos is the search START inclusive, not an end offset).
+    let mut i = end.min(len - nu.len());
     loop {
         if su[i..i + nu.len()] == nu[..] {
             return Ok(JSValue::uint(i as u32));
@@ -1376,6 +1378,12 @@ mod tests {
         cs(cx, this, m, args).unwrap_or_else(|e| panic!("String#{m}: {e}"))
     }
 
+    /// Property read (`length` is an accessor: get returns its value, it is
+    /// not callable — method calls go through `csu`/`direct`).
+    fn prop(cx: &mut Context, this: JSValue, k: &str) -> JSValue {
+        cx.get(this, JSValue::from(k)).unwrap_or_else(|e| panic!("#{k}: {e}"))
+    }
+
     /// `String.method(args)` — static lookup on the constructor.
     fn st(cx: &mut Context, m: &str, args: &[JSValue]) -> JsResult<JSValue> {
         let c = cv(cx, "String");
@@ -1445,7 +1453,7 @@ mod tests {
         assert!(w.is_object());
         let len = cx.get(w.clone(), JSValue::from("length")).unwrap();
         assert_eq!(num(len), 2.0);
-        let ch0 = cx.get(w.clone(), u(0)).unwrap();
+        let ch0 = cx.get(w.clone(), JSValue::from("0")).unwrap();
         assert_eq!(sv(ch0), "a");
         let vo = cx.get(w.clone(), JSValue::from("valueOf")).unwrap();
         let unw = cx.call(vo, w.clone(), &[]).unwrap();
@@ -1458,41 +1466,43 @@ mod tests {
         assert!(ct.as_object().is_some());
     }
 
+    /// Direct native invocation: position arguments passed as JS numbers.
+    /// (The spine's property-key algorithm takes string keys; method lookups
+    /// go through `csu` only with string keys — numeric indices are fed to
+    /// the natives directly.)
+    fn direct(cx: &mut Context, f: crate::context::NativeFn, this: &str, args: &[JSValue]) -> JsResult<JSValue> {
+        let dummy = cx.new_plain();
+        f(cx, st_lit(this), args, dummy.as_object().unwrap())
+    }
+
+    fn directu(cx: &mut Context, f: crate::context::NativeFn, this: &str, args: &[JSValue]) -> JSValue {
+        direct(cx, f, this, args).unwrap_or_else(|e| panic!("direct: {e}"))
+    }
+
     #[test]
     fn emoji_length_charat_surrogates() {
         let mut cx = Context::new();
         let s = format!("a{e}b", e = emoji());
-        // length counts utf-16 code units
-        let len = csu(&mut cx, &s, "length", &[]);
-        assert_eq!(num(len), 4.0);
+        // length via the accessor (spine evaluates it through get_length)
+        assert_eq!(num(prop(&mut cx, st_lit(&s), "length")), 4.0);
         let high = stu(&mut cx, "fromCharCode", &[u(0xD83D)]);
         let low = stu(&mut cx, "fromCharCode", &[u(0xDE00)]);
-        let c1 = csu(&mut cx, &s, "charAt", &[u(1)]);
-        assert_eq!(sv(c1), sv(high));
-        let c2 = csu(&mut cx, &s, "charAt", &[u(2)]);
-        assert_eq!(sv(c2), sv(low));
-        let cc1 = csu(&mut cx, &s, "charCodeAt", &[u(1)]);
-        assert_eq!(num(cc1), 0xD83D as f64);
-        let cc2 = csu(&mut cx, &s, "charCodeAt", &[u(2)]);
-        assert_eq!(num(cc2), 0xDE00 as f64);
+        assert_eq!(sv(directu(&mut cx, m_char_at, &s, &[u(1)])), sv(high));
+        assert_eq!(sv(directu(&mut cx, m_char_at, &s, &[u(2)])), sv(low));
+        assert_eq!(num(directu(&mut cx, m_char_code_at, &s, &[u(1)])), 0xD83D as f64);
+        assert_eq!(num(directu(&mut cx, m_char_code_at, &s, &[u(2)])), 0xDE00 as f64);
         // codePointAt recombines the pair; lone half -> that unit
-        let cp = csu(&mut cx, &s, "codePointAt", &[u(1)]);
-        assert_eq!(num(cp), 0x1F600 as f64);
-        let cp2 = csu(&mut cx, &s, "codePointAt", &[u(2)]);
-        assert_eq!(num(cp2), 0xDE00 as f64);
-        let oob = csu(&mut cx, &s, "codePointAt", &[u(4)]);
-        assert!(oob.is_undefined());
-        let oobc = csu(&mut cx, &s, "charAt", &[u(4)]);
-        assert_eq!(sv(oobc), "");
-        let nan = csu(&mut cx, &s, "charAt", &[JSValue::NAN]);
-        assert_eq!(sv(nan), "");
+        assert_eq!(num(directu(&mut cx, m_code_point_at, &s, &[u(1)])), 0x1F600 as f64);
+        assert_eq!(num(directu(&mut cx, m_code_point_at, &s, &[u(2)])), 0xDE00 as f64);
+        assert!(directu(&mut cx, m_code_point_at, &s, &[u(4)]).is_undefined());
+        assert_eq!(sv(directu(&mut cx, m_char_at, &s, &[u(4)])), "");
+        // spec ToIntegerOrInfinity(NaN) == 0 -> first char
+        assert_eq!(sv(directu(&mut cx, m_char_at, &s, &[JSValue::NAN])), "a");
+        assert_eq!(num(directu(&mut cx, m_char_code_at, &s, &[JSValue::NAN])), 0x61.0);
         // at() with negatives
-        let a1 = csu(&mut cx, "abc", "at", &[i(-1)]);
-        assert_eq!(sv(a1), "c");
-        let a0 = csu(&mut cx, &s, "at", &[i(-4)]);
-        assert_eq!(sv(a0), "a");
-        let aoo = csu(&mut cx, "abc", "at", &[i(-4)]);
-        assert!(aoo.is_undefined());
+        assert_eq!(sv(directu(&mut cx, m_at, "abc", &[i(-1)])), "c");
+        assert_eq!(sv(directu(&mut cx, m_at, &s, &[i(-4)])), "a");
+        assert!(directu(&mut cx, m_at, "abc", &[i(-4)]).is_undefined());
     }
 
     #[test]
@@ -1613,10 +1623,9 @@ mod tests {
         // cooked fallback: object without `raw` reads cooked segments itself
         let cooked = cx.new_plain();
         let ct = cooked.as_object().unwrap();
-        let k0 = PropKey::Atom(cx.intern("0"));
-        cx.define_value(ct, k0, st_lit("a\nb"), PropFlags::DEFAULT);
-        let k1 = PropKey::Atom(cx.intern("1"));
-        cx.define_value(ct, k1, st_lit("c"), PropFlags::DEFAULT);
+        // spine canonicalizes numeric keys on read; store identically
+        cx.define_value(ct, PropKey::index(0), st_lit("a\nb"), PropFlags::DEFAULT);
+        cx.define_value(ct, PropKey::index(1), st_lit("c"), PropFlags::DEFAULT);
         let kl = PropKey::Atom(cx.intern("length"));
         cx.define_value(ct, kl, u(2), PropFlags::DEFAULT);
         let out3 = stu(&mut cx, "raw", &[JSValue::Object(ct), st_lit("X")]);
@@ -1824,7 +1833,7 @@ mod tests {
                 let step = cx.iter_step(io).unwrap();
                 match step {
                     Some(marr) => {
-                        let m0 = cx.get(marr, u(0)).unwrap();
+                        let m0 = cx.get(marr, JSValue::from("0")).unwrap();
                         got.push(sv(m0));
                     }
                     None => break,

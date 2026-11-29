@@ -646,3 +646,696 @@ fn push_escaped(out: &mut String, s: &str) {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn key(cx: &mut Context, s: &str) -> JSValue {
+        JSValue::from(s)
+    }
+
+    /// Call a JSON static method: `JSON.parse` / `JSON.stringify`.
+    fn call(cx: &mut Context, name: &str, args: &[JSValue]) -> JsResult<JSValue> {
+        let json = cx.get(cx.global_value(), JSValue::from("JSON"))?;
+        cx.call(json, json.clone(), args)
+    }
+
+    fn parse(cx: &mut Context, s: &str) -> JSValue {
+        call(cx, "parse", &[JSValue::from(s)]).unwrap()
+    }
+
+    fn stringify(cx: &mut Context, v: JSValue) -> Option<String> {
+        match call(cx, "stringify", &[v]) {
+            Ok(JSValue::Str(s)) => Some(s.to_string()),
+            Ok(JSValue::Undefined) => None,
+            Ok(other) => panic!("stringify gave {other:?}"),
+            Err(e) => panic!("stringify threw {e}"),
+        }
+    }
+
+    fn str_of(v: JSValue) -> String {
+        v.as_str().unwrap().to_string()
+    }
+
+    fn num_of(v: JSValue) -> f64 {
+        match v {
+            JSValue::Number(n) => n,
+            other => panic!("expected number, got {other:?}"),
+        }
+    }
+
+    fn is_syntax(r: JsResult<JSValue>) -> bool {
+        match r {
+            Err(JsError::Syntax(_, _)) => true,
+            Err(e) => panic!("expected SyntaxError, got {e:?}"),
+            Ok(v) => panic!("expected throw, got {v:?}"),
+        }
+    }
+
+    fn add(cx: &mut Context, o: JSObject, k: &str, v: JSValue) {
+        let kk = PropKey::Atom(cx.intern(k));
+        cx.define_value(o, kk, v, PropFlags::DEFAULT);
+    }
+
+    fn keys(cx: &mut Context, o: JSObject) -> Vec<String> {
+        cx.own_keys(o).iter().filter_map(|k| k.as_str().map(str::to_string)).collect()
+    }
+
+    // ——— parse: values ———
+
+    #[test]
+    fn parse_int() {
+        assert_eq!(num_of(parse(&mut Context::new(), "42")), 42.0);
+    }
+
+    #[test]
+    fn parse_negative_zero_keeps_sign() {
+        let n = num_of(parse(&mut Context::new(), "-0"));
+        assert_eq!(n, 0.0);
+        assert!(n.is_sign_negative());
+    }
+
+    #[test]
+    fn parse_float_and_exponent() {
+        let mut cx = Context::new();
+        assert_eq!(num_of(parse(&mut cx, "-3.25")), -3.25);
+        assert_eq!(num_of(parse(&mut cx, "1.5e3")), 1500.0);
+        assert_eq!(num_of(parse(&mut cx, "2E-2")), 0.02);
+        assert_eq!(num_of(parse(&mut cx, "0.0")), 0.0);
+    }
+
+    #[test]
+    fn parse_literals() {
+        let mut cx = Context::new();
+        assert!(matches!(parse(&mut cx, "true"), JSValue::Bool(true)));
+        assert!(matches!(parse(&mut cx, "false"), JSValue::Bool(false)));
+        assert!(matches!(parse(&mut cx, "null"), JSValue::Null));
+    }
+
+    #[test]
+    fn parse_string_escapes() {
+        let mut cx = Context::new();
+        let v = parse(&mut cx, r#""\"\\\n\t\r\b\f\/""#);
+        assert_eq!(str_of(v), "\"\\\n\t\r\u{0008}\u{000C}/");
+    }
+
+    #[test]
+    fn parse_unicode_escape() {
+        let mut cx = Context::new();
+        assert_eq!(str_of(parse(&mut cx, r#""A\u00e9\u2713""#)), "A\u{00e9}\u{2713}");
+    }
+
+    #[test]
+    fn parse_surrogate_pair_combines() {
+        let mut cx = Context::new();
+        assert_eq!(str_of(parse(&mut cx, r#""😀""#)), "\u{1F600}");
+    }
+
+    #[test]
+    fn parse_lone_surrogate_becomes_replacement() {
+        let mut cx = Context::new();
+        assert_eq!(str_of(parse(&mut cx, r#""\ud800""#)), "\u{FFFD}");
+    }
+
+    #[test]
+    fn parse_empty_containers() {
+        let mut cx = Context::new();
+        let o = parse(&mut cx, "{}");
+        assert_eq!(keys(&mut cx, o.as_object().unwrap()), Vec::<String>::new());
+        let a = parse(&mut cx, "[]");
+        assert_eq!(cx.array_len(a.as_object().unwrap()), 0);
+    }
+
+    #[test]
+    fn parse_preserves_key_order() {
+        let mut cx = Context::new();
+        let v = parse(&mut cx, r#"{"b":1,"a":2,"c":3}"#);
+        assert_eq!(keys(&mut cx, v.as_object().unwrap()), ["b", "a", "c"]);
+    }
+
+    #[test]
+    fn parse_duplicate_keys_last_wins() {
+        let mut cx = Context::new();
+        let v = parse(&mut cx, r#"{"k":1,"k":2,"k":3}"#);
+        let o = v.as_object().unwrap();
+        assert_eq!(num_of(cx.get(v.clone(), key(&mut cx, "k")).unwrap()), 3.0);
+        assert_eq!(keys(&mut cx, o), ["k"]);
+    }
+
+    #[test]
+    fn parse_array_mixed_types() {
+        let mut cx = Context::new();
+        let a = parse(&mut cx, r#"[1,"two",true,null,{},[]]"#);
+        let o = a.as_object().unwrap();
+        assert_eq!(cx.array_len(o), 6);
+        assert!(matches!(cx.array_elems(o)[4], JSValue::Object(_)));
+        assert_eq!(num_of(cx.array_elems(o)[0]), 1.0);
+    }
+
+    #[test]
+    fn parse_nested_roundtrip() {
+        let mut cx = Context::new();
+        let src = r#"{"x":1,"y":true,"z":null,"a":[1,2,3],"s":"str"}"#;
+        let v = parse(&mut cx, src);
+        assert_eq!(stringify(&mut cx, v).unwrap(), src);
+    }
+
+    #[test]
+    fn parse_tolerates_full_js_whitespace() {
+        let mut cx = Context::new();
+        let src = "\u{0009}{\u{000b}\"a\"\u{000c}:\u{feff}1\u{00a0}\u{2028}\u{3000}}\u{205f}";
+        let v = parse(&mut cx, src);
+        assert_eq!(num_of(cx.get(v, key(&mut cx, "a")).unwrap()), 1.0);
+    }
+
+    #[test]
+    fn parse_leading_and_trailing_whitespace() {
+        let mut cx = Context::new();
+        assert!(matches!(parse(&mut cx, "  \n\t{ \"a\" : [ ] } \r\n "), JSValue::Object(_)));
+    }
+
+    #[test]
+    fn parse_deeply_nested_arrays() {
+        let mut cx = Context::new();
+        let n = 200usize;
+        let src = format!("{}1{}", "[".repeat(n), "]".repeat(n));
+        let mut cur = parse(&mut cx, &src);
+        for _ in 0..n {
+            let o = cur.as_object().unwrap();
+            cur = cx.array_elems(o)[0].clone();
+        }
+        assert_eq!(num_of(cur), 1.0);
+    }
+
+    // ——— parse: SyntaxError ———
+
+    #[test]
+    fn parse_err_empty_input() {
+        assert!(is_syntax(call(&mut Context::new(), "parse", &[JSValue::from("")])));
+    }
+
+    #[test]
+    fn parse_err_trailing_comma_object() {
+        assert!(is_syntax(call(&mut Context::new(), "parse", &[JSValue::from(r#"{"a":1,}"#)])));
+    }
+
+    #[test]
+    fn parse_err_trailing_comma_array() {
+        assert!(is_syntax(call(&mut Context::new(), "parse", &[JSValue::from("[1,2,]")])));
+    }
+
+    #[test]
+    fn parse_err_leading_zero() {
+        assert!(is_syntax(call(&mut Context::new(), "parse", &[JSValue::from("01")])));
+    }
+
+    #[test]
+    fn parse_err_plus_prefixed_number() {
+        assert!(is_syntax(call(&mut Context::new(), "parse", &[JSValue::from("+1")])));
+    }
+
+    #[test]
+    fn parse_err_bare_minus() {
+        assert!(is_syntax(call(&mut Context::new(), "parse", &[JSValue::from("-")])));
+    }
+
+    #[test]
+    fn parse_err_dangling_fraction_and_exponent() {
+        let mut cx = Context::new();
+        assert!(is_syntax(call(&mut cx, "parse", &[JSValue::from("1.")])));
+        assert!(is_syntax(call(&mut cx, "parse", &[JSValue::from("1e")])));
+        assert!(is_syntax(call(&mut cx, "parse", &[JSValue::from("1e+")])));
+    }
+
+    #[test]
+    fn parse_err_unterminated_string() {
+        assert!(is_syntax(call(&mut Context::new(), "parse", &[JSValue::from("\"abc")])));
+    }
+
+    #[test]
+    fn parse_err_control_char_in_string() {
+        assert!(is_syntax(call(&mut Context::new(), "parse", &[JSValue::from("\"a\u{0001}b\"")])));
+    }
+
+    #[test]
+    fn parse_err_bad_escape() {
+        let mut cx = Context::new();
+        assert!(is_syntax(call(&mut cx, "parse", &[JSValue::from(r#""\q""#)])));
+        assert!(is_syntax(call(&mut cx, "parse", &[JSValue::from(r#""\uZZZZ""#)])));
+        assert!(is_syntax(call(&mut cx, "parse", &[JSValue::from(r#""unterminated\"#)])));
+    }
+
+    #[test]
+    fn parse_err_truncated_literals() {
+        let mut cx = Context::new();
+        assert!(is_syntax(call(&mut cx, "parse", &[JSValue::from("tru")])));
+        assert!(is_syntax(call(&mut cx, "parse", &[JSValue::from("nul")])));
+        assert!(is_syntax(call(&mut cx, "parse", &[JSValue::from("falsx")])));
+    }
+
+    #[test]
+    fn parse_err_trailing_content() {
+        let mut cx = Context::new();
+        assert!(is_syntax(call(&mut cx, "parse", &[JSValue::from("{} x")])));
+        assert!(is_syntax(call(&mut cx, "parse", &[JSValue::from("[1] [2]")])));
+    }
+
+    #[test]
+    fn parse_err_single_quotes_and_comments() {
+        let mut cx = Context::new();
+        assert!(is_syntax(call(&mut cx, "parse", &[JSValue::from("'a'")])));
+        assert!(is_syntax(call(&mut cx, "parse", &[JSValue::from("/* c */ {}")])));
+        assert!(is_syntax(call(&mut cx, "parse", &[JSValue::from("{a:1}")])));
+    }
+
+    #[test]
+    fn parse_err_message_carries_offset() {
+        let mut cx = Context::new();
+        match call(&mut cx, "parse", &[JSValue::from("123\n45x")]) {
+            Err(JsError::Syntax(m, _)) => {
+                assert!(m.contains("in JSON at position"), "{m}");
+                assert!(m.contains("line 2"), "{m}");
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn parse_non_string_arg_is_coerced() {
+        let mut cx = Context::new();
+        assert_eq!(num_of(call(&mut cx, "parse", &[JSValue::number(12)]).unwrap()), 12.0);
+    }
+
+    // ——— parse: reviver ———
+
+    #[test]
+    fn reviver_rewrites_values() {
+        let mut cx = Context::new();
+        fn rev(_cx: &mut Context, _t: JSValue, args: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
+            match args.get(1) {
+                Some(JSValue::Number(n)) => Ok(JSValue::number(n * 2.0)),
+                other => Ok(other.cloned().unwrap_or(JSValue::Undefined)),
+            }
+        }
+        let r = cx.new_native_fn("rev", 2, rev, JSValue::Undefined);
+        let v = call(&mut cx, "parse", &[JSValue::from(r#"{"a":1,"b":[2,3]}"#), r]).unwrap();
+        assert_eq!(num_of(cx.get(v.clone(), key(&mut cx, "a")).unwrap()), 2.0);
+        let arr = cx.get(v, key(&mut cx, "b")).unwrap();
+        assert_eq!(num_of(cx.array_elems(arr.as_object().unwrap())[1]), 4.0);
+    }
+
+    #[test]
+    fn reviver_undefined_deletes_property() {
+        let mut cx = Context::new();
+        fn rev(_cx: &mut Context, _t: JSValue, args: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
+            if matches!(args.first(), Some(JSValue::Str(s)) if s.as_ref() == "b") {
+                return Ok(JSValue::Undefined);
+            }
+            Ok(args.get(1).cloned().unwrap_or(JSValue::Undefined))
+        }
+        let r = cx.new_native_fn("rev", 2, rev, JSValue::Undefined);
+        let v = call(&mut cx, "parse", &[JSValue::from(r#"{"a":1,"b":2,"c":3}"#), r]).unwrap();
+        assert_eq!(keys(&mut cx, v.as_object().unwrap()), ["a", "c"]);
+    }
+
+    #[test]
+    fn reviver_runs_bottom_up() {
+        let mut cx = Context::new();
+        // the inner array is revived before the outer object sees it
+        fn rev(_cx: &mut Context, _t: JSValue, args: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
+            if let Some(JSValue::Object(o)) = args.get(1) {
+                if _cx.array_len(*o) == 2 {
+                    return Ok(JSValue::from("paired"));
+                }
+            }
+            Ok(args.get(1).cloned().unwrap_or(JSValue::Undefined))
+        }
+        let r = cx.new_native_fn("rev", 2, rev, JSValue::Undefined);
+        let v = call(&mut cx, "parse", &[JSValue::from(r#"{"a":[1,2],"b":7}"#), r]).unwrap();
+        assert_eq!(str_of(cx.get(v, key(&mut cx, "a")).unwrap()), "paired");
+    }
+
+    // ——— stringify: primitives ———
+
+    #[test]
+    fn stringify_primitives() {
+        let mut cx = Context::new();
+        assert_eq!(stringify(&mut cx, JSValue::number(1)).unwrap(), "1");
+        assert_eq!(stringify(&mut cx, JSValue::number(1.5)).unwrap(), "1.5");
+        assert_eq!(stringify(&mut cx, JSValue::TRUE).unwrap(), "true");
+        assert_eq!(stringify(&mut cx, JSValue::FALSE).unwrap(), "false");
+        assert_eq!(stringify(&mut cx, JSValue::NULL).unwrap(), "null");
+        assert_eq!(stringify(&mut cx, JSValue::from("hi")).unwrap(), "\"hi\"");
+    }
+
+    #[test]
+    fn stringify_minus_zero_and_nonfinite() {
+        let mut cx = Context::new();
+        assert_eq!(stringify(&mut cx, JSValue::number(-0.0)).unwrap(), "0");
+        assert_eq!(stringify(&mut cx, JSValue::number(f64::NAN)).unwrap(), "null");
+        assert_eq!(stringify(&mut cx, JSValue::number(f64::INFINITY)).unwrap(), "null");
+        assert_eq!(stringify(&mut cx, JSValue::number(f64::NEG_INFINITY)).unwrap(), "null");
+    }
+
+    #[test]
+    fn stringify_top_level_undefined_symbol_function() {
+        let mut cx = Context::new();
+        assert_eq!(stringify(&mut cx, JSValue::Undefined), None);
+        let s = cx.new_symbol(Some("x"));
+        assert_eq!(stringify(&mut cx, s), None);
+        fn noop(_cx: &mut Context, _t: JSValue, _a: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
+            Ok(JSValue::Undefined)
+        }
+        let f = cx.new_native_fn("f", 0, noop, JSValue::Undefined);
+        assert_eq!(stringify(&mut cx, f), None);
+    }
+
+    // ——— stringify: elision ———
+
+    #[test]
+    fn stringify_skips_undefined_and_function_in_object() {
+        let mut cx = Context::new();
+        let o = cx.new_plain().as_object().unwrap();
+        add(&mut cx, o, "a", JSValue::number(1));
+        add(&mut cx, o, "b", JSValue::Undefined);
+        fn noop(_cx: &mut Context, _t: JSValue, _a: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
+            Ok(JSValue::Undefined)
+        }
+        let f = cx.new_native_fn("f", 0, noop, JSValue::Undefined);
+        add(&mut cx, o, "fn", f);
+        add(&mut cx, o, "c", JSValue::number(2));
+        assert_eq!(stringify(&mut cx, JSValue::Object(o)).unwrap(), r#"{"a":1,"c":2}"#);
+    }
+
+    #[test]
+    fn stringify_skips_symbol_keys_and_symbol_values() {
+        let mut cx = Context::new();
+        let o = cx.new_plain().as_object().unwrap();
+        add(&mut cx, o, "a", JSValue::number(1));
+        let sym = cx.new_symbol(Some("z"));
+        let sp = PropKey::Symbol(sym.as_symbol().unwrap());
+        cx.define_value(o, sp, JSValue::TRUE, PropFlags::DEFAULT);
+        assert_eq!(stringify(&mut cx, JSValue::Object(o)).unwrap(), r#"{"a":1}"#);
+        // a symbol *value* under a string key is elided too
+        let o2 = cx.new_plain().as_object().unwrap();
+        add(&mut cx, o2, "s", sym);
+        assert_eq!(stringify(&mut cx, JSValue::Object(o2)).unwrap(), "{}");
+    }
+
+    #[test]
+    fn stringify_null_in_array_for_elided_values() {
+        let mut cx = Context::new();
+        fn noop(_cx: &mut Context, _t: JSValue, _a: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
+            Ok(JSValue::Undefined)
+        }
+        let f = cx.new_native_fn("f", 0, noop, JSValue::Undefined);
+        let a = cx.new_array_of(vec![
+            JSValue::number(1),
+            JSValue::Undefined,
+            f,
+            cx.new_symbol(Some("s")),
+            JSValue::number(2),
+        ]);
+        assert_eq!(stringify(&mut cx, a).unwrap(), "[1,null,null,null,2]");
+    }
+
+    #[test]
+    fn stringify_skips_non_enumerable() {
+        let mut cx = Context::new();
+        let o = cx.new_plain().as_object().unwrap();
+        add(&mut cx, o, "shown", JSValue::number(1));
+        let hid = PropKey::Atom(cx.intern("hidden"));
+        cx.define_value(o, hid, JSValue::number(2), PropFlags { writable: true, enumerable: false, configurable: true });
+        assert_eq!(stringify(&mut cx, JSValue::Object(o)).unwrap(), r#"{"shown":1}"#);
+    }
+
+    // ——— stringify: toJSON ———
+
+    #[test]
+    fn stringify_to_json_hook() {
+        let mut cx = Context::new();
+        fn hook(_cx: &mut Context, _t: JSValue, _a: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
+            Ok(JSValue::from("hooked"))
+        }
+        let o = cx.new_plain().as_object().unwrap();
+        let tj = cx.new_native_fn("toJSON", 1, hook, JSValue::Undefined);
+        add(&mut cx, o, "toJSON", tj);
+        add(&mut cx, o, "x", JSValue::number(9));
+        assert_eq!(stringify(&mut cx, JSValue::Object(o)).unwrap(), "\"hooked\"");
+    }
+
+    #[test]
+    fn stringify_to_json_receives_key() {
+        let mut cx = Context::new();
+        fn echo(_cx: &mut Context, _t: JSValue, args: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
+            Ok(args.first().cloned().unwrap_or(JSValue::Undefined))
+        }
+        let inner = cx.new_plain().as_object().unwrap();
+        let tj = cx.new_native_fn("toJSON", 1, echo, JSValue::Undefined);
+        add(&mut cx, inner, "toJSON", tj);
+        let outer = cx.new_plain().as_object().unwrap();
+        add(&mut cx, outer, "k", JSValue::Object(inner));
+        assert_eq!(stringify(&mut cx, JSValue::Object(outer)).unwrap(), "{\"k\":\"k\"}");
+    }
+
+    // ——— stringify: cycles ———
+
+    #[test]
+    fn stringify_cycle_typeerror() {
+        let mut cx = Context::new();
+        let o = cx.new_plain().as_object().unwrap();
+        add(&mut cx, o, "self", JSValue::Object(o));
+        match call(&mut cx, "stringify", &[JSValue::Object(o)]) {
+            Err(JsError::Throw(t)) => {
+                let msg = cx.to_string(t.0).unwrap();
+                assert!(msg.contains("circular"), "{msg}");
+            }
+            Err(JsError::Type(m)) => assert!(m.contains("circular"), "{m}"),
+            other => panic!("expected TypeError, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn stringify_cycle_through_array() {
+        let mut cx = Context::new();
+        let a = cx.new_array_of(vec![]);
+        let arr = cx.new_array_of(vec![a.clone()]);
+        cx.set(a.clone(), JSValue::from("0"), arr, false).unwrap();
+        assert!(matches!(
+            call(&mut cx, "stringify", &[a]),
+            Err(JsError::Throw(_)) | Err(JsError::Type(_))
+        ));
+    }
+
+    #[test]
+    fn stringify_shared_subtree_is_not_a_cycle() {
+        let mut cx = Context::new();
+        let shared = cx.new_plain().as_object().unwrap();
+        add(&mut cx, shared, "v", JSValue::number(1));
+        let o = cx.new_plain().as_object().unwrap();
+        add(&mut cx, o, "a", JSValue::Object(shared));
+        add(&mut cx, o, "b", JSValue::Object(shared));
+        assert_eq!(stringify(&mut cx, JSValue::Object(o)).unwrap(), r#"{"a":{"v":1},"b":{"v":1}}"#);
+    }
+
+    // ——— stringify: space / indent ———
+
+    fn sp(cx: &mut Context, v: JSValue, space: JSValue) -> String {
+        str_of(call(cx, "stringify", &[v, JSValue::Undefined, space]).unwrap())
+    }
+
+    #[test]
+    fn stringify_indent_two() {
+        let mut cx = Context::new();
+        let o = parse(&mut cx, r#"{"a":1,"b":{"c":2}}"#);
+        assert_eq!(sp(&mut cx, o, JSValue::number(2)), "{\n  \"a\": 1,\n  \"b\": {\n    \"c\": 2\n  }\n}");
+    }
+
+    #[test]
+    fn stringify_indent_one_corpus_case() {
+        // upstream quickjs test_builtin.js test_json
+        let mut cx = Context::new();
+        let v = parse(&mut cx, "[[{\"x\":1,\"y\":{},\"z\":[]},2,3]]");
+        assert_eq!(
+            sp(&mut cx, v, JSValue::number(1)),
+            "[\n [\n  {\n   \"x\": 1,\n   \"y\": {},\n   \"z\": []\n  },\n  2,\n  3\n ]\n]"
+        );
+    }
+
+    #[test]
+    fn stringify_indent_string_gap() {
+        let mut cx = Context::new();
+        let o = parse(&mut cx, r#"{"x":1}"#);
+        assert_eq!(sp(&mut cx, o, JSValue::from("\t")), "{\n\t\"x\": 1\n}");
+    }
+
+    #[test]
+    fn stringify_space_clamped_to_ten() {
+        let mut cx = Context::new();
+        let o = parse(&mut cx, r#"{"x":1}"#);
+        assert_eq!(sp(&mut cx, o, JSValue::number(100)), format!("{{\n{}\"x\": 1\n}}", " ".repeat(10)));
+        assert_eq!(sp(&mut cx, o, JSValue::from("x".repeat(50))), format!("{{\n{}\"x\": 1\n}}", "x".repeat(10)));
+    }
+
+    #[test]
+    fn stringify_space_zero_and_negative_and_nan() {
+        let mut cx = Context::new();
+        let o = parse(&mut cx, r#"{"x":1}"#);
+        assert_eq!(sp(&mut cx, o.clone(), JSValue::number(0)), "{\"x\":1}");
+        assert_eq!(sp(&mut cx, o.clone(), JSValue::number(-5)), "{\"x\":1}");
+        assert_eq!(sp(&mut cx, o.clone(), JSValue::NAN), "{\"x\":1}");
+        assert_eq!(sp(&mut cx, o, JSValue::from("")), "{\"x\":1}");
+    }
+
+    #[test]
+    fn stringify_space_fractional_truncates() {
+        let mut cx = Context::new();
+        let o = parse(&mut cx, r#"{"x":1}"#);
+        assert_eq!(sp(&mut cx, o, JSValue::number(2.9)), "{\n  \"x\": 1\n}");
+    }
+
+    #[test]
+    fn stringify_empty_containers_stay_compact() {
+        let mut cx = Context::new();
+        let o = parse(&mut cx, "{\"a\":{},\"b\":[]}");
+        assert_eq!(sp(&mut cx, o, JSValue::number(2)), "{\n  \"a\": {},\n  \"b\": []\n}");
+    }
+
+    #[test]
+    fn stringify_nested_array_indent() {
+        let mut cx = Context::new();
+        let v = parse(&mut cx, r#"[{"a":1}]"#);
+        assert_eq!(sp(&mut cx, v, JSValue::number(1)), "[\n {\n  \"a\": 1\n }\n]");
+    }
+
+    // ——— stringify: replacer ———
+
+    #[test]
+    fn replacer_function_filters_and_rewrites() {
+        let mut cx = Context::new();
+        fn rep(_cx: &mut Context, _t: JSValue, args: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
+            // drop "b", double every number
+            if matches!(args.first(), Some(JSValue::Str(s)) if s.as_ref() == "b") {
+                return Ok(JSValue::Undefined);
+            }
+            match args.get(1) {
+                Some(JSValue::Number(n)) => Ok(JSValue::number(n * 2.0)),
+                other => Ok(other.cloned().unwrap_or(JSValue::Undefined)),
+            }
+        }
+        let r = cx.new_native_fn("rep", 2, rep, JSValue::Undefined);
+        let o = parse(&mut cx, r#"{"a":1,"b":2,"c":3}"#);
+        let out = call(&mut cx, "stringify", &[o, r, JSValue::Undefined]).unwrap();
+        assert_eq!(str_of(out), r#"{"a":2,"c":6}"#);
+    }
+
+    #[test]
+    fn replacer_array_selects_and_orders_keys() {
+        let mut cx = Context::new();
+        let arr = cx.new_array_of(vec![JSValue::from("c"), JSValue::from("a")]);
+        let o = parse(&mut cx, r#"{"a":1,"b":2,"c":3}"#);
+        let out = call(&mut cx, "stringify", &[o, arr, JSValue::Undefined]).unwrap();
+        assert_eq!(str_of(out), r#"{"c":3,"a":1}"#);
+    }
+
+    #[test]
+    fn replacer_array_dedups_and_coerces() {
+        let mut cx = Context::new();
+        let arr = cx.new_array_of(vec![JSValue::from("a"), JSValue::from("a"), JSValue::number(0)]);
+        let o = cx.new_plain().as_object().unwrap();
+        add(&mut cx, o, "a", JSValue::number(1));
+        add(&mut cx, o, "0", JSValue::from("zero"));
+        add(&mut cx, o, "skip", JSValue::number(9));
+        let out = call(&mut cx, "stringify", &[JSValue::Object(o), arr, JSValue::Undefined]).unwrap();
+        assert_eq!(str_of(out), r#"{"a":1,"0":"zero"}"#);
+    }
+
+    #[test]
+    fn replacer_array_applies_nested() {
+        let mut cx = Context::new();
+        let arr = cx.new_array_of(vec![JSValue::from("a"), JSValue::from("c")]);
+        let v = parse(&mut cx, r#"{"a":1,"b":2,"n":{"a":3,"b":4}}"#);
+        let out = call(&mut cx, "stringify", &[v, arr, JSValue::Undefined]).unwrap();
+        assert_eq!(str_of(out), r#"{"a":1,"n":{"a":3}}"#);
+    }
+
+    // ——— stringify: escaping ———
+
+    #[test]
+    fn stringify_escapes_quote_and_backslash() {
+        let mut cx = Context::new();
+        assert_eq!(stringify(&mut cx, JSValue::from("a\"b\\c")).unwrap(), "\"a\\\"b\\\\c\"");
+    }
+
+    #[test]
+    fn stringify_escapes_control_chars() {
+        let mut cx = Context::new();
+        assert_eq!(stringify(&mut cx, JSValue::from("a\tb\u{0000}c")).unwrap(), "\"a\\tb\\u0000c\"");
+        assert_eq!(stringify(&mut cx, JSValue::from("\u{001f}")).unwrap(), "\"\\u001f\"");
+    }
+
+    #[test]
+    fn stringify_leaves_line_separators_raw() {
+        let mut cx = Context::new();
+        assert_eq!(stringify(&mut cx, JSValue::from("a\u{2028}b\u{2029}c")).unwrap(), "\"a\u{2028}b\u{2029}c\"");
+    }
+
+    #[test]
+    fn stringify_escapes_key_strings() {
+        let mut cx = Context::new();
+        let o = cx.new_plain().as_object().unwrap();
+        add(&mut cx, o, "a\nb", JSValue::number(1));
+        assert_eq!(stringify(&mut cx, JSValue::Object(o)).unwrap(), "{\"a\\nb\":1}");
+    }
+
+    #[test]
+    fn stringify_utf8_passthrough() {
+        let mut cx = Context::new();
+        assert_eq!(stringify(&mut cx, JSValue::from("héllo ✓")).unwrap(), "\"héllo ✓\"");
+    }
+
+    // ——— stringify: wrappers + plumbing ———
+
+    #[test]
+    fn stringify_primitive_wrapper_unwraps() {
+        let mut cx = Context::new();
+        let n = cx.heap.alloc(ObjectData::Wrapper {
+            shape: Shape::new(ObjKind::Number, Atom::from("Number")),
+            proto: Some(cx.realm().number_proto),
+            props: PropMap::new(),
+            prim: JSValue::number(7.5),
+        });
+        assert_eq!(stringify(&mut cx, JSValue::Object(n)).unwrap(), "7.5");
+    }
+
+    #[test]
+    fn stringify_number_object_via_valueof() {
+        let mut cx = Context::new();
+        let s = cx.heap.alloc(ObjectData::Wrapper {
+            shape: Shape::new(ObjKind::String, Atom::from("String")),
+            proto: Some(cx.realm().string_proto),
+            props: PropMap::new(),
+            prim: JSValue::from("wrapped"),
+        });
+        assert_eq!(stringify(&mut cx, JSValue::Object(s)).unwrap(), "\"wrapped\"");
+    }
+
+    #[test]
+    fn json_namespace_shape() {
+        let mut cx = Context::new();
+        let json = cx.get(cx.global_value(), JSValue::from("JSON")).unwrap();
+        let o = json.as_object().unwrap();
+        let tag = cx.get(json, cx.realm().wks.to_string_tag.clone()).unwrap();
+        assert_eq!(str_of(tag), "JSON");
+        // parse/stringify are callable functions with spec lengths
+        let p = cx.get(json, JSValue::from("parse")).unwrap();
+        let po = p.as_object().unwrap();
+        assert!(cx.is_ctor(po) == false);
+        let len = cx.get(p, JSValue::from("length")).unwrap();
+        assert_eq!(num_of(len), 2.0);
+        let sf = cx.get(json, JSValue::from("stringify")).unwrap();
+        assert_eq!(num_of(cx.get(sf, JSValue::from("length")).unwrap()), 3.0);
+        assert!(matches!(cx.call(p, json, &[JSValue::from("1")]).unwrap(), JSValue::Number(_)));
+    }
+}

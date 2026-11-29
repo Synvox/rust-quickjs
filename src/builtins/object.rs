@@ -81,10 +81,10 @@ fn make_ctor(cx: &mut Context, realm: &Realm) -> JSValue {
     JSValue::Object(f)
 }
 
-/// `Object(v)`: identity for objects, fresh object for `undefined`, else ToObject.
+/// `Object(v)`: identity for objects, fresh object for `undefined`/`null`, else ToObject.
 fn object_call(cx: &mut Context, _this: JSValue, args: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
     match args.first() {
-        None | Some(JSValue::Undefined) => Ok(cx.new_plain()),
+        None | Some(JSValue::Undefined) | Some(JSValue::Null) => Ok(cx.new_plain()),
         Some(v @ JSValue::Object(_)) => Ok(v.clone()),
         Some(v) => Ok(JSValue::Object(cx.to_object(v.clone())?)),
     }
@@ -578,7 +578,7 @@ fn values(cx: &mut Context, _this: JSValue, args: &[JSValue], _f: JSObject) -> J
     let ks = own_key_values(cx, o, true);
     let mut out = Vec::with_capacity(ks.len());
     for k in ks {
-        out.push(cx.get(JSValue::Object(o), k)?);
+        out.push(own_value(cx, o, &k)?);
     }
     Ok(cx.new_array_of(out))
 }
@@ -588,7 +588,7 @@ fn entries(cx: &mut Context, _this: JSValue, args: &[JSValue], _f: JSObject) -> 
     let ks = own_key_values(cx, o, true);
     let mut out = Vec::with_capacity(ks.len());
     for k in ks {
-        let v = cx.get(JSValue::Object(o), k.clone())?;
+        let v = own_value(cx, o, &k)?;
         out.push(cx.new_array_of(vec![k, v]));
     }
     Ok(cx.new_array_of(out))
@@ -811,16 +811,34 @@ fn assign(cx: &mut Context, _this: JSValue, args: &[JSValue], _f: JSObject) -> J
         if src.is_nullish() {
             continue;
         }
-        if !src.is_object() {
-            continue;
-        }
-        let so = src.as_object().unwrap();
+        // spec: ToObject, so primitive sources contribute their own
+        // enumerable keys ("ab" → indices 0/1)
+        let so = cx.to_object(src.clone())?;
         for k in own_key_values(cx, so, true) {
-            let v = cx.get(JSValue::Object(so), k.clone())?;
+            let v = own_value(cx, so, &k)?;
             cx.set(JSValue::Object(to), k, v, true)?;
         }
     }
     Ok(JSValue::Object(to))
+}
+
+/// Own value read that also covers the exotic index space of string wrappers,
+/// whose characters live outside `props` (spine `get` misses them there).
+fn own_value(cx: &mut Context, o: JSObject, k: &JSValue) -> JsResult<JSValue> {
+    if let JSValue::Str(s) = k {
+        if let Some(i) = canonical_index(s) {
+            match cx.heap.get(o) {
+                Some(ObjectData::Wrapper { prim: JSValue::Str(p), .. }) => {
+                    if let Some(c) = crate::context::utf16_char_at(p, i as usize) {
+                        return Ok(JSValue::from(Rc::<str>::from(c.to_string().as_str())));
+                    }
+                }
+                Some(ObjectData::Array { data, .. }) => return Ok(data.elems.get(i as usize).cloned().unwrap_or(JSValue::Undefined)),
+                _ => {}
+            }
+        }
+    }
+    cx.get(JSValue::Object(o), k.clone())
 }
 
 #[cfg(test)]
@@ -1003,8 +1021,9 @@ mod tests {
             call_static(&mut cx, "defineProperty", &[&g, &JSValue::from("k"), &d2]),
             Err(JsError::Type(_))
         ));
-        set_v(&mut cx, &g, "k", &JSValue::from(9.0));
-        assert!(same(&get_v(&mut cx, &g, "k"), &JSValue::from(9.0)));
+        // k was defined value + configurable:false ⇒ writable defaults false
+        assert!(matches!(cx.set(g.clone(), JSValue::from("k"), JSValue::from(9.0), true), Err(JsError::Type(_))));
+        assert!(same(&get_v(&mut cx, &g, "k"), &JSValue::from(1.0)));
     }
 
     #[test]

@@ -115,15 +115,32 @@ impl Environment {
         }
         match &self.parent {
             Some(p) => p.get(cx, name),
-            None => Err(JsError::Reference(format!("'{}' is not defined", name.as_str()))),
+            None => {
+                // root: global object is the outermost scope
+                let g = cx.realm().global;
+                let k = JSValue::from(name.as_str());
+                if cx.has(JSValue::Object(g), k.clone())? {
+                    cx.get(JSValue::Object(g), k)
+                } else {
+                    Err(JsError::Reference(format!("'{}' is not defined", name.as_str())))
+                }
+            }
         }
     }
 
-    pub fn has(&self, name: &Atom) -> bool {
+    pub fn has(&self, cx: &mut Context, name: &Atom) -> bool {
         if self.vars.borrow().iter().any(|(n, _)| n == name) {
             return true;
         }
-        self.parent.as_ref().map(|p| p.has(name)).unwrap_or(false)
+        if let Some(with) = self.with_obj {
+            if cx.has(JSValue::Object(with), JSValue::from(name.as_str())).unwrap_or(false) {
+                return true;
+            }
+        }
+        match &self.parent {
+            Some(p) => p.has(cx, name),
+            None => cx.has(JSValue::Object(cx.realm().global), JSValue::from(name.as_str())).unwrap_or(false),
+        }
     }
 
     pub fn set(&self, cx: &mut Context, name: &Atom, v: JSValue, strict: bool) -> JsResult<()> {
