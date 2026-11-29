@@ -821,10 +821,6 @@ mod tests {
         assert!(eqv(&actual.1, &val), "{msg} value: {:?} vs {val:?}", actual.1);
     }
 
-    fn strs(vals: &[JSValue]) -> Vec<String> {
-        vals.iter().map(|x| x.as_str().unwrap_or("<non-string>").to_string()).collect()
-    }
-
     /// `new <Ctor>(...)` fetched off the global.
     fn new_coll(cx: &mut Context, ctor_name: &str, args: &[JSValue]) -> JSValue {
         let ctor = ok(cx.get(cx.global_value(), JSValue::from(ctor_name)));
@@ -1184,9 +1180,11 @@ mod tests {
         let cb2 = cx.new_native_fn("cb", 1, spy_fn, JSValue::Object(seen));
         // pre-delete 'x' then forEach: window of 2, slot 0 now 'y', slot 1 empty
         ok_m(&mut cx, m2.clone(), "delete", &[JSValue::from("x")]);
-        ok_m(&mut cx, m2, "forEach", &[cb2]);
+        ok_m(&mut cx, m2.clone(), "forEach", &[cb2]);
+        // spy records every callback argument: (value, key, map) of the survivor
         let got = cx.array_elems(seen);
-        assert_seq(got, &[JSValue::from("y")], "only surviving entry visited");
+        assert_seq(got[..2].to_vec(), &[JSValue::from(2.0), JSValue::from("y")], "only survivor visited");
+        assert!(eqv(&got[2], &m2), "third arg is the map");
     }
 
     #[test]
@@ -1288,7 +1286,7 @@ mod tests {
     }
 
     #[test]
-    fn iterator_is_live_then_sticky_done() {
+    fn iterator_is_live_and_resumes_after_growth() {
         let mut cx = ctx();
         let seed = pairs(&mut cx, vec![(JSValue::from("a"), JSValue::from(1.0))]);
         let m = new_coll(&mut cx, "Map", &[seed]);

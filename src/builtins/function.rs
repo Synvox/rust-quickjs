@@ -205,12 +205,23 @@ mod tests {
         Context::new()
     }
 
-    fn global_fn(cx: &mut Context, name: &str) -> JSValue {
-        cx.get(cx.global_value(), JSValue::from(name)).unwrap()
+    fn same(a: &JSValue, b: &JSValue) -> bool {
+        a.same_value(b)
+    }
+
+    fn ident(a: &JSValue, b: &JSValue) -> bool {
+        match (a, b) {
+            (JSValue::Object(x), JSValue::Object(y)) => x == y,
+            _ => false,
+        }
     }
 
     fn native(cx: &mut Context, name: &str, f: crate::context::NativeFn) -> JSValue {
         cx.new_native_fn(name, 2, f, JSValue::Undefined)
+    }
+
+    fn proto_method(cx: &mut Context, m: &str) -> JSValue {
+        cx.get(JSValue::Object(cx.realm().function_proto), JSValue::from(m)).unwrap()
     }
 
     #[test]
@@ -218,75 +229,111 @@ mod tests {
         let mut cx = cx();
         let add = native(&mut cx, "add", |cx, _this, args, _f| {
             let a = cx.to_number(args[0].clone())?;
-            let b = cx.to_number(args[1].clone())?;
+            let b = cx.to_number(args.get(1).cloned().unwrap_or(JSValue::from(0.0)))?;
             Ok(JSValue::from(a + b))
         });
-        let call = cx.get(add.clone(), JSValue::from("call")).unwrap();
-        assert_eq!(cx.call(call.clone(), add.clone(), &[JSValue::Null, JSValue::from(1.0), JSValue::from(2.0)]).unwrap(), JSValue::from(3.0));
-        let apply = cx.get(add.clone(), JSValue::from("apply")).unwrap();
-        assert_eq!(cx.call(apply.clone(), add.clone(), &[JSValue::Null, JSValue::Null]).unwrap(), JSValue::from(0.0));
+        let call = proto_method(&mut cx, "call");
+        assert!(same(
+            &cx.call(call.clone(), add.clone(), &[JSValue::Null, JSValue::from(1.0), JSValue::from(2.0)]).unwrap(),
+            &JSValue::from(3.0)
+        ));
+        let apply = proto_method(&mut cx, "apply");
+        assert!(same(
+            &cx.call(apply.clone(), add.clone(), &[JSValue::Null, JSValue::Null]).unwrap(),
+            &JSValue::from(0.0)
+        ));
         let list = cx.new_array_of(vec![JSValue::from(4.0), JSValue::from(5.0)]);
-        assert_eq!(cx.call(apply, add.clone(), &[JSValue::Null, list]).unwrap(), JSValue::from(9.0));
+        assert!(same(
+            &cx.call(apply.clone(), add.clone(), &[JSValue::Null, list]).unwrap(),
+            &JSValue::from(9.0)
+        ));
         // non-callable target is a TypeError
         let bad = cx.new_plain();
         assert!(matches!(cx.call(call.clone(), bad.clone(), &[JSValue::Null]), Err(JsError::Type(_))));
+        assert!(matches!(cx.call(apply, bad, &[JSValue::Null]), Err(JsError::Type(_))));
     }
 
     #[test]
-    fn this_binding_through_call() {
+    fn call_this_binding() {
         let mut cx = cx();
         let this_get = native(&mut cx, "that", |_cx, this, _a, _f| Ok(this));
-        let call = cx.get(this_get.clone(), JSValue::from("call")).unwrap();
+        let call = proto_method(&mut cx, "call");
         let o = cx.new_plain();
-        assert_eq!(cx.call(call, this_get, &[o.clone()]).unwrap(), o);
+        assert!(ident(&cx.call(call, this_get, &[o.clone()]).unwrap(), &o));
+        // primitive this passes through untouched
+        assert!(same(&cx.call(proto_method(&mut cx, "call"), this_get, &[JSValue::from("T")]).unwrap(), &JSValue::from("T")));
     }
 
     #[test]
     fn bind_target_this_args() {
         let mut cx = cx();
-        let collect = native(&mut cx, "collect", |cx, _this, args, _f| {
-            // this=bound receiver; the result echoes the call-time args
-            let _ = _this;
-            Ok(cx.new_array_of(args.to_vec()))
-        });
-        let bind = cx.get(collect.clone(), JSValue::from("bind")).unwrap();
+        let collect = native(&mut cx, "collect", |cx, _this, args, _f| Ok(cx.new_array_of(args.to_vec())));
+        let bind = proto_method(&mut cx, "bind");
         let bound = cx.call(bind.clone(), collect.clone(), &[JSValue::from("T"), JSValue::from("x")]).unwrap();
-        let bo = bound.as_object().unwrap();
-        assert_eq!(cx.get(bound.clone(), JSValue::from("name")).unwrap(), JSValue::from("bound collect"));
+        assert!(same(&cx.get(bound.clone(), JSValue::from("name")).unwrap(), &JSValue::from("bound collect")));
         // length = target.length - bound args
-        assert_eq!(cx.get(bound.clone(), JSValue::from("length")).unwrap(), JSValue::int(1));
-        let out = cx.call(bound, bound, &[JSValue::from("y")]).unwrap();
-        assert_eq!(cx.array_elems(out.as_object().unwrap()), vec![JSValue::from("x"), JSValue::from("y")]);
+        assert!(same(&cx.get(bound.clone(), JSValue::from("length")).unwrap(), &JSValue::int(1)));
+        let out = cx.call(bound.clone(), bound.clone(), &[JSValue::from("y")]).unwrap();
+        let eo = cx.array_elems(out.as_object().unwrap());
+        assert!(same(&eo[0], &JSValue::from("x")));
+        assert!(same(&eo[1], &JSValue::from("y")));
+        // proto chain: bound fn is callable, still inherits Function.prototype
+        assert!(cx.is_callable(bound.as_object().unwrap()));
+        assert!(ident(
+            &cx.get(bound.clone(), JSValue::from("toString")).unwrap(),
+            &proto_method(&mut cx, "toString")
+        ));
         // bind of a non-callable throws
         assert!(matches!(cx.call(bind, cx.new_plain(), &[JSValue::Null]), Err(JsError::Type(_))));
     }
 
     #[test]
-    fn to_string_tags_and_native_form() {
+    fn bind_preserves_this_and_construct_prototype() {
         let mut cx = cx();
-        let ts = global_fn(&mut cx, "Function");
+        let this_get = native(&mut cx, "that", |_cx, this, _a, _f| Ok(this));
+        let bind = proto_method(&mut cx, "bind");
+        let recv = cx.new_plain();
+        let bound = cx.call(bind, this_get, &[recv.clone()]).unwrap();
+        assert!(ident(&cx.call(bound.clone(), JSValue::Undefined, &[]).unwrap(), &recv));
+        // target exposes `prototype` -> bound exposes a fresh prototype with backlink
+        let bo = bound.as_object().unwrap();
+        let bproto = cx.get(bound.clone(), JSValue::from("prototype")).unwrap();
+        assert!(matches!(bproto, JSValue::Object(_)));
+        assert!(ident(&cx.get(bproto.clone(), JSValue::from("constructor")).unwrap(), &bound));
+        assert!(matches!(cx.heap.proto_of(bo), Some(Some(_))));
+    }
+
+    #[test]
+    fn to_string_native_form_and_errors() {
+        let mut cx = cx();
         let f = native(&mut cx, "greet", |_cx, _this, _a, _f| Ok(JSValue::Undefined));
-        let to_string = cx.get(f.clone(), JSValue::from("toString")).unwrap();
+        let to_string = proto_method(&mut cx, "toString");
         let s = cx.call(to_string.clone(), f.clone(), &[]).unwrap();
         assert_eq!(s.as_str().unwrap(), "function greet() { [native code] }");
         // toString of a non-function is a TypeError
         assert!(matches!(cx.call(to_string.clone(), cx.new_plain(), &[]), Err(JsError::Type(_))));
-        // ctor install sanity
-        assert_eq!(cx.get(ts.clone(), JSValue::from("name")).unwrap(), JSValue::from("Function"));
-        let _ = ts;
+        assert!(matches!(cx.call(to_string, JSValue::Null, &[]), Err(JsError::Type(_))));
     }
 
     #[test]
-    fn function_proto_is_callable_shape() {
+    fn function_ctor_typecheck_paths() {
         let mut cx = cx();
-        // Function.prototype has call/apply/bind/toString
+        let ctor = cx.get(cx.global_value(), JSValue::from("Function")).unwrap();
+        assert!(same(&cx.get(ctor.clone(), JSValue::from("name")).unwrap(), &JSValue::from("Function")));
+        // calling Function() as a plain function throws (native ctor)
+        assert!(matches!(cx.call(ctor.clone(), ctor.clone(), &[JSValue::from("return 1;")]), Err(JsError::Type(_))));
+    }
+
+    #[test]
+    fn proto_shape() {
+        let mut cx = cx();
         for m in ["call", "apply", "bind", "toString"] {
-            assert!(cx.has(JSValue::Object(cx.realm().function_proto), JSValue::from(m)).unwrap(), "{m}");
+            assert!(cx.has(JSValue::Object(cx.realm().function_proto), JSValue::from(m)).unwrap(), "{m} missing");
         }
-        let ctor = global_fn(&mut cx, "Function");
-        assert_eq!(
-            cx.get(JSValue::Object(cx.realm().function_proto), JSValue::from("constructor")).unwrap(),
-            ctor
-        );
+        let ctor = cx.get(cx.global_value(), JSValue::from("Function")).unwrap();
+        assert!(ident(
+            &cx.get(JSValue::Object(cx.realm().function_proto), JSValue::from("constructor")).unwrap(),
+            &ctor
+        ));
     }
 }
