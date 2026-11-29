@@ -65,7 +65,7 @@ pub fn obj_key_value(cx: &mut Context, ec: &mut ExecCtx, k: &PropKey) -> JsResul
         PropKey::Ident(a) => Ok(JSValue::Str(a.0.clone())),
         PropKey::Str(s) => Ok(JSValue::Str(s.clone())),
         PropKey::Num(n) => cx.to_string_value(JSValue::Number(*n)),
-        PropKey::Computed(e) => ev(cx, ec, e),
+        PropKey::Computed(e) => Ok(canonical_key(ev(cx, ec, e)?)),
         PropKey::Private(a) => Ok(JSValue::Str(Rc::from(format!("#{}", a.as_str()).as_str()))),
     }
 }
@@ -321,10 +321,24 @@ pub fn bind_expr_pat(cx: &mut Context, ec: &mut ExecCtx, e: &Expr, value: JSValu
 
 /// Property-key value for a member access (`obj.k`, `obj[e]`, `obj.#p`).
 pub fn member_key(cx: &mut Context, ec: &mut ExecCtx, prop: &MemberProp) -> JsResult<JSValue> {
-    match prop {
-        MemberProp::Ident(a) => Ok(JSValue::Str(a.0.clone())),
-        MemberProp::Expr(e) => ev(cx, ec, e),
-        MemberProp::Private(a) => Ok(JSValue::Str(Rc::from(format!("#{}", a.as_str()).as_str()))),
+    let k = match prop {
+        MemberProp::Ident(a) => JSValue::Str(a.0.clone()),
+        MemberProp::Expr(e) => ev(cx, ec, e)?,
+        MemberProp::Private(a) => JSValue::Str(Rc::from(format!("#{}", a.as_str()).as_str())),
+    };
+    Ok(canonical_key(k))
+}
+
+/// Property keys must reach `Context` as strings or symbols; runtime
+/// `Number`/`Bool`/nullish keys stringify to their canonical form
+/// (`arr[0]`, `true in o`), while strings/symbols pass through untouched.
+pub fn canonical_key(v: JSValue) -> JSValue {
+    match v {
+        JSValue::Number(x) => JSValue::Str(Rc::from(crate::number::to_js_string(x).as_str())),
+        JSValue::Bool(b) => JSValue::from(if b { "true" } else { "false" }),
+        JSValue::Null => JSValue::from("null"),
+        JSValue::Undefined => JSValue::from("undefined"),
+        other => other,
     }
 }
 

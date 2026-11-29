@@ -42,7 +42,7 @@ use crate::object::{
     FnBody, FnFlavor, ObjectData, Prop, PropFlags, PropKey as HeapKey, Shape, ObjKind, JSObject,
 };
 use crate::runtime::destructure::{
-    bind_pattern, member_key, obj_key_value, rest_array, var_scope, BindMode,
+    bind_pattern, canonical_key, member_key, obj_key_value, rest_array, var_scope, BindMode,
 };
 use crate::runtime::{
     hoist_var_scope, make_function, Environment, ExecCtx, Flow, PreferredType, SlotKind, VarSlot,
@@ -68,14 +68,18 @@ fn bail() {
     CHAIN_BAIL.with(|c| c.set(true));
 }
 
+/// Take the latch (consumed at any boundary that is NOT a chain link: the
+/// chain is finished there and a bailed head completes `undefined`).
 #[inline]
 fn take_bail() -> bool {
     CHAIN_BAIL.with(|c| c.replace(false))
 }
 
+/// Peek the latch (kept set so the *parent link* of the same optional chain
+/// still sees it: `a?.b.c` / `a?.b()` skip past the bailed base).
 #[inline]
-fn clear_bail() {
-    CHAIN_BAIL.with(|c| c.set(false));
+fn peek_bail() -> bool {
+    CHAIN_BAIL.with(|c| c.get())
 }
 
 #[inline]
@@ -108,7 +112,6 @@ fn unstage_new_target(func: JSObject) {
 
 /// Evaluate one statement; its completion value.
 pub fn eval_stmt(cx: &mut Context, ec: &mut ExecCtx, st: &Stmt) -> JsResult<JSValue> {
-    clear_bail();
     match st {
         Stmt::Expr { expr, .. } => eval_expr(cx, ec, expr),
         Stmt::Block(b) => eval_block(cx, ec, b),
@@ -211,7 +214,8 @@ pub fn eval_stmt(cx: &mut Context, ec: &mut ExecCtx, st: &Stmt) -> JsResult<JSVa
             eval_stmt(cx, &mut child, body)
         }
         // static module syntax is linked by the module loader, not evaluated
-        Stmt::Import { .. } | Stmt::Export { .. } => Ok(JSValue::Undefined),
+        Stmt::Import { .. } => Ok(JSValue::Undefined),
+        Stmt::Export { decl, .. } => eval_export(cx, ec, decl),
     }
 }
 
@@ -371,6 +375,8 @@ fn eval_for(cx: &mut Context, ec: &mut ExecCtx, f: &ForStmt) -> JsResult<JSValue
     let mut prev = base.clone();
     loop {
         let (mut child, mine) = loop_child(ec);
+        // per-iteration binding: a fresh copy so closures capture *this*
+        // iteration's value, untouched by the update that follows
         child.env = if lexical.is_some() { carry_head(cx, &base, &prev, &head_names) } else { prev.clone() };
         if let Some(t) = &f.test {
             if !Context::to_boolean(eval_expr(cx, &mut child, t)?) {
@@ -386,10 +392,18 @@ fn eval_for(cx: &mut Context, ec: &mut ExecCtx, f: &ForStmt) -> JsResult<JSValue
             },
             Err(e) => return Err(e),
         }
-        if let Some(u) = &f.update {
-            eval_expr(cx, &mut child, u)?;
+        // CreatePerIterationEnvironment: the update runs on a *new* copy, so
+        // the body's captured bindings keep the value they had.
+        let mut next = child.env.clone();
+        if lexical.is_some() {
+            next = carry_head(cx, &base, &child.env, &head_names);
         }
-        prev = child.env.clone();
+        if let Some(u) = &f.update {
+            let mut uctx = loop_child(ec).0;
+            uctx.env = next.clone();
+            eval_expr(cx, &mut uctx, u)?;
+        }
+        prev = next;
     }
     Ok(JSValue::Undefined)
 }
@@ -412,6 +426,9 @@ fn carry_head(cx: &mut Context, base: &Rc<Environment>, prev: &Rc<Environment>, 
 fn run_enumeration(cx: &mut Context, ec: &mut ExecCtx, target: &AssignTarget, body: &Stmt, it: Option<JSObject>, keys: Option<Vec<JSValue>>) -> JsResult<JSValue> {
     let names = crate::runtime::bind_names(target);
     let lexical = !matches!(target, AssignTarget::Member { .. }) && names.iter().any(|n| !ec.env.has(cx, n));
+    // the spine installs `__proto__` enumerable on Object.prototype; the spec
+    // excludes it from for-in, so drop it here.
+    let keys = keys.map(|k| k.into_iter().filter(|v| !matches!(v, JSValue::Str(s) if &**s == "__proto__")).collect::<Vec<_>>());
     let base = if lexical { Environment::new(Some(ec.env.clone()), false) } else { ec.env.clone() };
     let mut prev = base.clone();
     let mut i: usize = 0;
@@ -586,8 +603,20 @@ fn eval_try(cx: &mut Context, ec: &mut ExecCtx, body: &Block, catch: Option<&Cat
 
 // ——— expressions ———
 
-/// Evaluate one expression.
+/// Evaluate one expression. An optional chain that bailed completes
+/// `undefined`; the latch is consumed at this boundary so it cannot leak.
 pub fn eval_expr(cx: &mut Context, ec: &mut ExecCtx, e: &Expr) -> JsResult<JSValue> {
+    let v = eval_expr_link(cx, ec, e)?;
+    if take_bail() {
+        return Ok(JSValue::Undefined);
+    }
+    Ok(v)
+}
+
+/// Evaluate an expression as a link of an enclosing optional chain: a bailed
+/// base is forwarded (the latch stays set) so the parent link skips the rest
+/// of the chain.
+pub fn eval_expr_link(cx: &mut Context, ec: &mut ExecCtx, e: &Expr) -> JsResult<JSValue> {
     match e {
         Expr::Bool(b, _) => Ok(JSValue::from(*b)),
         Expr::Number(n, _) => Ok(JSValue::Number(*n)),
@@ -610,24 +639,43 @@ pub fn eval_expr(cx: &mut Context, ec: &mut ExecCtx, e: &Expr) -> JsResult<JSVal
         Expr::Unary { op, arg, loc } => eval_unary(cx, ec, *op, arg, *loc),
         Expr::Update { prefix, inc, arg, .. } => eval_update(cx, ec, *prefix, *inc, arg),
         Expr::Binary { op, lhs, rhs, .. } => {
-            let l = eval_expr(cx, ec, lhs)?;
-            if take_bail() {
-                return Ok(JSValue::Undefined);
-            }
+            let l = eval_expr_link(cx, ec, lhs)?;
+            take_bail();
             let r = eval_expr(cx, ec, rhs)?;
             binary_op(cx, *op, l, r)
         }
         Expr::Logical { op, lhs, rhs, .. } => {
-            let l = eval_expr(cx, ec, lhs)?;
+            let l = eval_expr_link(cx, ec, lhs)?;
+            take_bail();
             match op {
-                LogicalOp::And => Ok(if Context::to_boolean(l.clone()) { eval_expr(cx, ec, rhs)? } else { l }),
-                LogicalOp::Or => Ok(if Context::to_boolean(l.clone()) { l } else { eval_expr(cx, ec, rhs)? }),
-                LogicalOp::Coalesce => Ok(if l.is_nullish() { eval_expr(cx, ec, rhs)? } else { l }),
+                LogicalOp::And => {
+                    if Context::to_boolean(l.clone()) {
+                        eval_expr(cx, ec, rhs)
+                    } else {
+                        Ok(l)
+                    }
+                }
+                LogicalOp::Or => {
+                    if Context::to_boolean(l.clone()) {
+                        Ok(l)
+                    } else {
+                        eval_expr(cx, ec, rhs)
+                    }
+                }
+                LogicalOp::Coalesce => {
+                    if l.is_nullish() {
+                        eval_expr(cx, ec, rhs)
+                    } else {
+                        Ok(l)
+                    }
+                }
             }
         }
         Expr::Assign { target, op, value, .. } => eval_assign(cx, ec, target, *op, value),
         Expr::Cond { cond, cons, alt, .. } => {
-            if Context::to_boolean(eval_expr(cx, ec, cond)?) {
+            let c = eval_expr_link(cx, ec, cond)?;
+            take_bail();
+            if Context::to_boolean(c) {
                 eval_expr(cx, ec, cons)
             } else {
                 eval_expr(cx, ec, alt)
@@ -635,7 +683,7 @@ pub fn eval_expr(cx: &mut Context, ec: &mut ExecCtx, e: &Expr) -> JsResult<JSVal
         }
         Expr::Call { callee, args, optional, .. } => eval_call(cx, ec, callee, args, *optional),
         Expr::New { callee, args, .. } => {
-            let ctor = eval_expr(cx, ec, callee)?;
+            let ctor = eval_expr_link(cx, ec, callee)?;
             if take_bail() {
                 return Ok(JSValue::Undefined);
             }
@@ -650,15 +698,16 @@ pub fn eval_expr(cx: &mut Context, ec: &mut ExecCtx, e: &Expr) -> JsResult<JSVal
             r
         }
         Expr::Member { obj, prop, optional, .. } => {
-            if take_bail() {
+            if peek_bail() {
                 return Ok(JSValue::Undefined);
             }
             if matches!(**obj, Expr::Super(_)) {
                 return super_member_get(cx, ec, prop);
             }
-            let base = eval_expr(cx, ec, obj)?;
+            let base = eval_expr_link(cx, ec, obj)?;
             if base.is_nullish() {
-                if *optional {
+                // an inner link already short-circuited: forward (latch kept)
+                if *optional || peek_bail() {
                     bail();
                     return Ok(JSValue::Undefined);
                 }
@@ -700,7 +749,6 @@ fn new_arrow(cx: &mut Context, ec: &ExecCtx, def: &crate::ast::FunctionDef) -> J
 fn eval_array_literal(cx: &mut Context, ec: &mut ExecCtx, items: &[ArrayItem]) -> JsResult<JSValue> {
     let mut elems: Vec<JSValue> = Vec::with_capacity(items.len());
     for it in items {
-        clear_bail();
         match it {
             ArrayItem::Expr(e) => elems.push(eval_expr(cx, ec, e)?),
             ArrayItem::Hole => elems.push(JSValue::Undefined),
@@ -731,7 +779,6 @@ fn eval_object_literal(cx: &mut Context, ec: &mut ExecCtx, props: &[ObjectProp])
     // getters + setters for one key merge into a single accessor pair
     let mut acc: Vec<(HeapKey, JSValue, JSValue)> = Vec::new();
     for p in props {
-        clear_bail();
         match &p.kind {
             ObjectPropKind::Shorthand(a) => {
                 let v = ec.env.get(cx, a)?;
@@ -945,7 +992,7 @@ fn binary_op(cx: &mut Context, op: BinaryOp, l: JSValue, r: JSValue) -> JsResult
         BinaryOp::BitAnd => num(cx, l, r, |a, b| (crate::number::to_int32(a) & crate::number::to_int32(b)) as f64),
         BinaryOp::BitOr => num(cx, l, r, |a, b| (crate::number::to_int32(a) | crate::number::to_int32(b)) as f64),
         BinaryOp::BitXor => num(cx, l, r, |a, b| (crate::number::to_int32(a) ^ crate::number::to_int32(b)) as f64),
-        BinaryOp::In => Ok(JSValue::from(cx.has(r, l)?)),
+        BinaryOp::In => Ok(JSValue::from(cx.has(r, canonical_key(l))?)),
         BinaryOp::InstanceOf => Ok(JSValue::from(cx.instance_of(l, r)?)),
     }
 }
@@ -1053,8 +1100,12 @@ fn eval_assign(cx: &mut Context, ec: &mut ExecCtx, target: &AssignTarget, op: As
     }
     let rv = eval_expr(cx, ec, value)?;
     if op == AssignOp::Set {
-        store_target(cx, ec, target, rv.clone())?;
-        return Ok(rv);
+        return store_target(cx, ec, target, rv.clone()).map(|()| rv);
+    }
+    // logical assignment: the right side is already evaluated; store it and
+    // complete with its value (no arithmetic happens here)
+    if matches!(op, AssignOp::And | AssignOp::Or | AssignOp::Coalesce) {
+        return store_target(cx, ec, target, rv.clone()).map(|()| rv);
     }
     let old = load_target(cx, ec, target)?;
     let bop = match op {
@@ -1125,7 +1176,6 @@ fn store_target(cx: &mut Context, ec: &mut ExecCtx, target: &AssignTarget, v: JS
 fn eval_args(cx: &mut Context, ec: &mut ExecCtx, args: &[CallArg]) -> JsResult<Vec<JSValue>> {
     let mut out = Vec::with_capacity(args.len());
     for a in args {
-        clear_bail();
         match a {
             CallArg::Expr(e) => out.push(eval_expr(cx, ec, e)?),
             CallArg::Spread(e) => {
@@ -1141,9 +1191,6 @@ fn eval_call(cx: &mut Context, ec: &mut ExecCtx, callee: &Expr, args: &[CallArg]
     if let Expr::Super(_) = callee {
         return eval_super_call(cx, ec, args);
     }
-    if take_bail() {
-        return Ok(JSValue::Undefined);
-    }
     // method call → receiver is the base; plain `f()` → this = undefined
     let mut this = JSValue::Undefined;
     let f = match callee {
@@ -1152,9 +1199,9 @@ fn eval_call(cx: &mut Context, ec: &mut ExecCtx, callee: &Expr, args: &[CallArg]
                 this = ec.this.clone();
                 super_member_get(cx, ec, prop)?
             } else {
-                let base = eval_expr(cx, ec, obj)?;
+                let base = eval_expr_link(cx, ec, obj)?;
                 if base.is_nullish() {
-                    if *mo || optional {
+                    if *mo || optional || peek_bail() {
                         bail();
                         return Ok(JSValue::Undefined);
                     }
@@ -1170,8 +1217,12 @@ fn eval_call(cx: &mut Context, ec: &mut ExecCtx, callee: &Expr, args: &[CallArg]
                 }
             }
         }
-        _ => eval_expr(cx, ec, callee)?,
+        _ => eval_expr_link(cx, ec, callee)?,
     };
+    // an inner chain short-circuited: skip the call, forward the signal
+    if peek_bail() {
+        return Ok(JSValue::Undefined);
+    }
     if optional && f.is_undefined() {
         bail();
         return Ok(JSValue::Undefined);
@@ -1370,6 +1421,54 @@ fn eval_import_call(cx: &mut Context, ec: &mut ExecCtx, spec: &Expr) -> JsResult
 /// instance fields (and forwards `super(...$args)` when there is no explicit
 /// constructor). Methods live on `.prototype`; statics and static fields land
 /// on the constructor. Private names are hidden `#name` properties.
+/// Execute an export declaration's *runtime effect* (bindings + default value).
+/// Names are collected by the namespace object; here we only create bindings.
+fn eval_export(cx: &mut Context, ec: &mut ExecCtx, decl: &crate::ast::ExportDecl) -> JsResult<JSValue> {
+    use crate::ast::ExportDecl as E;
+    match decl {
+        E::DefaultExpr(e) => {
+            let v = eval_expr(cx, ec, e)?;
+            ec.env.define(&Atom::from("default"), VarSlot { value: v, kind: SlotKind::Const, initialized: true });
+        }
+        E::DefaultFunc(f) => {
+            let def = (**f).clone();
+            let def = crate::ast::FunctionDef { name: Some(Atom::from("default")), ..def };
+            let fv = make_function(cx, &def, ec.env.clone());
+            ec.env.define(&Atom::from("default"), VarSlot { value: fv, kind: SlotKind::FnDecl, initialized: true });
+        }
+        E::DefaultClass(c) => {
+            let c2 = crate::ast::ClassDecl { name: Some(Atom::from("default")), ..(**c).clone() };
+            let ctor = eval_class(cx, ec, &c2)?;
+            ec.env.define(&Atom::from("default"), VarSlot { value: ctor, kind: SlotKind::Const, initialized: true });
+        }
+        E::Var { decls, kind } => {
+            for d in decls {
+                let init = match &d.init {
+                    Some(e) => eval_expr(cx, ec, e)?,
+                    None => JSValue::Undefined,
+                };
+                let mode = if *kind == crate::ast::VarKind::Var { BindMode::Var } else { BindMode::Declare(kind_slot(*kind)) };
+                let env = ec.env.clone();
+                bind_target(cx, ec, &d.target, init, &env, mode)?;
+            }
+        }
+        E::Func(f) => {
+            if let Some(n) = &f.name {
+                let fv = make_function(cx, f, ec.env.clone());
+                ec.env.define(n, VarSlot { value: fv, kind: SlotKind::FnDecl, initialized: true });
+            }
+        }
+        E::Class(c) => {
+            if let Some(n) = &c.name {
+                let ctor = eval_class(cx, ec, c)?;
+                ec.env.define(n, VarSlot { value: ctor, kind: SlotKind::Const, initialized: true });
+            }
+        }
+        E::Named { .. } | E::All { .. } => {}
+    }
+    Ok(JSValue::Undefined)
+}
+
 fn eval_class(cx: &mut Context, ec: &mut ExecCtx, c: &ClassDecl) -> JsResult<JSValue> {
     let loc = c.loc;
     let mut super_v = JSValue::Undefined;
@@ -1694,5 +1793,1113 @@ fn st_loc(st: &Stmt) -> crate::ast::Loc {
         Stmt::For(f) => f.loc,
         Stmt::FunctionDef(f) => f.loc,
         Stmt::ClassDef(c) => c.loc,
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ast::{
+        ClassField, FunctionDef, FunctionScope, Loc, ObjectPatProp, PatternItem, Program,
+    };
+    use std::rc::Rc;
+
+    const L: Loc = Loc::UNKNOWN;
+
+    // ——— expression constructors ———
+
+    fn num(x: f64) -> Expr {
+        Expr::Number(x, L)
+    }
+    fn str_(x: &str) -> Expr {
+        Expr::Str(Rc::from(x), L)
+    }
+    fn id(a: &str) -> Expr {
+        Expr::Ident(Atom::from(a), L)
+    }
+    fn this_() -> Expr {
+        Expr::This(L)
+    }
+    fn bool_(b: bool) -> Expr {
+        Expr::Bool(b, L)
+    }
+    fn nul() -> Expr {
+        Expr::Null(L)
+    }
+    /// `undefined` literal (there is no dedicated AST node): `void 0`.
+    fn undf() -> Expr {
+        un(UnaryOp::Void, num(0.0))
+    }
+    fn ntgt() -> Expr {
+        Expr::NewTarget(L)
+    }
+    fn bin(op: BinaryOp, l: Expr, r: Expr) -> Expr {
+        Expr::Binary { op, lhs: Box::new(l), rhs: Box::new(r), loc: L }
+    }
+    fn un(op: UnaryOp, arg: Expr) -> Expr {
+        Expr::Unary { op, arg: Box::new(arg), loc: L }
+    }
+    fn upd(prefix: bool, inc: bool, arg: Expr) -> Expr {
+        Expr::Update { prefix, inc, arg: Box::new(arg), loc: L }
+    }
+    fn log(op: LogicalOp, l: Expr, r: Expr) -> Expr {
+        Expr::Logical { op, lhs: Box::new(l), rhs: Box::new(r), loc: L }
+    }
+    fn mem(obj: Expr, prop: &str) -> Expr {
+        Expr::Member { obj: Box::new(obj), prop: MemberProp::Ident(Atom::from(prop)), computed: false, optional: false, loc: L }
+    }
+    fn memq(obj: Expr, prop: &str) -> Expr {
+        Expr::Member { obj: Box::new(obj), prop: MemberProp::Ident(Atom::from(prop)), computed: false, optional: true, loc: L }
+    }
+    fn call(c: Expr, args: &[Expr]) -> Expr {
+        Expr::Call { callee: Box::new(c), args: args.iter().cloned().map(CallArg::Expr).collect(), optional: false, loc: L }
+    }
+    fn call_spread(c: Expr, args: &[Expr]) -> Expr {
+        Expr::Call { callee: Box::new(c), args: args.iter().cloned().map(CallArg::Spread).collect(), optional: false, loc: L }
+    }
+    fn callq(c: Expr, args: &[Expr]) -> Expr {
+        Expr::Call { callee: Box::new(c), args: args.iter().cloned().map(CallArg::Expr).collect(), optional: true, loc: L }
+    }
+    fn new_(c: Expr, args: &[Expr]) -> Expr {
+        Expr::New { callee: Box::new(c), args: args.iter().cloned().map(CallArg::Expr).collect(), loc: L }
+    }
+    fn set(name: &str, v: Expr) -> Expr {
+        assign(AssignOp::Set, name, v)
+    }
+    fn assign(op: AssignOp, name: &str, v: Expr) -> Expr {
+        Expr::Assign { target: Box::new(AssignTarget::Ident(Atom::from(name), L)), op, value: Box::new(v), loc: L }
+    }
+    fn set_mem(obj: Expr, prop: &str, v: Expr) -> Expr {
+        Expr::Assign {
+            target: Box::new(AssignTarget::Member { obj: Box::new(obj), prop: MemberProp::Ident(Atom::from(prop)), computed: false, optional: false, loc: L }),
+            op: AssignOp::Set,
+            value: Box::new(v),
+            loc: L,
+        }
+    }
+    fn assign_pat(p: Pattern, v: Expr) -> Expr {
+        Expr::Assign { target: Box::new(AssignTarget::Pattern(p, L)), op: AssignOp::Set, value: Box::new(v), loc: L }
+    }
+    fn arr(items: Vec<ArrayItem>) -> Expr {
+        Expr::Array { items, loc: L }
+    }
+    fn e_(e: Expr) -> ArrayItem {
+        ArrayItem::Expr(e)
+    }
+    fn spr(e: Expr) -> ArrayItem {
+        ArrayItem::Spread(e)
+    }
+    fn obj(props: Vec<ObjectProp>) -> Expr {
+        Expr::Object { props, loc: L }
+    }
+    fn kv(k: &str, v: Expr) -> ObjectProp {
+        ObjectProp { key: PropKey::Ident(Atom::from(k)), kind: ObjectPropKind::Value(v) }
+    }
+    fn ospread(v: Expr) -> ObjectProp {
+        ObjectProp { key: PropKey::Ident(Atom::from("")), kind: ObjectPropKind::Spread(v) }
+    }
+    fn ckv(key: Expr, v: Expr) -> ObjectProp {
+        ObjectProp { key: PropKey::Computed(key), kind: ObjectPropKind::Value(v) }
+    }
+    fn tmpl(parts: &[&str], exprs: Vec<Expr>) -> Expr {
+        Expr::Template { parts: parts.iter().map(|p| Rc::from(*p)).collect(), exprs, tag: None, loc: L }
+    }
+    fn seq(v: Vec<Expr>) -> Expr {
+        Expr::Seq(v, L)
+    }
+    fn cond(c: Expr, a: Expr, b: Expr) -> Expr {
+        Expr::Cond { cond: Box::new(c), cons: Box::new(a), alt: Box::new(b), loc: L }
+    }
+    fn super_call(args: &[Expr]) -> Expr {
+        Expr::Call { callee: Box::new(Expr::Super(L)), args: args.iter().cloned().map(CallArg::Expr).collect(), optional: false, loc: L }
+    }
+    fn super_mem(name: &str) -> Expr {
+        Expr::Member { obj: Box::new(Expr::Super(L)), prop: MemberProp::Ident(Atom::from(name)), computed: false, optional: false, loc: L }
+    }
+
+    // ——— statement constructors ———
+
+    fn ex(e: Expr) -> Stmt {
+        Stmt::Expr { expr: e, loc: L }
+    }
+    fn ret(e: Expr) -> Stmt {
+        Stmt::Return { arg: Some(e), loc: L }
+    }
+    fn decl(kind: VarKind, name: &str, init: Option<Expr>) -> Stmt {
+        Stmt::Var { decls: vec![VarDeclarator { target: AssignTarget::Ident(Atom::from(name), L), init }], kind, loc: L }
+    }
+    fn decl_p(kind: VarKind, p: Pattern, init: Expr) -> Stmt {
+        Stmt::Var { decls: vec![VarDeclarator { target: AssignTarget::Pattern(p, L), init: Some(init) }], kind, loc: L }
+    }
+    fn blk(stmts: Vec<Stmt>) -> Stmt {
+        Stmt::Block(Block { stmts, loc: L })
+    }
+    fn block_(stmts: Vec<Stmt>) -> Block {
+        Block { stmts, loc: L }
+    }
+    fn if_(c: Expr, then: Stmt, els: Option<Stmt>) -> Stmt {
+        Stmt::If { cond: Box::new(c), then: Box::new(then), els: els.map(Box::new), loc: L }
+    }
+    fn while_(c: Expr, body: Stmt) -> Stmt {
+        Stmt::While { cond: Box::new(c), body: Box::new(body), loc: L }
+    }
+    fn dowhile(body: Stmt, c: Expr) -> Stmt {
+        Stmt::DoWhile { body: Box::new(body), cond: Box::new(c), loc: L }
+    }
+    fn for_var(name: &str, from: Expr, test: Expr, bump: Expr, body: Stmt) -> Stmt {
+        Stmt::For(Box::new(ForStmt {
+            init: Some(ForInit::Var { decls: vec![VarDeclarator { target: AssignTarget::Ident(Atom::from(name), L), init: Some(from) }], kind: VarKind::Var }),
+            test: Some(test),
+            update: Some(bump),
+            body: Box::new(body),
+            enumerate: None,
+            is_of: false,
+            is_await: false,
+            loc: L,
+        }))
+    }
+    fn for_let(name: &str, from: Expr, test: Expr, bump: Expr, body: Stmt) -> Stmt {
+        Stmt::For(Box::new(ForStmt {
+            init: Some(ForInit::Var { decls: vec![VarDeclarator { target: AssignTarget::Ident(Atom::from(name), L), init: Some(from) }], kind: VarKind::Let }),
+            test: Some(test),
+            update: Some(bump),
+            body: Box::new(body),
+            enumerate: None,
+            is_of: false,
+            is_await: false,
+            loc: L,
+        }))
+    }
+    fn for_in(name: &str, o: Expr, body: Stmt) -> Stmt {
+        Stmt::For(Box::new(ForStmt { init: None, test: None, update: None, body: Box::new(body), enumerate: Some((AssignTarget::Ident(Atom::from(name), L), o)), is_of: false, is_await: false, loc: L }))
+    }
+    fn for_of(t: AssignTarget, it: Expr, body: Stmt) -> Stmt {
+        Stmt::For(Box::new(ForStmt { init: None, test: None, update: None, body: Box::new(body), enumerate: Some((t, it)), is_of: true, is_await: false, loc: L }))
+    }
+    fn throw(e: Expr) -> Stmt {
+        Stmt::Throw { arg: Box::new(e), loc: L }
+    }
+    fn brk(label: Option<&str>) -> Stmt {
+        Stmt::Break { label: label.map(Atom::from), loc: L }
+    }
+    fn cont(label: Option<&str>) -> Stmt {
+        Stmt::Continue { label: label.map(Atom::from), loc: L }
+    }
+    fn labeled(label: &str, body: Stmt) -> Stmt {
+        Stmt::Labeled { label: Atom::from(label), body: Box::new(body), loc: L }
+    }
+    fn case(test: Option<Expr>, body: Vec<Stmt>) -> SwitchCase {
+        SwitchCase { test, body }
+    }
+    fn switch(disc: Expr, cases: Vec<SwitchCase>) -> Stmt {
+        Stmt::Switch { disc: Box::new(disc), cases, loc: L }
+    }
+    fn try_full(body: Vec<Stmt>, catch: Option<(Option<AssignTarget>, Vec<Stmt>)>, finally: Option<Vec<Stmt>>) -> Stmt {
+        Stmt::Try {
+            body: block_(body),
+            catch: catch.map(|(t, b)| CatchClause { target: t, body: block_(b) }),
+            finally: finally.map(block_),
+            loc: L,
+        }
+    }
+
+    // ——— functions / classes ———
+
+    fn scope() -> Rc<FunctionScope> {
+        Rc::new(FunctionScope { vars: Vec::new(), is_strict: false, has_with: false, param_count: 0 })
+    }
+    fn fdef(name: Option<&str>, params: Vec<FormalParam>, body: Block, is_arrow: bool, expr_body: bool) -> Rc<FunctionDef> {
+        Rc::new(FunctionDef {
+            name: name.map(Atom::from),
+            params,
+            body,
+            is_arrow,
+            is_async: false,
+            is_generator: false,
+            is_expr_body: expr_body,
+            is_strict: false,
+            scope: scope(),
+            loc: L,
+        })
+    }
+    fn fun(name: Option<&str>, params: Vec<FormalParam>, body: Vec<Stmt>) -> Expr {
+        Expr::Function(fdef(name, params, block_(body), false, false), L)
+    }
+    fn arrow(params: Vec<FormalParam>, body: Expr) -> Expr {
+        Expr::Arrow(fdef(None, params, block_(vec![ret(body)]), true, true), L)
+    }
+    fn arrow_blk(params: Vec<FormalParam>, body: Vec<Stmt>) -> Expr {
+        Expr::Arrow(fdef(None, params, block_(body), true, false), L)
+    }
+    fn param(a: &str) -> FormalParam {
+        FormalParam { pattern: ParamPattern::Ident(Atom::from(a)), default: None, rest: false }
+    }
+    fn dparam(a: &str, d: Expr) -> FormalParam {
+        FormalParam { pattern: ParamPattern::Ident(Atom::from(a)), default: Some(d), rest: false }
+    }
+    fn restp(a: &str) -> FormalParam {
+        FormalParam { pattern: ParamPattern::Ident(Atom::from(a)), default: None, rest: true }
+    }
+    fn method(name: &str, params: Vec<FormalParam>, body: Vec<Stmt>) -> ClassElement {
+        ClassElement { key: PropKey::Ident(Atom::from(name)), kind: ClassElementKind::Method(fdef(Some(name), params, block_(body), false, false)), is_static: false }
+    }
+    fn field(name: &str, init: Expr) -> ClassElement {
+        ClassElement { key: PropKey::Ident(Atom::from(name)), kind: ClassElementKind::Field(ClassField { init: Some(init) }), is_static: false }
+    }
+    fn field_s(name: &str, init: Expr) -> ClassElement {
+        ClassElement { key: PropKey::Ident(Atom::from(name)), kind: ClassElementKind::Field(ClassField { init: Some(init) }), is_static: true }
+    }
+    fn cls_stmt(name: &str, super_class: Option<Expr>, elements: Vec<ClassElement>) -> Stmt {
+        Stmt::ClassDef(Rc::new(ClassDecl { name: Some(Atom::from(name)), super_class, elements, scope: scope(), loc: L }))
+    }
+
+    // ——— harness ———
+
+    fn ctx() -> Context {
+        Context::new()
+    }
+    fn root() -> ExecCtx {
+        ExecCtx::new(Environment::new(None, true), JSValue::Undefined)
+    }
+    /// Run statements in a fresh root var scope; returns (last, ec).
+    fn run(cx: &mut Context, stmts: &[Stmt]) -> (JSValue, ExecCtx) {
+        let mut ec = root();
+        hoist_var_scope(cx, stmts, &ec.env);
+        let mut last = JSValue::Undefined;
+        for st in stmts {
+            last = eval_stmt(cx, &mut ec, st).expect("statement must not throw");
+        }
+        (last, ec)
+    }
+    fn ev(cx: &mut Context, ec: &mut ExecCtx, e: Expr) -> JSValue {
+        eval_expr(cx, ec, &e).expect("expression must not throw")
+    }
+    fn ev0(cx: &mut Context, e: Expr) -> JSValue {
+        let mut ec = root();
+        eval_expr(cx, &mut ec, &e).expect("expression must not throw")
+    }
+    /// A call whose callee is already a live function value.
+    fn invoke(cx: &mut Context, f: &JSValue, args: &[JSValue]) -> JSValue {
+        cx.call(f.clone(), JSValue::Undefined, args).expect("call must not throw")
+    }
+    fn vn(x: f64) -> JSValue {
+        JSValue::number(x)
+    }
+
+    fn n(v: JSValue) -> f64 {
+        match v {
+            JSValue::Number(x) => x,
+            other => panic!("expected number, got {other:?}"),
+        }
+    }
+    fn s(v: JSValue) -> String {
+        match v {
+            JSValue::Str(x) => x.to_string(),
+            other => panic!("expected string, got {other:?}"),
+        }
+    }
+    fn boo(v: JSValue) -> bool {
+        match v {
+            JSValue::Bool(x) => x,
+            other => panic!("expected boolean, got {other:?}"),
+        }
+    }
+    fn undef(v: JSValue) -> bool {
+        v.is_undefined()
+    }
+    fn elems(cx: &mut Context, v: JSValue) -> Vec<JSValue> {
+        let o = v.as_object().expect("array expected");
+        cx.array_elems(o)
+    }
+    fn nums(v: &[JSValue]) -> Vec<f64> {
+        v.iter().map(|x| n(x.clone())).collect()
+    }
+
+    // ——— arithmetic & relational ———
+
+    #[test]
+    fn arithmetic() {
+        let mut cx = ctx();
+        assert_eq!(n(ev0(&mut cx, bin(BinaryOp::Add, num(2.0), num(3.0)))), 5.0);
+        assert_eq!(n(ev0(&mut cx, bin(BinaryOp::Sub, num(9.0), num(4.0)))), 5.0);
+        assert_eq!(n(ev0(&mut cx, bin(BinaryOp::Mul, num(6.0), num(7.0)))), 42.0);
+        assert_eq!(n(ev0(&mut cx, bin(BinaryOp::Div, num(1.0), num(4.0)))), 0.25);
+        assert_eq!(n(ev0(&mut cx, bin(BinaryOp::Mod, num(17.0), num(5.0)))), 2.0);
+        assert_eq!(n(ev0(&mut cx, bin(BinaryOp::Pow, num(2.0), num(10.0)))), 1024.0);
+        let pinf = n(ev0(&mut cx, bin(BinaryOp::Div, num(1.0), num(0.0))));
+        let ninf = n(ev0(&mut cx, bin(BinaryOp::Div, num(-1.0), num(0.0))));
+        assert!(pinf.is_infinite() && pinf > 0.0);
+        assert!(ninf.is_infinite() && ninf < 0.0);
+        assert!(n(ev0(&mut cx, bin(BinaryOp::Div, num(0.0), num(0.0)))).is_nan());
+        assert_eq!(n(ev0(&mut cx, bin(BinaryOp::Mod, num(-7.0), num(3.0)))), -1.0);
+    }
+
+    #[test]
+    fn relational_and_nan() {
+        let mut cx = ctx();
+        let nan = num(f64::NAN);
+        assert!(!boo(ev0(&mut cx, bin(BinaryOp::Lt, nan.clone(), num(1.0)))));
+        assert!(!boo(ev0(&mut cx, bin(BinaryOp::Ge, nan.clone(), num(1.0)))));
+        assert!(boo(ev0(&mut cx, bin(BinaryOp::SNe, nan, num(1.0)))));
+        assert!(boo(ev0(&mut cx, bin(BinaryOp::Lt, str_("a"), str_("b")))));
+        assert!(boo(ev0(&mut cx, bin(BinaryOp::Le, str_("b"), str_("b")))));
+        assert!(boo(ev0(&mut cx, bin(BinaryOp::Gt, num(2.0), str_("1")))));
+    }
+
+    // ——— string concatenation ———
+
+    #[test]
+    fn string_concat() {
+        let mut cx = ctx();
+        assert_eq!(s(ev0(&mut cx, bin(BinaryOp::Add, str_("a"), str_("b")))), "ab");
+        assert_eq!(s(ev0(&mut cx, bin(BinaryOp::Add, str_("x"), num(1.0)))), "x1");
+        assert_eq!(s(ev0(&mut cx, bin(BinaryOp::Add, num(1.0), str_("x")))), "1x");
+        assert_eq!(s(ev0(&mut cx, bin(BinaryOp::Add, str_("n="), nul()))), "n=null");
+        assert_eq!(n(ev0(&mut cx, bin(BinaryOp::Add, num(2.0), num(3.0)))), 5.0);
+        assert_eq!(s(ev0(&mut cx, bin(BinaryOp::Add, str_("a"), arr(vec![])))), "a");
+    }
+
+    // ——— unary ———
+
+    #[test]
+    fn unary_typeof() {
+        let mut cx = ctx();
+        assert_eq!(s(ev0(&mut cx, un(UnaryOp::TypeOf, id("nope")))), "undefined");
+        assert_eq!(s(ev0(&mut cx, un(UnaryOp::TypeOf, num(1.0)))), "number");
+        assert_eq!(s(ev0(&mut cx, un(UnaryOp::TypeOf, str_("x")))), "string");
+        assert_eq!(s(ev0(&mut cx, un(UnaryOp::TypeOf, nul()))), "object");
+        assert_eq!(s(ev0(&mut cx, un(UnaryOp::TypeOf, bool_(true)))), "boolean");
+        assert!(undef(ev0(&mut cx, un(UnaryOp::Void, num(1.0)))));
+    }
+
+    #[test]
+    fn unary_ops() {
+        let mut cx = ctx();
+        assert_eq!(n(ev0(&mut cx, un(UnaryOp::Neg, num(5.0)))), -5.0);
+        assert_eq!(n(ev0(&mut cx, un(UnaryOp::Pos, str_("42")))), 42.0);
+        assert!(boo(ev0(&mut cx, un(UnaryOp::Not, num(0.0)))));
+        assert!(boo(ev0(&mut cx, un(UnaryOp::Not, str_("")))));
+        assert_eq!(n(ev0(&mut cx, un(UnaryOp::BNot, num(0.0)))), -1.0);
+        assert_eq!(n(ev0(&mut cx, un(UnaryOp::BNot, num(5.0)))), -6.0);
+    }
+
+    // ——— equality matrix ———
+
+    #[test]
+    fn loose_and_strict_equality() {
+        let mut cx = ctx();
+        assert!(boo(ev0(&mut cx, bin(BinaryOp::Eq, num(0.0), str_("")))));
+        assert!(boo(ev0(&mut cx, bin(BinaryOp::Eq, bool_(false), str_("0")))));
+        assert!(boo(ev0(&mut cx, bin(BinaryOp::Eq, nul(), undf()))));
+        assert!(!boo(ev0(&mut cx, bin(BinaryOp::Eq, nul(), bool_(false)))));
+        assert!(!boo(ev0(&mut cx, bin(BinaryOp::Eq, undf(), bool_(false)))));
+        assert!(boo(ev0(&mut cx, bin(BinaryOp::Eq, num(1.0), bool_(true)))));
+        assert!(boo(ev0(&mut cx, bin(BinaryOp::Eq, str_("1"), bool_(true)))));
+        assert!(!boo(ev0(&mut cx, bin(BinaryOp::Seq, num(f64::NAN), num(f64::NAN)))));
+        assert!(boo(ev0(&mut cx, bin(BinaryOp::SNe, num(f64::NAN), num(f64::NAN)))));
+        assert!(boo(ev0(&mut cx, bin(BinaryOp::Seq, num(0.0), num(-0.0)))));
+        assert!(boo(ev0(&mut cx, bin(BinaryOp::Seq, str_("ab"), str_("ab")))));
+        assert!(!boo(ev0(&mut cx, bin(BinaryOp::Seq, str_("ab"), str_("AB")))));
+    }
+
+    // ——— bitwise ———
+
+    #[test]
+    fn bitwise() {
+        let mut cx = ctx();
+        assert_eq!(n(ev0(&mut cx, bin(BinaryOp::BitAnd, num(6.0), num(3.0)))), 2.0);
+        assert_eq!(n(ev0(&mut cx, bin(BinaryOp::BitOr, num(6.0), num(3.0)))), 7.0);
+        assert_eq!(n(ev0(&mut cx, bin(BinaryOp::BitXor, num(6.0), num(3.0)))), 5.0);
+        assert_eq!(n(ev0(&mut cx, bin(BinaryOp::Shl, num(1.0), num(10.0)))), 1024.0);
+        assert_eq!(n(ev0(&mut cx, bin(BinaryOp::Shr, num(-1.0), num(31.0)))), -1.0);
+        assert_eq!(n(ev0(&mut cx, bin(BinaryOp::Ushr, num(-1.0), num(0.0)))), 4294967295.0);
+        assert_eq!(n(ev0(&mut cx, bin(BinaryOp::Ushr, num(-8.0), num(2.0)))), 1073741822.0);
+    }
+
+    // ——— update / delete ———
+
+    #[test]
+    fn update_pre_post() {
+        let mut cx = ctx();
+        let (_, mut ec) = run(&mut cx, &[decl(VarKind::Var, "i", Some(num(5.0)))]);
+        assert_eq!(n(ev(&mut cx, &mut ec, upd(true, true, id("i")))), 6.0);
+        assert_eq!(n(ev(&mut cx, &mut ec, upd(false, true, id("i")))), 6.0);
+        assert_eq!(n(ev(&mut cx, &mut ec, id("i"))), 7.0);
+        assert_eq!(n(ev(&mut cx, &mut ec, upd(true, false, id("i")))), 6.0);
+        // inside an array literal: [i++, i]
+        let a = ev(&mut cx, &mut ec, arr(vec![e_(upd(false, true, id("i"))), e_(id("i"))]));
+        assert_eq!(nums(&elems(&mut cx, a)), vec![6.0, 7.0]);
+    }
+
+    #[test]
+    fn member_update_and_delete() {
+        let mut cx = ctx();
+        let (_, mut ec) = run(&mut cx, &[decl(VarKind::Var, "o", Some(obj(vec![kv("x", num(10.0))])))]);
+        assert_eq!(n(ev(&mut cx, &mut ec, upd(true, true, mem(id("o"), "x")))), 11.0);
+        assert_eq!(n(ev(&mut cx, &mut ec, mem(id("o"), "x"))), 11.0);
+        assert!(boo(ev(&mut cx, &mut ec, un(UnaryOp::Delete, mem(id("o"), "x")))));
+        assert!(undef(ev(&mut cx, &mut ec, mem(id("o"), "x"))));
+    }
+
+    // ——— calls / closures ———
+
+    #[test]
+    fn spread_call() {
+        let mut cx = ctx();
+        let sum3 = arrow(vec![param("a"), param("b"), param("c")], bin(BinaryOp::Add, id("a"), bin(BinaryOp::Add, id("b"), id("c"))));
+        let args = arr(vec![e_(num(1.0)), e_(num(2.0)), e_(num(3.0))]);
+        assert_eq!(n(ev0(&mut cx, call_spread(sum3, &[args]))), 6.0);
+    }
+
+    #[test]
+    fn iife_closure_counter() {
+        let mut cx = ctx();
+        assert_eq!(n(ev0(&mut cx, call(arrow(vec![], num(7.0)), &[]))), 7.0);
+        // (() => { let n = 0; return () => ++n })(), called twice
+        let body = vec![decl(VarKind::Let, "n", Some(num(0.0))), ret(arrow(vec![], upd(true, true, id("n"))))];
+        let counter = ev0(&mut cx, call(arrow_blk(vec![], body), &[]));
+        assert_eq!(n(invoke(&mut cx, &counter, &[])), 1.0);
+        assert_eq!(n(invoke(&mut cx, &counter, &[])), 2.0);
+    }
+
+    #[test]
+    fn rest_default_params_and_length() {
+        let mut cx = ctx();
+        let body = vec![ret(arr(vec![e_(id("a")), e_(id("b")), e_(mem(id("r"), "length"))]))];
+        let f = fun(Some("f"), vec![param("a"), dparam("b", num(5.0)), restp("r")], body);
+        let fv = ev0(&mut cx, f);
+        let r1 = invoke(&mut cx, &fv, &[vn(1.0)]);
+        assert_eq!(nums(&elems(&mut cx, r1)), vec![1.0, 5.0, 0.0]);
+        let r2 = invoke(&mut cx, &fv, &[vn(1.0), vn(2.0), vn(3.0), vn(4.0)]);
+        assert_eq!(nums(&elems(&mut cx, r2)), vec![1.0, 2.0, 2.0]);
+        assert_eq!(n(cx.get(fv, JSValue::from("length")).unwrap()), 1.0);
+    }
+
+    #[test]
+    fn arguments_length() {
+        let mut cx = ctx();
+        let f = fun(None, vec![], vec![ret(mem(id("arguments"), "length"))]);
+        let fv = ev0(&mut cx, f);
+        assert_eq!(n(invoke(&mut cx, &fv, &[vn(1.0), vn(2.0), vn(3.0)])), 3.0);
+        assert_eq!(n(invoke(&mut cx, &fv, &[])), 0.0);
+    }
+
+    // ——— logical ———
+
+    #[test]
+    fn logical_operators() {
+        let mut cx = ctx();
+        assert_eq!(n(ev0(&mut cx, log(LogicalOp::And, num(1.0), num(2.0)))), 2.0);
+        assert_eq!(n(ev0(&mut cx, log(LogicalOp::And, num(0.0), num(2.0)))), 0.0);
+        assert_eq!(n(ev0(&mut cx, log(LogicalOp::Or, num(0.0), num(3.0)))), 3.0);
+        assert_eq!(s(ev0(&mut cx, log(LogicalOp::Or, str_("keep"), num(3.0)))), "keep");
+        assert_eq!(n(ev0(&mut cx, log(LogicalOp::Coalesce, num(0.0), num(9.0)))), 0.0);
+        assert_eq!(n(ev0(&mut cx, log(LogicalOp::Coalesce, nul(), num(9.0)))), 9.0);
+        assert!(undef(ev0(&mut cx, log(LogicalOp::Coalesce, nul(), undf()))));
+        // short-circuit: rhs never evaluated (`ghost` is undeclared)
+        assert_eq!(n(ev0(&mut cx, log(LogicalOp::Or, num(1.0), id("ghost")))), 1.0);
+        assert_eq!(n(ev0(&mut cx, log(LogicalOp::And, num(0.0), id("ghost")))), 0.0);
+        assert!(matches!(eval_expr(&mut cx, &mut root(), &log(LogicalOp::And, num(1.0), id("ghost"))), Err(JsError::Reference(_))));
+    }
+
+    #[test]
+    fn logical_assignment() {
+        let mut cx = ctx();
+        let (_, mut ec) = run(&mut cx, &[decl(VarKind::Var, "x", Some(nul())), decl(VarKind::Var, "y", Some(num(0.0)))]);
+        assert_eq!(n(ev(&mut cx, &mut ec, assign(AssignOp::Or, "x", num(1.0)))), 1.0);
+        assert_eq!(n(ev(&mut cx, &mut ec, assign(AssignOp::Coalesce, "x", num(2.0)))), 1.0);
+        // ?? leaves a falsy-but-present value alone
+        assert_eq!(n(ev(&mut cx, &mut ec, assign(AssignOp::Coalesce, "y", num(7.0)))), 0.0);
+        // &&= assigns only through a truthy base
+        assert_eq!(n(ev(&mut cx, &mut ec, assign(AssignOp::And, "y", num(5.0)))), 0.0);
+        assert_eq!(n(ev(&mut cx, &mut ec, id("y"))), 0.0);
+        assert_eq!(n(ev(&mut cx, &mut ec, assign(AssignOp::And, "x", num(5.0)))), 5.0);
+    }
+
+    #[test]
+    fn compound_assign_ops() {
+        let mut cx = ctx();
+        let (_, mut ec) = run(&mut cx, &[decl(VarKind::Var, "a", Some(num(10.0))), decl(VarKind::Var, "t", Some(str_("a")))]);
+        assert_eq!(n(ev(&mut cx, &mut ec, assign(AssignOp::Add, "a", num(5.0)))), 15.0);
+        assert_eq!(n(ev(&mut cx, &mut ec, assign(AssignOp::Sub, "a", num(3.0)))), 12.0);
+        assert_eq!(n(ev(&mut cx, &mut ec, assign(AssignOp::Mul, "a", num(2.0)))), 24.0);
+        assert_eq!(n(ev(&mut cx, &mut ec, assign(AssignOp::Div, "a", num(4.0)))), 6.0);
+        assert_eq!(n(ev(&mut cx, &mut ec, assign(AssignOp::Mod, "a", num(4.0)))), 2.0);
+        assert_eq!(n(ev(&mut cx, &mut ec, assign(AssignOp::Pow, "a", num(3.0)))), 8.0);
+        assert_eq!(n(ev(&mut cx, &mut ec, assign(AssignOp::Shl, "a", num(1.0)))), 16.0);
+        assert_eq!(n(ev(&mut cx, &mut ec, assign(AssignOp::BitOr, "a", num(1.0)))), 17.0);
+        assert_eq!(s(ev(&mut cx, &mut ec, assign(AssignOp::Add, "t", num(1.0)))), "a1");
+    }
+
+    // ——— optional chaining ———
+
+    #[test]
+    fn optional_chain_bails() {
+        let mut cx = ctx();
+        let (_, mut ec) = run(&mut cx, &[decl(VarKind::Var, "o", Some(nul())), decl(VarKind::Var, "hit", Some(bool_(false)))]);
+        assert!(undef(ev(&mut cx, &mut ec, memq(id("o"), "b"))));
+        assert!(undef(ev(&mut cx, &mut ec, memq(memq(id("o"), "b"), "c"))));
+        assert!(undef(ev(&mut cx, &mut ec, callq(memq(id("o"), "f"), &[]))));
+        // nothing after the bail ran; the latch cleared at the next statement
+        assert!(!boo(ev(&mut cx, &mut ec, id("hit"))));
+        assert_eq!(n(ev(&mut cx, &mut ec, bin(BinaryOp::Add, num(1.0), num(2.0)))), 3.0);
+    }
+
+    #[test]
+    fn optional_chain_passes_through() {
+        let mut cx = ctx();
+        let deep = obj(vec![kv("b", obj(vec![kv("c", num(42.0))]))]);
+        let (_, mut ec) = run(&mut cx, &[decl(VarKind::Var, "o", Some(deep))]);
+        assert_eq!(n(ev(&mut cx, &mut ec, memq(memq(id("o"), "b"), "c"))), 42.0);
+        assert!(undef(ev(&mut cx, &mut ec, memq(memq(id("o"), "b"), "missing"))));
+    }
+
+    // ——— template literals ———
+
+    #[test]
+    fn template_literal() {
+        let mut cx = ctx();
+        let two = bin(BinaryOp::Add, num(1.0), num(1.0));
+        assert_eq!(s(ev0(&mut cx, tmpl(&["a", "b"], vec![two]))), "a2b");
+        assert_eq!(s(ev0(&mut cx, tmpl(&["x=", ""], vec![nul()]))), "x=null");
+        assert_eq!(s(ev0(&mut cx, tmpl(&["plain"], vec![]))), "plain");
+    }
+
+    // ——— destructuring ———
+
+    #[test]
+    fn array_destructure_defaults_rest_holes() {
+        let mut cx = ctx();
+        // let [a = 5, b = 7, ...r] = [1]
+        let p = Pattern::Array {
+            items: vec![
+                PatternItem::Default { target: Pattern::Ident(Atom::from("a")), default: num(5.0) },
+                PatternItem::Default { target: Pattern::Ident(Atom::from("b")), default: num(7.0) },
+            ],
+            rest: Some(Box::new(Pattern::Ident(Atom::from("r")))),
+        };
+        let (_, mut ec) = run(&mut cx, &[decl_p(VarKind::Let, p, arr(vec![e_(num(1.0))]))]);
+        assert_eq!(n(ev(&mut cx, &mut ec, id("a"))), 1.0);
+        assert_eq!(n(ev(&mut cx, &mut ec, id("b"))), 7.0);
+        let rv = ev(&mut cx, &mut ec, id("r"));
+        assert!(elems(&mut cx, rv).is_empty());
+        // rest captures the tail
+        let p2 = Pattern::Array { items: vec![PatternItem::Pat(Pattern::Ident(Atom::from("x")))], rest: Some(Box::new(Pattern::Ident(Atom::from("tail")))) };
+        let src = arr(vec![e_(num(1.0)), e_(num(2.0)), e_(num(3.0))]);
+        let (_, mut ec2) = run(&mut cx, &[decl_p(VarKind::Let, p2, src)]);
+        assert_eq!(n(ev(&mut cx, &mut ec2, id("x"))), 1.0);
+        let tailv = ev(&mut cx, &mut ec2, id("tail"));
+        assert_eq!(nums(&elems(&mut cx, tailv)), vec![2.0, 3.0]);
+        // hole + default on a short source
+        let p3 = Pattern::Array { items: vec![PatternItem::Hole, PatternItem::Default { target: Pattern::Ident(Atom::from("z")), default: num(9.0) }], rest: None };
+        let (_, mut ec3) = run(&mut cx, &[decl_p(VarKind::Let, p3, arr(vec![e_(num(1.0))]))]);
+        assert_eq!(n(ev(&mut cx, &mut ec3, id("z"))), 9.0);
+    }
+
+    #[test]
+    fn object_destructure_rename_default_rest() {
+        let mut cx = ctx();
+        let src = obj(vec![kv("a", num(1.0)), kv("b", num(2.0)), kv("c", num(3.0))]);
+        let props = vec![
+            ObjectPatProp { key: PropKey::Ident(Atom::from("a")), value: None, default: None },
+            ObjectPatProp { key: PropKey::Ident(Atom::from("b")), value: Some(id("bb")), default: Some(num(8.0)) },
+        ];
+        let p = Pattern::Object { props, rest: Some(Box::new(Pattern::Ident(Atom::from("rest")))) };
+        let (_, mut ec) = run(&mut cx, &[decl_p(VarKind::Let, p, src)]);
+        assert_eq!(n(ev(&mut cx, &mut ec, id("a"))), 1.0);
+        assert_eq!(n(ev(&mut cx, &mut ec, id("bb"))), 2.0);
+        let rest = ev(&mut cx, &mut ec, id("rest"));
+        assert_eq!(n(cx.get(rest.clone(), JSValue::from("c")).unwrap()), 3.0);
+        assert!(undef(cx.get(rest, JSValue::from("a")).unwrap()));
+        // renamed + missing → default fires
+        let p2 = Pattern::Object { props: vec![ObjectPatProp { key: PropKey::Ident(Atom::from("q")), value: Some(id("t")), default: Some(num(7.0)) }], rest: None };
+        let (_, mut ec2) = run(&mut cx, &[decl_p(VarKind::Let, p2, obj(vec![kv("other", num(1.0))]))]);
+        assert_eq!(n(ev(&mut cx, &mut ec2, id("t"))), 7.0);
+    }
+
+    #[test]
+    fn nested_default_ordering() {
+        let mut cx = ctx();
+        // let [p = 1, q = p + 1] = []  → defaults evaluate left-to-right
+        let dp = PatternItem::Default { target: Pattern::Ident(Atom::from("p")), default: num(1.0) };
+        let dq = PatternItem::Default { target: Pattern::Ident(Atom::from("q")), default: bin(BinaryOp::Add, id("p"), num(1.0)) };
+        let p = Pattern::Array { items: vec![dp, dq], rest: None };
+        let (_, mut ec) = run(&mut cx, &[decl_p(VarKind::Let, p, arr(vec![]))]);
+        assert_eq!(n(ev(&mut cx, &mut ec, id("p"))), 1.0);
+        assert_eq!(n(ev(&mut cx, &mut ec, id("q"))), 2.0);
+    }
+
+    #[test]
+    fn assignment_destructuring() {
+        let mut cx = ctx();
+        let (_, mut ec) = run(&mut cx, &[decl(VarKind::Var, "a", Some(num(0.0))), decl(VarKind::Var, "b", Some(num(0.0)))]);
+        // [a, b] = [1, 2]  → the completion value is the rhs (the array)
+        let p = Pattern::Array { items: vec![PatternItem::Pat(Pattern::Ident(Atom::from("a"))), PatternItem::Pat(Pattern::Ident(Atom::from("b")))], rest: None };
+        let src = arr(vec![e_(num(1.0)), e_(num(2.0))]);
+        let done = ev(&mut cx, &mut ec, assign_pat(p, src));
+        assert_eq!(nums(&elems(&mut cx, done)), vec![1.0, 2.0]);
+        assert_eq!(n(ev(&mut cx, &mut ec, id("a"))), 1.0);
+        assert_eq!(n(ev(&mut cx, &mut ec, id("b"))), 2.0);
+        // ({x} = {x: 7}) completes with the rhs object
+        let op = Pattern::Object { props: vec![ObjectPatProp { key: PropKey::Ident(Atom::from("x")), value: None, default: None }], rest: None };
+        let done2 = ev(&mut cx, &mut ec, assign_pat(op, obj(vec![kv("x", num(7.0))])));
+        assert!(done2.is_object());
+        assert_eq!(n(ev(&mut cx, &mut ec, id("x"))), 7.0);
+    }
+
+    // ——— object literals ———
+
+    #[test]
+    fn object_spread_and_computed_keys() {
+        let mut cx = ctx();
+        let (_, mut ec) = run(&mut cx, &[decl(VarKind::Var, "k", Some(str_("dyn")))]);
+        let props = vec![kv("a", num(1.0)), ospread(obj(vec![kv("b", num(2.0))])), ckv(id("k"), num(3.0))];
+        let o = ev(&mut cx, &mut ec, obj(props));
+        assert_eq!(n(cx.get(o.clone(), JSValue::from("a")).unwrap()), 1.0);
+        assert_eq!(n(cx.get(o.clone(), JSValue::from("b")).unwrap()), 2.0);
+        assert_eq!(n(cx.get(o, JSValue::from("dyn")).unwrap()), 3.0);
+        // spreading an array yields numeric keys
+        let o2 = ev(&mut cx, &mut ec, obj(vec![ospread(arr(vec![e_(num(7.0)), e_(num(8.0))]))]));
+        assert_eq!(n(cx.get(o2.clone(), JSValue::from("0")).unwrap()), 7.0);
+        assert_eq!(n(cx.get(o2, JSValue::from("1")).unwrap()), 8.0);
+    }
+
+    #[test]
+    fn object_literal_getter() {
+        let mut cx = ctx();
+        let g = fdef(None, vec![], block_(vec![ret(bin(BinaryOp::Add, mem(this_(), "v"), num(1.0)))]), false, false);
+        let props = vec![kv("v", num(41.0)), ObjectProp { key: PropKey::Ident(Atom::from("peek")), kind: ObjectPropKind::Getter(g) }];
+        let o = ev0(&mut cx, obj(props));
+        // cx.get fires the accessor with the object as receiver
+        assert_eq!(n(cx.get(o, JSValue::from("peek")).unwrap()), 42.0);
+    }
+
+    // ——— loops ———
+
+    #[test]
+    fn while_and_do_while() {
+        let mut cx = ctx();
+        let body = blk(vec![ex(assign(AssignOp::Add, "sum", id("i"))), ex(upd(true, true, id("i")))]);
+        let (_, mut ec) = run(
+            &mut cx,
+            &[decl(VarKind::Var, "i", Some(num(1.0))), decl(VarKind::Var, "sum", Some(num(0.0))), while_(bin(BinaryOp::Le, id("i"), num(5.0)), body)],
+        );
+        assert_eq!(n(ev(&mut cx, &mut ec, id("sum"))), 15.0);
+        // do-while body runs at least once
+        let (_, mut ec2) = run(&mut cx, &[decl(VarKind::Var, "n", Some(num(0.0))), dowhile(ex(assign(AssignOp::Add, "n", num(1.0))), bool_(false))]);
+        assert_eq!(n(ev(&mut cx, &mut ec2, id("n"))), 1.0);
+    }
+
+    #[test]
+    fn classic_for_break_continue() {
+        let mut cx = ctx();
+        // for (var i=0; i<10; i++) { if (i==3) continue; if (i>5) break; sum+=i }
+        let body = blk(vec![
+            if_(bin(BinaryOp::Eq, id("i"), num(3.0)), cont(None), None),
+            if_(bin(BinaryOp::Gt, id("i"), num(5.0)), brk(None), None),
+            ex(assign(AssignOp::Add, "sum", id("i"))),
+        ]);
+        let (_, mut ec) = run(
+            &mut cx,
+            &[decl(VarKind::Var, "sum", Some(num(0.0))), for_var("i", num(0.0), bin(BinaryOp::Lt, id("i"), num(10.0)), upd(false, true, id("i")), body)],
+        );
+        assert_eq!(n(ev(&mut cx, &mut ec, id("sum"))), 12.0); // 0+1+2+4+5
+    }
+
+    #[test]
+    fn per_iteration_let_closures() {
+        let mut cx = ctx();
+        let push = ex(call(mem(id("fns"), "push"), &[arrow(vec![], id("i"))]));
+        let (_, mut ec) = run(
+            &mut cx,
+            &[decl(VarKind::Var, "fns", Some(arr(vec![]))), for_let("i", num(0.0), bin(BinaryOp::Lt, id("i"), num(3.0)), upd(false, true, id("i")), push)],
+        );
+        let fns = ev(&mut cx, &mut ec, id("fns"));
+        let fo = cx.to_object(fns).unwrap();
+        let got: Vec<f64> = (0..3)
+            .map(|k| {
+                // canonical string index: `Context::to_property_key` takes
+                // string/symbol keys, so `arr[k]` goes through the string form
+                let f = cx.get(JSValue::Object(fo), JSValue::from(k.to_string().as_str())).unwrap();
+                n(invoke(&mut cx, &f, &[]))
+            })
+            .collect();
+        assert_eq!(got, vec![0.0, 1.0, 2.0]);
+    }
+
+    #[test]
+    fn for_of_over_native_array() {
+        let mut cx = ctx();
+        // graceful skip if the Array iterator is not installed in this build
+        let it_key = cx.realm().wks.iterator.clone();
+        let installed = cx.get(JSValue::Object(cx.realm().array_proto), it_key).map(|m| !m.is_undefined()).unwrap_or(false);
+        if !installed {
+            return;
+        }
+        let src = arr(vec![e_(num(10.0)), e_(num(20.0)), e_(num(30.0))]);
+        let (_, mut ec) = run(&mut cx, &[decl(VarKind::Var, "sum", Some(num(0.0))), for_of(AssignTarget::Ident(Atom::from("v"), L), src, ex(assign(AssignOp::Add, "sum", id("v"))))]);
+        assert_eq!(n(ev(&mut cx, &mut ec, id("sum"))), 60.0);
+        // destructuring head
+        let pair = Pattern::Array { items: vec![PatternItem::Pat(Pattern::Ident(Atom::from("a"))), PatternItem::Pat(Pattern::Ident(Atom::from("b")))], rest: None };
+        let src2 = arr(vec![e_(arr(vec![e_(num(1.0)), e_(num(2.0))])), e_(arr(vec![e_(num(3.0)), e_(num(4.0))]))]);
+        let addab = blk(vec![ex(assign(AssignOp::Add, "sum", bin(BinaryOp::Add, id("a"), id("b"))))]);
+        let (_, mut ec2) = run(&mut cx, &[decl(VarKind::Var, "sum", Some(num(0.0))), for_of(AssignTarget::Pattern(pair, L), src2, addab)]);
+        assert_eq!(n(ev(&mut cx, &mut ec2, id("sum"))), 10.0);
+    }
+
+    #[test]
+    fn for_in_keys_and_break() {
+        let mut cx = ctx();
+        let o = obj(vec![kv("a", num(1.0)), kv("b", num(2.0))]);
+        let body = blk(vec![ex(assign(AssignOp::Add, "cnt", num(1.0))), ex(assign(AssignOp::Add, "keys", id("k")))]);
+        let (_, mut ec) = run(&mut cx, &[decl(VarKind::Var, "cnt", Some(num(0.0))), decl(VarKind::Var, "keys", Some(str_(""))), for_in("k", o, body)]);
+        assert_eq!(n(ev(&mut cx, &mut ec, id("cnt"))), 2.0);
+        assert_eq!(s(ev(&mut cx, &mut ec, id("keys"))), "ab");
+        // early break stops after one key
+        let o2 = obj(vec![kv("a", num(1.0)), kv("b", num(2.0))]);
+        let body2 = blk(vec![ex(assign(AssignOp::Add, "cnt", num(1.0))), brk(None)]);
+        let (_, mut ec2) = run(&mut cx, &[decl(VarKind::Var, "cnt", Some(num(0.0))), for_in("k", o2, body2)]);
+        assert_eq!(n(ev(&mut cx, &mut ec2, id("cnt"))), 1.0);
+    }
+
+    #[test]
+    fn labeled_break_nested_loop() {
+        let mut cx = ctx();
+        // outer: for i { for j { if (j>0) break outer; hits++ } }
+        let inner_body = blk(vec![if_(bin(BinaryOp::Gt, id("j"), num(0.0)), brk(Some("outer")), None), ex(assign(AssignOp::Add, "hits", num(1.0)))]);
+        let inner = for_var("j", num(0.0), bin(BinaryOp::Lt, id("j"), num(3.0)), upd(false, true, id("j")), inner_body);
+        let outer = for_var("i", num(0.0), bin(BinaryOp::Lt, id("i"), num(3.0)), upd(false, true, id("i")), inner);
+        let (_, mut ec) = run(&mut cx, &[decl(VarKind::Var, "hits", Some(num(0.0))), labeled("outer", outer)]);
+        assert_eq!(n(ev(&mut cx, &mut ec, id("hits"))), 1.0);
+        // unlabeled break stops only the inner loop
+        let inner2 = for_var("j", num(0.0), bin(BinaryOp::Lt, id("j"), num(3.0)), upd(false, true, id("j")), brk(None));
+        let outer_body = blk(vec![ex(assign(AssignOp::Add, "hits", num(1.0))), inner2]);
+        let outer2 = for_var("i", num(0.0), bin(BinaryOp::Lt, id("i"), num(2.0)), upd(false, true, id("i")), outer_body);
+        let (_, mut ec2) = run(&mut cx, &[decl(VarKind::Var, "hits", Some(num(0.0))), outer2]);
+        assert_eq!(n(ev(&mut cx, &mut ec2, id("hits"))), 2.0);
+    }
+
+    // ——— switch ———
+
+    #[test]
+    fn switch_fallthru_default_loose_match() {
+        let mut cx = ctx();
+        let cases = vec![
+            case(Some(num(0.0)), vec![ex(assign(AssignOp::Add, "out", str_("a")))]),
+            case(Some(num(1.0)), vec![ex(assign(AssignOp::Add, "out", str_("b"))), ex(assign(AssignOp::Add, "out", str_("c"))), brk(None)]),
+            case(Some(num(2.0)), vec![ex(assign(AssignOp::Add, "out", str_("X")))]),
+            case(None, vec![ex(assign(AssignOp::Add, "out", str_("D")))]),
+        ];
+        let (_, mut ec) = run(&mut cx, &[decl(VarKind::Var, "out", Some(str_(""))), switch(num(1.0), cases)]);
+        assert_eq!(s(ev(&mut cx, &mut ec, id("out"))), "bc");
+        // unmatched → default, then fall through
+        let cases2 = vec![
+            case(Some(num(0.0)), vec![ex(assign(AssignOp::Add, "out", str_("a")))]),
+            case(None, vec![ex(assign(AssignOp::Add, "out", str_("D")))]),
+            case(None, vec![ex(assign(AssignOp::Add, "out", str_("E")))]),
+        ];
+        let (_, mut ec2) = run(&mut cx, &[decl(VarKind::Var, "out", Some(str_(""))), switch(num(7.0), cases2)]);
+        assert_eq!(s(ev(&mut cx, &mut ec2, id("out"))), "DE");
+        // case tests match loosely (== not ===)
+        let cases3 = vec![case(Some(num(1.0)), vec![ex(set("hit", bool_(true)))])];
+        let (_, mut ec3) = run(&mut cx, &[decl(VarKind::Var, "hit", Some(bool_(false))), switch(str_("1"), cases3)]);
+        assert!(boo(ev(&mut cx, &mut ec3, id("hit"))));
+    }
+
+    // ——— try / catch / finally ———
+
+    #[test]
+    fn try_catch_finally_order() {
+        let mut cx = ctx();
+        let body = vec![ex(assign(AssignOp::Add, "log", str_("1"))), throw(num(42.0)), ex(assign(AssignOp::Add, "log", str_("skip")))];
+        let catch_body = vec![ex(assign(AssignOp::Add, "log", str_("2")))];
+        let fin_body = vec![ex(assign(AssignOp::Add, "log", str_("3")))];
+        let target = Some(AssignTarget::Ident(Atom::from("e"), L));
+        let (v, mut ec) = run(
+            &mut cx,
+            &[decl(VarKind::Var, "log", Some(str_(""))), try_full(body, Some((target, catch_body)), Some(fin_body))],
+        );
+        assert_eq!(s(ev(&mut cx, &mut ec, id("log"))), "123");
+        // the try-statement completes with the catch block's value
+        assert_eq!(s(v), "12");
+    }
+
+    #[test]
+    fn catch_binding_and_unbound_form() {
+        let mut cx = ctx();
+        let catch_body = vec![ex(set("caught", id("err")))];
+        let target = Some(AssignTarget::Ident(Atom::from("err"), L));
+        let (_, mut ec) = run(
+            &mut cx,
+            &[decl(VarKind::Var, "caught", Some(str_(""))), try_full(vec![throw(str_("boom"))], Some((target, catch_body)), None)],
+        );
+        assert_eq!(s(ev(&mut cx, &mut ec, id("caught"))), "boom");
+        // catch without a binding still swallows the throw
+        let ran = ex(set("ran", bool_(true)));
+        let (v, mut ec2) = run(&mut cx, &[decl(VarKind::Var, "ran", Some(bool_(false))), try_full(vec![throw(num(1.0))], Some((None, vec![ran])), None)]);
+        assert!(boo(v));
+        assert!(boo(ev(&mut cx, &mut ec2, id("ran"))));
+    }
+
+    #[test]
+    fn finally_runs_and_can_override_completion() {
+        let mut cx = ctx();
+        // try { return 1 } finally { side = 9 }  → 1, side effect kept
+        let side = ex(set("side", num(9.0)));
+        let f = fun(Some("f"), vec![], vec![try_full(vec![ret(num(1.0))], None, Some(vec![side]))]);
+        let fv = ev0(&mut cx, f);
+        assert_eq!(n(invoke(&mut cx, &fv, &[])), 1.0);
+        // a return inside finally wins over the pending return
+        let fin2 = ret(num(2.0));
+        let g = fun(Some("g"), vec![], vec![try_full(vec![ret(num(1.0))], None, Some(vec![fin2]))]);
+        let gv = ev0(&mut cx, g);
+        assert_eq!(n(invoke(&mut cx, &gv, &[])), 2.0);
+        // finally can swallow a throw entirely
+        let fin3 = ret(num(3.0));
+        let h = fun(Some("h"), vec![], vec![try_full(vec![throw(num(1.0))], None, Some(vec![fin3]))]);
+        let hv = ev0(&mut cx, h);
+        assert_eq!(n(invoke(&mut cx, &hv, &[])), 3.0);
+    }
+
+    #[test]
+    fn catch_sees_engine_errors_as_error_objects() {
+        let mut cx = ctx();
+        let target = Some(AssignTarget::Ident(Atom::from("e"), L));
+        let kind_body = vec![ex(set("kind", mem(id("e"), "name")))];
+        let (_, mut ec) = run(
+            &mut cx,
+            &[decl(VarKind::Var, "kind", Some(str_(""))), try_full(vec![ex(mem(nul(), "nope"))], Some((target.clone(), kind_body)), None)],
+        );
+        assert_eq!(s(ev(&mut cx, &mut ec, id("kind"))), "TypeError");
+        // undeclared identifier → ReferenceError naming the identifier
+        let msg_body = vec![ex(set("msg", mem(id("e"), "message")))];
+        let (_, mut ec2) = run(
+            &mut cx,
+            &[decl(VarKind::Var, "msg", Some(str_(""))), try_full(vec![ex(id("ghost"))], Some((target, msg_body)), None)],
+        );
+        assert!(s(ev(&mut cx, &mut ec2, id("msg"))).contains("ghost"));
+    }
+
+    #[test]
+    fn tdz_let_before_declaration() {
+        let mut cx = ctx();
+        let mut ec = root();
+        let use_then_decl = blk(vec![ex(id("x")), decl(VarKind::Let, "x", Some(num(1.0)))]);
+        let r = eval_stmt(&mut cx, &mut ec, &use_then_decl);
+        assert!(matches!(r, Err(JsError::Reference(_))), "expected ReferenceError, got {r:?}");
+        // typeof on a declared-but-TDZ name still throws
+        let mut ec2 = root();
+        declare_let(&[decl(VarKind::Let, "x", Some(num(1.0)))], &ec2.env);
+        let r2 = eval_expr(&mut cx, &mut ec2, &un(UnaryOp::TypeOf, id("x")));
+        assert!(matches!(r2, Err(JsError::Reference(_))), "expected ReferenceError, got {r2:?}");
+        // after initialization the binding is live
+        let (_, mut ec3) = run(&mut cx, &[decl(VarKind::Let, "y", Some(num(2.0)))]);
+        assert_eq!(n(ev(&mut cx, &mut ec3, id("y"))), 2.0);
+    }
+
+    // ——— in / instanceof / new.target ———
+
+    #[test]
+    fn in_operator() {
+        let mut cx = ctx();
+        let o = obj(vec![kv("a", num(1.0))]);
+        assert!(boo(ev0(&mut cx, bin(BinaryOp::In, str_("a"), o.clone()))));
+        assert!(!boo(ev0(&mut cx, bin(BinaryOp::In, str_("b"), o))));
+        let nine = arr(vec![e_(num(9.0))]);
+        assert!(boo(ev0(&mut cx, bin(BinaryOp::In, num(0.0), nine))));
+    }
+
+    #[test]
+    fn instanceof_plain_constructor() {
+        let mut cx = ctx();
+        let mk = decl(VarKind::Var, "inst", Some(new_(id("P"), &[])));
+        let (_, mut ec) = run(&mut cx, &[cls_stmt("P", None, vec![]), mk]);
+        assert!(boo(ev(&mut cx, &mut ec, bin(BinaryOp::InstanceOf, id("inst"), id("P")))));
+        assert!(!boo(ev(&mut cx, &mut ec, bin(BinaryOp::InstanceOf, num(1.0), id("P")))));
+    }
+
+    #[test]
+    fn new_target_is_the_constructor() {
+        let mut cx = ctx();
+        // class K { constructor(){ this.ntype = typeof new.target } }
+        let ctor_body = vec![ex(set_mem(this_(), "ntype", un(UnaryOp::TypeOf, ntgt())))];
+        let (_, mut ec) = run(&mut cx, &[cls_stmt("K", None, vec![method("constructor", vec![], ctor_body)])]);
+        let inst = ev(&mut cx, &mut ec, new_(id("K"), &[]));
+        assert_eq!(s(cx.get(inst, JSValue::from("ntype")).unwrap()), "function");
+        // outside any construction new.target is undefined
+        assert!(undef(ev(&mut cx, &mut ec, ntgt())));
+    }
+
+    // ——— this / arrows / methods ———
+
+    #[test]
+    fn arrow_captures_defining_this() {
+        let mut cx = ctx();
+        let maker = fun(Some("maker"), vec![], vec![ret(arrow(vec![], mem(this_(), "x")))]);
+        let (_, mut ec) = run(&mut cx, &[decl(VarKind::Var, "holder", Some(obj(vec![kv("x", num(99.0))])))]);
+        let mv = ev(&mut cx, &mut ec, maker);
+        let holder = ev(&mut cx, &mut ec, id("holder"));
+        let f = cx.call(mv, holder, &[]).unwrap();
+        // even called with undefined, the arrow keeps the holder as `this`
+        assert_eq!(n(invoke(&mut cx, &f, &[])), 99.0);
+    }
+
+    #[test]
+    fn object_method_receiver() {
+        let mut cx = ctx();
+        let m = fdef(Some("get"), vec![], block_(vec![ret(mem(this_(), "v"))]), false, false);
+        let props = vec![ObjectProp { key: PropKey::Ident(Atom::from("get")), kind: ObjectPropKind::Method(m) }, kv("v", num(5.0))];
+        let (_, mut ec) = run(&mut cx, &[decl(VarKind::Var, "o", Some(obj(props)))]);
+        let o = ev(&mut cx, &mut ec, id("o"));
+        let f = cx.get(o.clone(), JSValue::from("get")).unwrap();
+        assert_eq!(n(cx.call(f, o, &[]).unwrap()), 5.0);
+    }
+
+    // ——— classes ———
+
+    #[test]
+    fn class_field_method_instanceof() {
+        let mut cx = ctx();
+        let speak = method("speak", vec![], vec![ret(bin(BinaryOp::Add, str_("woof "), mem(this_(), "name")))]);
+        let mk = decl(VarKind::Var, "inst", Some(new_(id("Dog"), &[])));
+        let (_, mut ec) = run(&mut cx, &[cls_stmt("Dog", None, vec![field("name", str_("rex")), speak]), mk]);
+        let inst = ev(&mut cx, &mut ec, id("inst"));
+        assert_eq!(s(cx.get(inst.clone(), JSValue::from("name")).unwrap()), "rex");
+        let speakf = cx.get(inst.clone(), JSValue::from("speak")).unwrap();
+        assert_eq!(s(cx.call(speakf, inst.clone(), &[]).unwrap()), "woof rex");
+        let instv = ev(&mut cx, &mut ec, id("inst"));
+        let dogf = ev(&mut cx, &mut ec, id("Dog"));
+        assert!(cx.instance_of(instv, dogf).unwrap());
+        let dogc = ev(&mut cx, &mut ec, id("Dog"));
+        assert_eq!(cx.typeof_value(dogc), "function");
+    }
+
+    #[test]
+    fn class_static_field_explicit_ctor() {
+        let mut cx = ctx();
+        let ctor = method("constructor", vec![param("x")], vec![ex(set_mem(this_(), "x", id("x")))]);
+        let (_, mut ec) = run(&mut cx, &[cls_stmt("C", None, vec![field_s("count", num(7.0)), ctor])]);
+        let cval = ev(&mut cx, &mut ec, id("C"));
+        assert_eq!(n(cx.get(cval.clone(), JSValue::from("count")).unwrap()), 7.0);
+        let inst = cx.construct(cval, &[vn(3.0)], None).unwrap();
+        assert_eq!(n(cx.get(inst, JSValue::from("x")).unwrap()), 3.0);
+    }
+
+    #[test]
+    fn class_extends_super_call_inherits_state() {
+        let mut cx = ctx();
+        let bctor = method("constructor", vec![param("v")], vec![ex(set_mem(this_(), "v", id("v")))]);
+        let bget = method("get", vec![], vec![ret(mem(this_(), "v"))]);
+        let dctor_body = vec![ex(super_call(&[num(5.0)])), ex(set_mem(this_(), "w", num(1.0)))];
+        let dctor = method("constructor", vec![], dctor_body);
+        let mk = decl(VarKind::Var, "inst", Some(new_(id("D"), &[])));
+        let (_, mut ec) = run(
+            &mut cx,
+            &[cls_stmt("B", None, vec![bctor, bget]), cls_stmt("D", Some(id("B")), vec![dctor]), mk],
+        );
+        let inst = ev(&mut cx, &mut ec, id("inst"));
+        assert_eq!(n(cx.get(inst.clone(), JSValue::from("v")).unwrap()), 5.0);
+        assert_eq!(n(cx.get(inst.clone(), JSValue::from("w")).unwrap()), 1.0);
+        let getf = cx.get(inst.clone(), JSValue::from("get")).unwrap();
+        let got = cx.call(getf, inst.clone(), &[]).unwrap();
+        assert_eq!(n(got), 5.0);
+        let bctorv = ev(&mut cx, &mut ec, id("B"));
+        let dctorv = ev(&mut cx, &mut ec, id("D"));
+        assert!(cx.instance_of(inst.clone(), bctorv).unwrap());
+        assert!(cx.instance_of(inst, dctorv).unwrap());
+    }
+
+    #[test]
+    fn class_super_member_call() {
+        let mut cx = ctx();
+        // class D extends B { who(){ return "D:" + super.who() } }
+        let bwho = method("who", vec![], vec![ret(str_("B"))]);
+        let dbody = vec![ret(bin(BinaryOp::Add, str_("D:"), call(super_mem("who"), &[])))];
+        let dwho = method("who", vec![], dbody);
+        let mk = decl(VarKind::Var, "inst", Some(new_(id("D"), &[])));
+        let (_, mut ec) = run(&mut cx, &[cls_stmt("B", None, vec![bwho]), cls_stmt("D", Some(id("B")), vec![dwho]), mk]);
+        let inst = ev(&mut cx, &mut ec, id("inst"));
+        let who = cx.get(inst.clone(), JSValue::from("who")).unwrap();
+        assert_eq!(s(cx.call(who, inst, &[]).unwrap()), "D:B");
+    }
+
+    // ——— hoisting & scoping ———
+
+    #[test]
+    fn hoisting_var_and_function() {
+        let mut cx = ctx();
+        let fdef_stmt = Stmt::FunctionDef(fdef(Some("f"), vec![], block_(vec![ret(num(8.0))]), false, false));
+        let stmts = vec![
+            ex(set("first", id("x"))),
+            ex(set("called", call(id("f"), &[]))),
+            decl(VarKind::Var, "x", Some(num(3.0))),
+            fdef_stmt,
+        ];
+        let (_, mut ec) = run(&mut cx, &stmts);
+        assert!(undef(ev(&mut cx, &mut ec, id("first"))));
+        assert_eq!(n(ev(&mut cx, &mut ec, id("called"))), 8.0);
+        assert_eq!(n(ev(&mut cx, &mut ec, id("x"))), 3.0);
+    }
+
+    #[test]
+    fn block_scoping_let_vs_var() {
+        let mut cx = ctx();
+        let shadow = blk(vec![decl(VarKind::Let, "outer", Some(num(2.0)))]);
+        let (_, mut ec) = run(&mut cx, &[decl(VarKind::Var, "outer", Some(num(1.0))), shadow]);
+        assert_eq!(n(ev(&mut cx, &mut ec, id("outer"))), 1.0);
+        // `var` inside a block lands in the enclosing var scope
+        let inblock = blk(vec![decl(VarKind::Var, "w", Some(num(4.0)))]);
+        let (_, mut ec2) = run(&mut cx, &[inblock]);
+        assert_eq!(n(ev(&mut cx, &mut ec2, id("w"))), 4.0);
+    }
+
+    // ——— spine integration ———
+
+    #[test]
+    fn eval_program_last_value_and_throw() {
+        let mut cx = ctx();
+        let stmts = vec![decl(VarKind::Var, "a", Some(num(2.0))), ex(assign(AssignOp::Mul, "a", num(3.0))), ex(id("a"))];
+        let prog = Program { stmts, scope: scope(), strict: false, imports: Vec::new(), exports: Vec::new() };
+        assert_eq!(n(crate::runtime::eval_program(&mut cx, &prog).unwrap()), 6.0);
+        let prog2 = Program { stmts: vec![throw(str_("nope"))], scope: scope(), strict: false, imports: Vec::new(), exports: Vec::new() };
+        let r = crate::runtime::eval_program(&mut cx, &prog2);
+        assert!(matches!(r, Err(JsError::Throw(_))));
+        assert_eq!(s(r.unwrap_err().thrown_value()), "nope");
+    }
+
+    // ——— misc ———
+
+    #[test]
+    fn sequence_conditional_and_spread_literal() {
+        let mut cx = ctx();
+        assert_eq!(n(ev0(&mut cx, seq(vec![num(1.0), num(2.0), num(3.0)]))), 3.0);
+        assert_eq!(s(ev0(&mut cx, cond(bin(BinaryOp::Gt, num(2.0), num(1.0)), str_("y"), str_("n")))), "y");
+        let a = ev0(&mut cx, arr(vec![e_(num(1.0)), spr(arr(vec![e_(num(2.0)), e_(num(3.0))])), e_(num(4.0))]));
+        assert_eq!(nums(&elems(&mut cx, a)), vec![1.0, 2.0, 3.0, 4.0]);
+    }
+
+    #[test]
+    fn function_return_and_illegal_break() {
+        let mut cx = ctx();
+        // while (n>0) { sum+=n; n-- }  return sum
+        let body = vec![
+            decl(VarKind::Var, "sum", Some(num(0.0))),
+            while_(bin(BinaryOp::Gt, id("n"), num(0.0)), blk(vec![ex(assign(AssignOp::Add, "sum", id("n"))), ex(upd(false, false, id("n")))])),
+            ret(id("sum")),
+        ];
+        let f = fun(Some("f"), vec![param("n")], body);
+        let fv = ev0(&mut cx, f);
+        assert_eq!(n(invoke(&mut cx, &fv, &[vn(4.0)])), 10.0);
+        // a break escaping to function entry is a TypeError
+        let g = fun(Some("g"), vec![], vec![brk(None)]);
+        let gv = ev0(&mut cx, g);
+        assert!(matches!(cx.call(gv, JSValue::Undefined, &[]), Err(JsError::Type(_))));
+    }
+
+    #[test]
+    fn generators_and_await_rejected() {
+        let mut cx = ctx();
+        assert!(matches!(eval_expr(&mut cx, &mut root(), &Expr::Await(Box::new(num(1.0)), L)), Err(JsError::Type(_))));
+        let y = Expr::Yield { arg: None, delegate: false, loc: L };
+        assert!(matches!(eval_expr(&mut cx, &mut root(), &y), Err(JsError::Type(_))));
     }
 }
