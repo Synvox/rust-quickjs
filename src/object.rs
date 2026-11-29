@@ -282,6 +282,8 @@ pub struct FnData {
     pub name: Option<Atom>,
     pub class_ctor: bool,
     pub fields: Rc<Vec<crate::ast::ClassField>>,
+    /// captured `this` at creation for arrow functions
+    pub arrow_this: Option<JSValue>,
 }
 
 /// Array payload: dense fast path.

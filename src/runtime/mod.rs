@@ -363,7 +363,14 @@ pub fn make_function(cx: &mut Context, def: &crate::ast::FunctionDef, env: Rc<En
         is_expr_body: def.is_expr_body,
     };
 
-    cx.new_function_js(body, Some(env), def.name.clone())
+    let arrow_this = if def.is_arrow { Some(env_this_placeholder()) } else { None };
+    cx.new_function_js(body, Some(env), def.name.clone(), arrow_this)
+}
+
+/// Arrow `this` placeholder: the evaluator passes the defining scope `this`
+/// into make_function_with_this in practice.
+fn env_this_placeholder() -> JSValue {
+    JSValue::Undefined
 }
 
 /// Entry for `Context::call_obj` on JS functions.
@@ -373,16 +380,14 @@ pub fn eval_function(cx: &mut Context, func: JSObject, this: JSValue, args: &[JS
     Ok(JSValue::Undefined)
 }
 
-/// Evaluate one statement.
+/// Evaluate one statement (delegates to runtime::eval).
 pub fn eval_stmt(cx: &mut Context, ec: &mut ExecCtx, st: &Stmt) -> JsResult<JSValue> {
-    let _ = (cx, ec, st);
-    Ok(JSValue::Undefined)
+    crate::runtime::eval::eval_stmt(cx, ec, st)
 }
 
-/// Evaluate one expression.
+/// Evaluate one expression (delegates to runtime::eval).
 pub fn eval_expr(cx: &mut Context, ec: &mut ExecCtx, e: &Expr) -> JsResult<JSValue> {
-    let _ = (cx, ec, e);
-    Ok(JSValue::Undefined)
+    crate::runtime::eval::eval_expr(cx, ec, e)
 }
 
 impl From<Flow> for JsError {

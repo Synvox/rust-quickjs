@@ -240,7 +240,7 @@ impl Context {
         })
     }
 
-    pub fn new_function_js(&mut self, body: crate::object::FnBody, env: Option<Rc<Environment>>, name: Option<Atom>) -> JSValue {
+    pub fn new_function_js(&mut self, body: crate::object::FnBody, env: Option<Rc<Environment>>, name: Option<Atom>, arrow_this: Option<JSValue>) -> JSValue {
         let length = body.params.iter().filter(|p| !p.rest && p.default.is_none()).count();
         let is_arrow = body.is_arrow;
         let is_gen = body.is_generator;
@@ -260,6 +260,7 @@ impl Context {
                 name: name.clone(),
                 class_ctor: false,
                 fields: Rc::new(Vec::new()),
+                arrow_this,
             },
         });
         if !is_arrow && !is_gen {
@@ -292,6 +293,7 @@ impl Context {
                 name: Some(name_a.clone()),
                 class_ctor: false,
                 fields: Rc::new(Vec::new()),
+                arrow_this: None,
             },
         });
         let nk = PropKey::Atom(self.intern("name"));
@@ -323,6 +325,7 @@ impl Context {
                 name: Some(name_a.clone()),
                 class_ctor: false,
                 fields: Rc::new(Vec::new()),
+                arrow_this: None,
             },
         });
         let po = self.alloc_proto(pk, pc, Some(self.realm.object_proto));
@@ -803,7 +806,7 @@ impl Context {
         }
         enum D {
             Native(NativeFn),
-            Js(Rc<crate::object::FnBody>, Option<Rc<Environment>>),
+            Js(Rc<crate::object::FnBody>, Option<Rc<Environment>>, Option<JSValue>),
             Recurse(JSObject, JSValue, Vec<JSValue>),
         }
         let d = match self.heap.get(func) {
@@ -814,7 +817,7 @@ impl Context {
                     let n = fd.name.as_ref().map(|a| a.as_str().to_string()).unwrap_or_default();
                     return Err(JsError::type_err(format!("Class constructor {n} cannot be invoked without 'new'")));
                 }
-                FnFlavor::Js(b) => D::Js(b.clone(), fd.env.clone()),
+                FnFlavor::Js(b) => D::Js(b.clone(), fd.env.clone(), fd.arrow_this.clone()),
                 FnFlavor::Bound { target, this: bt, args: ba } => {
                     let mut full = ba.clone();
                     full.extend_from_slice(args);
@@ -825,7 +828,8 @@ impl Context {
         };
         match d {
             D::Native(f) => f(self, this, args, func),
-            D::Js(body, env) => {
+            D::Js(body, env, arrow_this) => {
+                let this = if body.is_arrow { arrow_this.unwrap_or(this) } else { this };
                 self.call_depth += 1;
                 let r = crate::runtime::eval_function(self, func, this, args, env, &body);
                 self.call_depth -= 1;
@@ -1046,6 +1050,139 @@ impl Context {
     /// Throw with a fresh error object (kind e.g. "TypeError").
     pub fn throw_err(&mut self, kind: &str, msg: &str) -> JsError {
         JsError::Throw(crate::error::Thrown(self.new_error(kind, msg)))
+    }
+
+    // ——— enumeration ———
+
+    /// Own enumerable keys in ES order (dense array indices, strings, symbols).
+    pub fn own_keys(&mut self, o: JSObject) -> Vec<JSValue> {
+        let mut out = Vec::new();
+        match self.heap.get(o) {
+            Some(ObjectData::Array { data, props, .. }) => {
+                for i in 0..data.length as usize {
+                    out.push(JSValue::from(std::rc::Rc::<str>::from(i.to_string().as_str())));
+                }
+                for (k, p) in props.iter() {
+                    if p.flags().enumerable {
+                        if let PropKey::Atom(a) = k {
+                            if a.as_str() != "length" {
+                                out.push(JSValue::Str(a.0.clone()));
+                            }
+                        } else if let PropKey::Symbol(s) = k {
+                            out.push(JSValue::Object(s));
+                        }
+                    }
+                }
+            }
+            Some(od) => {
+                let props = match od {
+                    ObjectData::Ordinary { props, .. }
+                    | ObjectData::Function { props, .. }
+                    | ObjectData::Error { props, .. }
+                    | ObjectData::Wrapper { props, .. }
+                    | ObjectData::Date { props, .. }
+                    | ObjectData::RegExp { props, .. }
+                    | ObjectData::Map { props, .. }
+                    | ObjectData::Set { props, .. }
+                    | ObjectData::Weak { props, .. }
+                    | ObjectData::ArrayBuffer { props, .. }
+                    | ObjectData::TypedArray { props, .. }
+                    | ObjectData::DataView { props, .. }
+                    | ObjectData::Promise { props, .. } => props,
+                    _ => return out,
+                };
+                for (k, p) in props.iter() {
+                    if !p.flags().enumerable {
+                        continue;
+                    }
+                    match k {
+                        PropKey::Atom(a) => out.push(JSValue::Str(a.0.clone())),
+                        PropKey::Index(i) => out.push(JSValue::from(std::rc::Rc::<str>::from(i.to_string().as_str()))),
+                        PropKey::Symbol(s) => out.push(JSValue::Object(s)),
+                    }
+                }
+                // string wrapper char indices
+                if let ObjectData::Wrapper { prim: JSValue::Str(s), .. } = od {
+                    for i in 0..utf16_len(s) {
+                        out.insert(0, JSValue::from(std::rc::Rc::<str>::from(i.to_string().as_str())));
+                    }
+                }
+            }
+            None => {}
+        }
+        out
+    }
+
+    /// Own keys ignoring enumerability (Object.getOwnPropertyNames incl. length).
+    pub fn own_property_names(&mut self, o: JSObject) -> Vec<JSValue> {
+        let mut out = Vec::new();
+        match self.heap.get(o) {
+            Some(ObjectData::Array { data, props, .. }) => {
+                for i in 0..data.length as usize {
+                    out.push(JSValue::from(std::rc::Rc::<str>::from(i.to_string().as_str())));
+                }
+                for (k, _) in props.iter() {
+                    if let PropKey::Atom(a) = k {
+                        out.push(JSValue::Str(a.0.clone()));
+                    } else if let PropKey::Symbol(s) = k {
+                        out.push(JSValue::Object(s));
+                    }
+                }
+            }
+            Some(od) => {
+                let props = match od {
+                    ObjectData::Ordinary { props, .. }
+                    | ObjectData::Function { props, .. }
+                    | ObjectData::Error { props, .. }
+                    | ObjectData::Wrapper { props, .. }
+                    | ObjectData::Date { props, .. }
+                    | ObjectData::RegExp { props, .. }
+                    | ObjectData::Map { props, .. }
+                    | ObjectData::Set { props, .. }
+                    | ObjectData::Weak { props, .. }
+                    | ObjectData::ArrayBuffer { props, .. }
+                    | ObjectData::TypedArray { props, .. }
+                    | ObjectData::DataView { props, .. }
+                    | ObjectData::Promise { props, .. } => props,
+                    _ => return out,
+                };
+                for (k, _) in props.iter() {
+                    match k {
+                        PropKey::Atom(a) => out.push(JSValue::Str(a.0.clone())),
+                        PropKey::Index(i) => out.push(JSValue::from(std::rc::Rc::<str>::from(i.to_string().as_str()))),
+                        PropKey::Symbol(s) => out.push(JSValue::Object(s)),
+                    }
+                }
+            }
+            None => {}
+        }
+        out
+    }
+
+    /// for-in key set: enumerable own keys up the prototype chain.
+    pub fn for_in_keys(&mut self, o: JSObject) -> Vec<JSValue> {
+        let mut out = Vec::new();
+        let mut seen: Vec<String> = Vec::new();
+        let mut cur = Some(o);
+        while let Some(c) = cur {
+            for k in self.own_keys(c) {
+                if let JSValue::Str(s) = &k {
+                    let key: String = s.as_ref().into();
+                    if seen.contains(&key) {
+                        continue;
+                    }
+                    seen.push(key);
+                }
+                out.push(k);
+            }
+            cur = self.heap.proto_of(c).flatten();
+        }
+        out
+    }
+
+    /// Resolve a global `eval`-style realm ref (helper for builtins).
+    pub fn global_value(&self) -> JSValue {
+        JSValue::Object(self.realm.global)
     }
 }
 
