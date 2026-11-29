@@ -1,13 +1,13 @@
 //! `Number` constructor, statics and prototype.
 //!
-//! The formatting/parsing algorithms live in `crate::number`; this module wires
-//! them to the realm. `Number` is installed as a *callable* native (so
-//! `Number("42")` converts) that also honours `new Number(x)`: the constructor
-//! path is detected by `this` being the freshly allocated ordinary object whose
-//! prototype is `Number.prototype`, and answers with a `Number` wrapper object.
+//! Formatting/parsing algorithms live in `crate::number`; this module wires them
+//! to the realm. `Number` installs as a *callable* native (`Number("42")`
+//! converts) that also honours `new Number(x)`: the construct path is detected
+//! by `this` being the freshly-allocated ordinary instance whose prototype is
+//! `Number.prototype`, and answers with a boxed wrapper.
 //!
-//! `Number.prototype.toSource` is intentionally not installed — non-standard and
-//! optional in this engine's contract.
+//! `Number.prototype.toSource` is intentionally absent — non-standard, optional
+//! in this engine's contract.
 
 use crate::builtins::{attach_ctor, error::throw};
 use crate::context::{Context, Realm};
@@ -17,22 +17,33 @@ use crate::object::*;
 use crate::value::{Atom, JSValue};
 use std::rc::Rc;
 
+/// hidden + writable + configurable (method slots).
+const METHOD: PropFlags = PropFlags { writable: true, enumerable: false, configurable: true };
+
 pub fn install(cx: &mut Context, realm: &mut Realm) {
     let proto = realm.number_proto;
-    let ctor = native(cx, realm, "Number", 1, number_call);
-    cx.define_value(proto, PropKey::Atom(cx.intern("constructor")), ctor, PropFlags::HIDDEN_CONSTRUCTOR_FOR_PROTO);
-    m(cx, realm, proto, "valueOf", 0, value_of);
-    m(cx, realm, proto, "toString", 1, to_string);
-    m(cx, realm, proto, "toFixed", 1, to_fixed);
-    m(cx, realm, proto, "toPrecision", 1, to_precision);
+    let fproto = realm.function_proto;
+
+    let ctor = native(cx, "Number", 1, number_call, fproto);
+    def(cx, proto, "constructor", ctor.clone(), PropFlags::HIDDEN_CONSTRUCTOR_FOR_PROTO);
+    for (name, len, f) in [
+        ("valueOf", 0, value_of as crate::context::NativeFn),
+        ("toString", 1, to_string),
+        ("toFixed", 1, to_fixed),
+        ("toPrecision", 1, to_precision),
+    ] {
+        let m = native(cx, name, len, f, fproto);
+        def(cx, proto, name, m, METHOD);
+    }
     let tp_key = match realm.wks.to_primitive {
         JSValue::Object(o) => PropKey::Symbol(o),
         _ => unreachable!("Symbol.toPrimitive is pre-created"),
     };
-    cx.define_value(proto, tp_key, native(cx, realm, "[Symbol.toPrimitive]", 1, number_to_primitive), PropFlags::HIDDEN);
+    let tp = native(cx, "[Symbol.toPrimitive]", 1, number_to_primitive, fproto);
+    cx.define_value(proto, tp_key, tp, METHOD);
 
+    // statics: non-writable, non-enumerable, non-configurable
     let co = ctor.as_object().unwrap();
-    // statics: non-writable, non-enumerable, non-configurable (§19.1.1)
     for (name, v) in [
         ("EPSILON", f64::EPSILON),
         ("MAX_SAFE_INTEGER", 9007199254740991.0),
@@ -43,39 +54,46 @@ pub fn install(cx: &mut Context, realm: &mut Realm) {
         ("POSITIVE_INFINITY", f64::INFINITY),
         ("NEGATIVE_INFINITY", f64::NEG_INFINITY),
     ] {
-        cx.define_value(co, PropKey::Atom(cx.intern(name)), JSValue::number(v), PropFlags::READ_ONLY);
+        let k = PropKey::Atom(cx.intern(name));
+        cx.define_value(co, k, JSValue::number(v), PropFlags::READ_ONLY);
     }
-    m(cx, realm, co, "isInteger", 1, is_integer);
-    m(cx, realm, co, "isSafeInteger", 1, is_safe_integer);
-    m(cx, realm, co, "isNaN", 1, is_nan);
-    m(cx, realm, co, "isFinite", 1, is_finite);
-    m(cx, realm, co, "parseFloat", 1, parse_float);
-    m(cx, realm, co, "parseInt", 2, parse_int);
+    for (name, len, f) in [
+        ("isInteger", 1, is_integer as crate::context::NativeFn),
+        ("isSafeInteger", 1, is_safe_integer),
+        ("isNaN", 1, is_nan),
+        ("isFinite", 1, is_finite),
+        ("parseFloat", 1, parse_float),
+        ("parseInt", 2, parse_int),
+    ] {
+        let m = native(cx, name, len, f, fproto);
+        def(cx, co, name, m, METHOD);
+    }
 
     attach_ctor(cx, realm, "Number", ctor);
 }
 
-/// Native fn relinked onto the *passed* realm's `Function.prototype` (during
-/// installation `cx.realm()` is still the unpatched skeleton).
-fn native(cx: &mut Context, realm: &Realm, name: &str, length: usize, call: crate::context::NativeFn) -> JSValue {
+fn def(cx: &mut Context, o: JSObject, key: &str, val: JSValue, flags: PropFlags) {
+    let k = PropKey::Atom(cx.intern(key));
+    cx.define_value(o, k, val, flags);
+}
+
+fn native(cx: &mut Context, name: &str, length: usize, call: crate::context::NativeFn, fproto: JSObject) -> JSValue {
     let f = cx.new_native_fn(name, length, call, JSValue::Undefined);
     if let Some(ObjectData::Function { proto, .. }) = cx.heap.get_mut(f.as_object().unwrap()) {
-        *proto = Some(realm.function_proto);
+        *proto = Some(fproto);
     }
     f
 }
 
-/// Install `name` as a hidden method (the realm-linked flavour of `def_method`).
-fn m(cx: &mut Context, realm: &Realm, obj: JSObject, name: &str, length: usize, call: crate::context::NativeFn) {
-    let f = native(cx, realm, name, length, call);
-    cx.define_value(obj, PropKey::Atom(cx.intern(name)), f, PropFlags { writable: true, enumerable: false, configurable: true });
+fn str_val(s: &str) -> JSValue {
+    JSValue::from(Rc::<str>::from(s))
 }
 
 /// Number.prototype[Symbol.toPrimitive] (§21.1.3.7).
 fn number_to_primitive(cx: &mut Context, this: JSValue, args: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
     let n = number_this(cx, this)?;
     if matches!(args.first().and_then(|v| v.as_str()), Some("string")) {
-        return str_val(&num::to_js_string(n));
+        return Ok(str_val(&num::to_js_string(n)));
     }
     Ok(JSValue::number(n))
 }
@@ -102,11 +120,7 @@ pub fn heap_wrapper(cx: &mut Context, proto: JSObject, kind: ObjKind, class: &st
     }))
 }
 
-fn str_val(s: &str) -> JSValue {
-    JSValue::from(Rc::<str>::from(s))
-}
-
-/// `Number(x)` → primitive number; `new Number(x)` → boxed wrapper.
+/// `Number(x)` → primitive; `new Number(x)` → boxed wrapper.
 fn number_call(cx: &mut Context, this: JSValue, args: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
     let v = args.first().cloned().unwrap_or(JSValue::number(0.0));
     let n = cx.to_number(v)?;
@@ -117,8 +131,8 @@ fn number_call(cx: &mut Context, this: JSValue, args: &[JSValue], _f: JSObject) 
     Ok(JSValue::number(n))
 }
 
-/// `new Number(x)` reaches a callable native as a plain call whose `this` is the
-/// not-yet-initialised instance — identified by its prototype.
+/// `new Number(x)` reaches a callable native as a call whose `this` is the
+/// not-yet-initialised instance — identified by its (empty) ordinary payload.
 fn is_constructing(cx: &Context, this: JSValue) -> bool {
     match this {
         JSValue::Object(o) => matches!(cx.heap.get(o), Some(ObjectData::Ordinary { proto: Some(p), props, .. }) if *p == cx.realm().number_proto && props.is_empty()),
@@ -130,7 +144,7 @@ fn value_of(cx: &mut Context, this: JSValue, _args: &[JSValue], _f: JSObject) ->
     Ok(JSValue::number(number_this(cx, this)?))
 }
 
-/// `toString(radix)`; omitted/undefined radix is 10, fractional radix truncates.
+/// `toString(radix)`: omitted/undefined radix is 10; fractional truncates.
 fn to_string(cx: &mut Context, this: JSValue, args: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
     let n = number_this(cx, this)?;
     let r = match args.first() {
@@ -218,6 +232,13 @@ mod tests {
     use super::*;
     use crate::Context;
 
+    fn same(a: &JSValue, b: &JSValue) -> bool {
+        match (a, b) {
+            (JSValue::Object(x), JSValue::Object(y)) => x == y,
+            _ => a.same_value(b),
+        }
+    }
+
     fn g(cx: &mut Context, n: &str) -> JSValue {
         cx.get(cx.global_value(), JSValue::from(n)).unwrap()
     }
@@ -230,7 +251,7 @@ mod tests {
         v.as_number().unwrap_or(f64::NAN)
     }
 
-    fn s(v: JSValue) -> String {
+    fn sv(v: JSValue) -> String {
         match v {
             JSValue::Str(r) => r.to_string(),
             other => format!("{other:?}"),
@@ -247,20 +268,23 @@ mod tests {
         let mut cx = Context::new();
         let n = g(&mut cx, "Number");
         assert_eq!(cx.typeof_value(n.clone()), "function", "Number is callable");
-        assert_eq!(p(&mut cx, n.clone(), "length"), JSValue::int(1));
-        assert_eq!(s(p(&mut cx, n.clone(), "name")), "Number");
-        assert_eq!(p(&mut cx, n.clone(), "prototype"), JSValue::Object(cx.realm().number_proto));
-        assert_eq!(p(&mut cx, cx.realm().number_proto, "constructor"), n, "proto.constructor");
+        assert!(same(&p(&mut cx, n.clone(), "length"), &JSValue::int(1)));
+        assert_eq!(sv(p(&mut cx, n.clone(), "name")), "Number");
+        assert!(same(&p(&mut cx, n.clone(), "prototype"), &JSValue::Object(cx.realm().number_proto)));
+        let n2 = g(&mut cx, "Number");
+        assert!(same(&p(&mut cx, JSValue::Object(cx.realm().number_proto), "constructor"), &n2), "proto.constructor");
         assert_eq!(cx.heap.proto_of(cx.realm().number_proto).flatten(), Some(cx.realm().object_proto), "proto chain");
-        assert_eq!(cx.heap.proto_of(n.as_object().unwrap()).flatten(), Some(cx.realm().function_proto), "ctor linked to Function.prototype");
-        assert!(cx.realm().ctors.contains_key("Number"), "registered in realm.ctors");
-        assert!(cx.heap.own_prop(cx.realm().number_proto, &PropKey::Atom(cx.intern("toSource"))).is_none(), "toSource skipped");
+        assert_eq!(cx.heap.proto_of(n.as_object().unwrap()).flatten(), Some(cx.realm().function_proto), "ctor -> Function.prototype");
+        assert!(cx.realm().ctors.contains_key("Number"));
+        let no_ts = cx.heap.own_prop(cx.realm().number_proto, &PropKey::Atom(cx.intern("toSource"))).is_none();
+        assert!(no_ts, "toSource skipped");
     }
 
     #[test]
     fn statics() {
         let mut cx = Context::new();
         let n = g(&mut cx, "Number");
+        let co = n.as_object().unwrap();
         let cases: &[(&str, f64)] = &[
             ("EPSILON", f64::EPSILON),
             ("MAX_SAFE_INTEGER", 9007199254740991.0),
@@ -274,7 +298,7 @@ mod tests {
             assert_eq!(num(p(&mut cx, n.clone(), name)), *want, "{name}");
         }
         assert!(num(p(&mut cx, n.clone(), "NaN")).is_nan(), "Number.NaN");
-        let eps = cx.heap.own_prop(n.as_object().unwrap(), &PropKey::Atom(cx.intern("EPSILON"))).expect("EPSILON own");
+        let eps = cx.heap.own_prop(co, &PropKey::Atom(cx.intern("EPSILON"))).expect("EPSILON own");
         assert!(!eps.flags().writable && !eps.flags().enumerable && !eps.flags().configurable, "statics READ_ONLY");
     }
 
@@ -309,11 +333,14 @@ mod tests {
             ("isFinite", JSValue::Null, false),
         ];
         for (meth, arg, want) in cases {
-            let got = cx.call(p(&mut cx, n.clone(), meth), n.clone(), &[arg.clone()]).unwrap_or_else(|e| panic!("{meth}({arg:?}): {e}"));
+            let f = p(&mut cx, n.clone(), meth);
+            let got = cx.call(f, n.clone(), &[arg.clone()]).unwrap_or_else(|e| panic!("{meth}: {e}"));
             assert_eq!(got.as_bool(), Some(*want), "{meth}({arg:?})");
         }
-        assert_eq!(cx.call(p(&mut cx, n.clone(), "isInteger"), n.clone(), &[]).unwrap(), JSValue::FALSE, "no arg");
-        assert_eq!(cx.call(p(&mut cx, n, "isFinite"), n, &[]).unwrap(), JSValue::FALSE, "no arg");
+        let ii = p(&mut cx, n.clone(), "isInteger");
+        assert!(same(&cx.call(ii, n.clone(), &[]).unwrap(), &JSValue::FALSE), "isInteger() no arg");
+        let fin = p(&mut cx, n, "isFinite");
+        assert!(same(&cx.call(fin, n, &[]).unwrap(), &JSValue::FALSE), "isFinite() no arg");
     }
 
     #[test]
@@ -345,8 +372,10 @@ mod tests {
                 None => assert!(num(got).is_nan(), "{label}"),
             }
         }
-        assert_eq!(num(cx.call(n.clone(), JSValue::Undefined, &[]).unwrap()), 0.0, "no args -> +0");
-        assert_eq!(num(cx.call(n, JSValue::Undefined, &[JSValue::from("3"), JSValue::from("4")]).unwrap()), 3.0, "first arg only");
+        let z = cx.call(n.clone(), JSValue::Undefined, &[]).unwrap();
+        assert_eq!(num(z), 0.0, "no args -> +0");
+        let two = cx.call(n, JSValue::Undefined, &[JSValue::from("3"), JSValue::from("4")]).unwrap();
+        assert_eq!(num(two), 3.0, "first arg only");
     }
 
     #[test]
@@ -356,75 +385,81 @@ mod tests {
         let w = cx.construct(n.clone(), &[JSValue::from("12")], None).unwrap();
         assert!(w.is_object() && !w.is_number(), "new Number -> object");
         assert_eq!(cx.typeof_value(w.clone()), "object");
-        assert_eq!(s(cx.to_string(w.clone()).unwrap()), "12", "ToString(wrapper)");
+        assert_eq!(cx.to_string(w.clone()).unwrap().to_string(), "12", "ToString(wrapper)");
         assert_eq!(num(on(&mut cx, w.clone(), "valueOf", &[]).unwrap()), 12.0);
         assert!(cx.instance_of(w.clone(), n.clone()).unwrap(), "instanceof Number");
-        assert_eq!(num(cx.call(n.clone(), JSValue::Undefined, &[w.clone()]).unwrap()), 12.0, "Number(wrapper) unwraps");
-        assert_eq!(num(on(&mut cx, cx.construct(n.clone(), &[], None).unwrap(), "valueOf", &[]).unwrap()), 0.0, "new Number() -> 0");
+        assert_eq!(num(cx.call(n.clone(), JSValue::Undefined, &[w]).unwrap()), 12.0, "Number(wrapper) unwraps");
+        let z = cx.construct(n.clone(), &[], None).unwrap();
+        assert_eq!(num(on(&mut cx, z, "valueOf", &[]).unwrap()), 0.0, "new Number() -> 0");
         let nan = cx.construct(n.clone(), &[JSValue::NAN], None).unwrap();
         assert!(num(on(&mut cx, nan.clone(), "valueOf", &[]).unwrap()).is_nan());
-        assert_eq!(cx.call(p(&mut cx, n, "isNaN"), n, &[nan]).unwrap(), JSValue::FALSE, "boxed NaN is not NaN");
+        let isnan = p(&mut cx, n.clone(), "isNaN");
+        assert!(same(&cx.call(isnan, n.clone(), &[nan]).unwrap(), &JSValue::FALSE), "boxed NaN is not NaN");
     }
 
     #[test]
     fn to_string_radix_matrix() {
         let mut cx = Context::new();
-        let cases: &[(f64, Option<JSValue>, &str)] = &[
+        let cases: &[(f64, Option<u32>, &str)] = &[
             (255.0, None, "255"),
-            (255.0, Some(JSValue::uint(16)), "ff"),
-            (255.0, Some(JSValue::uint(2)), "11111111"),
-            (255.0, Some(JSValue::uint(8)), "377"),
-            (255.0, Some(JSValue::uint(36)), "73"),
-            (0.5, Some(JSValue::uint(2)), "0.1"),
-            (35.0, Some(JSValue::uint(36)), "z"),
-            (10.0, Some(JSValue::uint(2)), "1010"),
-            (-42.0, Some(JSValue::uint(16)), "-2a"),
-            (0.0, Some(JSValue::uint(8)), "0"),
-            (-0.0, Some(JSValue::uint(16)), "0"),
-            (1.0 / 3.0, Some(JSValue::uint(10)), "0.3333333333333333"),
-            (1e21, Some(JSValue::uint(10)), "1e+21"),
-            (1234.5, Some(JSValue::uint(16)), "4d2.8"),
-            (1.0, Some(JSValue::uint(3)), "1"),
-            (8.0, Some(JSValue::uint(8)), "10"),
+            (255.0, Some(16), "ff"),
+            (255.0, Some(2), "11111111"),
+            (255.0, Some(8), "377"),
+            (255.0, Some(36), "73"),
+            (0.5, Some(2), "0.1"),
+            (35.0, Some(36), "z"),
+            (10.0, Some(2), "1010"),
+            (-42.0, Some(16), "-2a"),
+            (0.0, Some(8), "0"),
+            (-0.0, Some(16), "0"),
+            (1.0 / 3.0, Some(10), "0.3333333333333333"),
+            (1e21, Some(10), "1e+21"),
+            (1234.5, Some(16), "4d2.8"),
+            (1.0, Some(3), "1"),
+            (8.0, Some(8), "10"),
             (0.0, None, "0"),
-            (-1.0, Some(JSValue::uint(2)), "-1"),
-            (1e-7, Some(JSValue::uint(10)), "1e-7"),
-            (0.000123, Some(JSValue::uint(10)), "0.000123"),
+            (-1.0, Some(2), "-1"),
+            (1e-7, Some(10), "1e-7"),
+            (0.000123, Some(10), "0.000123"),
         ];
-        for (n, radix, want) in cases {
-            let arg = radix.clone().unwrap_or(JSValue::Undefined);
-            let got = on(&mut cx, JSValue::number(*n), "toString", &[arg]).unwrap_or_else(|e| panic!("{n} radix {radix:?}: {e}"));
-            assert_eq!(s(got), *want, "({n}).toString({radix:?})");
+        for (v, radix, want) in cases {
+            let arg = radix.map(|r| JSValue::uint(r)).unwrap_or(JSValue::Undefined);
+            let got = on(&mut cx, JSValue::number(*v), "toString", &[arg]).unwrap_or_else(|e| panic!("{v} radix {radix:?}: {e}"));
+            assert_eq!(sv(got), *want, "({v}).toString({radix:?})");
         }
-        for bad in [JSValue::uint(1), JSValue::uint(37), JSValue::uint(0), JSValue::number(f64::INFINITY)] {
-            assert!(matches!(on(&mut cx, JSValue::number(1.0), "toString", &[bad.clone()]), Err(JsError::Throw(_))), "radix {bad:?} RangeError");
+        for bad in [1u32, 37, 0] {
+            let r = on(&mut cx, JSValue::number(1.0), "toString", &[JSValue::uint(bad)]);
+            assert!(matches!(r, Err(JsError::Throw(_))), "radix {bad} RangeError");
         }
-        assert_eq!(s(on(&mut cx, JSValue::number(255.0), "toString", &[JSValue::from("16")]).unwrap()), "ff", "string radix");
-        assert_eq!(s(on(&mut cx, JSValue::number(255.0), "toString", &[JSValue::number(16.9)]).unwrap()), "ff", "fractional radix truncates");
-        assert_eq!(s(on(&mut cx, JSValue::NAN, "toString", &[JSValue::uint(16)]).unwrap()), "NaN");
-        assert_eq!(s(on(&mut cx, JSValue::number(f64::NEG_INFINITY), "toString", &[JSValue::uint(2)]).unwrap()), "-Infinity");
-        assert!(matches!(on(&mut cx, JSValue::from("1"), "toString", &[]), Err(JsError::Throw(_))), "string receiver throws");
+        let inf = on(&mut cx, JSValue::number(1.0), "toString", &[JSValue::number(f64::INFINITY)]);
+        assert!(matches!(inf, Err(JsError::Throw(_))), "radix Infinity RangeError");
+        assert_eq!(sv(on(&mut cx, JSValue::number(255.0), "toString", &[JSValue::from("16")]).unwrap()), "ff", "string radix");
+        assert_eq!(sv(on(&mut cx, JSValue::number(255.0), "toString", &[JSValue::number(16.9)]).unwrap()), "ff", "fractional radix truncates");
+        assert_eq!(sv(on(&mut cx, JSValue::NAN, "toString", &[JSValue::uint(16)]).unwrap()), "NaN");
+        assert_eq!(sv(on(&mut cx, JSValue::number(f64::NEG_INFINITY), "toString", &[JSValue::uint(2)]).unwrap()), "-Infinity");
+        let badrecv = on(&mut cx, JSValue::from("1"), "toString", &[]);
+        assert!(matches!(badrecv, Err(JsError::Throw(_))), "string receiver throws");
     }
 
     #[test]
     fn to_fixed_and_precision() {
         let mut cx = Context::new();
-        assert_eq!(s(on(&mut cx, JSValue::number(1.234), "toFixed", &[JSValue::uint(2)]).unwrap()), "1.23");
-        assert_eq!(s(on(&mut cx, JSValue::number(2.5), "toFixed", &[JSValue::uint(0)]).unwrap()), "3");
-        assert_eq!(s(on(&mut cx, JSValue::number(1.0), "toFixed", &[]).unwrap()), "1", "omitted digits -> 0");
-        assert_eq!(s(on(&mut cx, JSValue::number(-0.0), "toFixed", &[JSValue::uint(2)]).unwrap()), "0.00");
-        assert_eq!(s(on(&mut cx, JSValue::number(1e21), "toFixed", &[JSValue::uint(2)]).unwrap()), "1e+21");
-        assert_eq!(s(on(&mut cx, JSValue::NAN, "toFixed", &[JSValue::uint(2)]).unwrap()), "NaN");
-        assert_eq!(s(on(&mut cx, JSValue::number(1234.5), "toFixed", &[JSValue::uint(1)]).unwrap()), "1234.5");
-        assert_eq!(s(on(&mut cx, JSValue::number(0.000123), "toFixed", &[JSValue::uint(4)]).unwrap()), "0.0001");
+        assert_eq!(sv(on(&mut cx, JSValue::number(1.234), "toFixed", &[JSValue::uint(2)]).unwrap()), "1.23");
+        assert_eq!(sv(on(&mut cx, JSValue::number(2.5), "toFixed", &[JSValue::uint(0)]).unwrap()), "3");
+        assert_eq!(sv(on(&mut cx, JSValue::number(1.0), "toFixed", &[]).unwrap()), "1", "omitted digits -> 0");
+        assert_eq!(sv(on(&mut cx, JSValue::number(-0.0), "toFixed", &[JSValue::uint(2)]).unwrap()), "0.00");
+        assert_eq!(sv(on(&mut cx, JSValue::number(1e21), "toFixed", &[JSValue::uint(2)]).unwrap()), "1e+21");
+        assert_eq!(sv(on(&mut cx, JSValue::NAN, "toFixed", &[JSValue::uint(2)]).unwrap()), "NaN");
+        assert_eq!(sv(on(&mut cx, JSValue::number(1234.5), "toFixed", &[JSValue::uint(1)]).unwrap()), "1234.5");
+        assert_eq!(sv(on(&mut cx, JSValue::number(0.000123), "toFixed", &[JSValue::uint(4)]).unwrap()), "0.0001");
         assert!(matches!(on(&mut cx, JSValue::number(1.0), "toFixed", &[JSValue::uint(101)]), Err(JsError::Throw(_))), "digits>100");
         assert!(matches!(on(&mut cx, JSValue::number(1.0), "toFixed", &[JSValue::int(-1)]), Err(JsError::Throw(_))), "digits<0");
-        assert_eq!(s(on(&mut cx, JSValue::number(123.456), "toPrecision", &[JSValue::uint(5)]).unwrap()), "123.46");
-        assert_eq!(s(on(&mut cx, JSValue::number(1000.0), "toPrecision", &[JSValue::uint(1)]).unwrap()), "1e+3");
-        assert_eq!(s(on(&mut cx, JSValue::number(0.000123), "toPrecision", &[JSValue::uint(3)]).unwrap()), "0.000123");
-        assert_eq!(s(on(&mut cx, JSValue::number(1.0), "toPrecision", &[]).unwrap()), "1", "omitted precision");
-        assert_eq!(s(on(&mut cx, JSValue::number(0.0), "toPrecision", &[JSValue::uint(3)]).unwrap()), "0.00");
-        assert_eq!(s(on(&mut cx, JSValue::number(1.0), "toPrecision", &[JSValue::from("3")]).unwrap()), "1.00", "string precision");
+        assert_eq!(sv(on(&mut cx, JSValue::number(123.456), "toPrecision", &[JSValue::uint(5)]).unwrap()), "123.46");
+        assert_eq!(sv(on(&mut cx, JSValue::number(1000.0), "toPrecision", &[JSValue::uint(1)]).unwrap()), "1e+3");
+        assert_eq!(sv(on(&mut cx, JSValue::number(0.000123), "toPrecision", &[JSValue::uint(3)]).unwrap()), "0.000123");
+        assert_eq!(sv(on(&mut cx, JSValue::number(1.0), "toPrecision", &[]).unwrap()), "1", "omitted precision");
+        assert_eq!(sv(on(&mut cx, JSValue::number(0.0), "toPrecision", &[JSValue::uint(3)]).unwrap()), "0.00");
+        assert_eq!(sv(on(&mut cx, JSValue::number(1.0), "toPrecision", &[JSValue::from("3")]).unwrap()), "1.00", "string precision");
         assert!(matches!(on(&mut cx, JSValue::number(1.0), "toPrecision", &[JSValue::uint(0)]), Err(JsError::Throw(_))), "p=0");
         assert!(matches!(on(&mut cx, JSValue::number(1.0), "toPrecision", &[JSValue::uint(101)]), Err(JsError::Throw(_))), "p>100");
     }
@@ -433,23 +468,29 @@ mod tests {
     fn value_of_and_primitive_hook() {
         let mut cx = Context::new();
         assert_eq!(num(on(&mut cx, JSValue::number(9.5), "valueOf", &[]).unwrap()), 9.5);
-        let proto = JSValue::Object(cx.realm().number_proto);
-        let vo = p(&mut cx, proto, "valueOf");
+        let proto_v = JSValue::Object(cx.realm().number_proto);
+        let vo = p(&mut cx, proto_v.clone(), "valueOf");
         assert_eq!(num(cx.call(vo, JSValue::number(3.0), &[]).unwrap()), 3.0, "valueOf.call(primitive)");
-        assert!(matches!(cx.call(p(&mut cx, JSValue::Object(cx.realm().number_proto), "valueOf"), JSValue::from("x"), &[]), Err(JsError::Throw(_))), "bad receiver");
+        let vo2 = p(&mut cx, proto_v, "valueOf");
+        let bad = cx.call(vo2, JSValue::from("x"), &[]);
+        assert!(matches!(bad, Err(JsError::Throw(_))), "bad receiver throws");
         let tp = cx.realm().wks.to_primitive.clone();
-        let w = cx.construct(g(&mut cx, "Number"), &[JSValue::number(2.5)], None).unwrap();
+        let n = g(&mut cx, "Number");
+        let w = cx.construct(n, &[JSValue::number(2.5)], None).unwrap();
         let f = cx.get(w.clone(), tp.clone()).unwrap();
         assert_eq!(num(cx.call(f.clone(), w.clone(), &[JSValue::from("number")]).unwrap()), 2.5);
-        assert_eq!(s(cx.call(f, w, &[JSValue::from("string")]).unwrap()), "2.5");
+        assert_eq!(sv(cx.call(f, w, &[JSValue::from("string")]).unwrap()), "2.5");
     }
 
     #[test]
     fn parse_aliases() {
         let mut cx = Context::new();
         let n = g(&mut cx, "Number");
-        assert_eq!(num(cx.call(p(&mut cx, n.clone(), "parseInt"), n.clone(), &[JSValue::from("42px")]).unwrap()), 42.0);
-        assert_eq!(num(cx.call(p(&mut cx, n.clone(), "parseInt"), n.clone(), &[JSValue::from("ff"), JSValue::uint(16)]).unwrap()), 255.0);
-        assert_eq!(num(cx.call(p(&mut cx, n, "parseFloat"), n, &[JSValue::from("3.14abc")]).unwrap()), 3.14);
+        let pi = p(&mut cx, n.clone(), "parseInt");
+        assert_eq!(num(cx.call(pi, n.clone(), &[JSValue::from("42px")]).unwrap()), 42.0);
+        let pi2 = p(&mut cx, n.clone(), "parseInt");
+        assert_eq!(num(cx.call(pi2, n.clone(), &[JSValue::from("ff"), JSValue::uint(16)]).unwrap()), 255.0);
+        let pf = p(&mut cx, n, "parseFloat");
+        assert_eq!(num(cx.call(pf, n, &[JSValue::from("3.14abc")]).unwrap()), 3.14);
     }
 }

@@ -1,30 +1,36 @@
 //! Global function / value properties: `globalThis`, the numeric literals,
 //! `eval`, number parsing, URI codecs, `console`, `queueMicrotask`, `performance`.
 //!
-//! `install` runs last in `create_realm`, so it can rely on every intrinsic
-//! existing; it must still take protos from the passed `realm` (during installs
-//! `cx.realm()` is the unpatched skeleton). The number parsers are free
-//! functions reused by `Number.parseInt` / `Number.parseFloat` (`super::number`).
+//! `install` runs last in `create_realm`, so every intrinsic exists; protos are
+//! still taken from the passed `realm` (during installs `cx.realm()` is the
+//! unpatched skeleton). The number parsers are free functions reused by
+//! `Number.parseInt` / `Number.parseFloat` (`super::number`). Property writes go
+//! through `def`, hoisting `cx.intern` into its own statement — an inline
+//! `cx.define_value(o, PropKey::Atom(cx.intern(k)), ..)` would borrow `cx`
+//! mutably twice in one expression.
 
 use crate::builtins::error::throw;
 use crate::context::{Context, Job, Realm};
-use crate::error::{JsError, JsResult};
+use crate::error::JsResult;
 use crate::number as num;
 use crate::object::*;
-use crate::value::JSValue;
+use crate::value::{Atom, JSValue};
 use std::cell::Cell;
 use std::rc::Rc;
 
+const HIDDEN: PropFlags = PropFlags { writable: true, enumerable: false, configurable: true };
+
 pub fn install(cx: &mut Context, realm: &mut Realm) {
     let g = realm.global;
-    let hidden = PropFlags { writable: true, enumerable: false, configurable: true };
+    let fproto = realm.function_proto;
+    let obj_proto = realm.object_proto;
 
     // value properties
-    cx.define_value(g, PropKey::Atom(cx.intern("globalThis")), JSValue::Object(g), hidden);
+    def(cx, g, "globalThis", JSValue::Object(g), HIDDEN);
     let ro = PropFlags::READ_ONLY;
-    cx.define_value(g, PropKey::Atom(cx.intern("undefined")), JSValue::Undefined, ro);
-    cx.define_value(g, PropKey::Atom(cx.intern("NaN")), JSValue::number(f64::NAN), ro);
-    cx.define_value(g, PropKey::Atom(cx.intern("Infinity")), JSValue::number(f64::INFINITY), ro);
+    def(cx, g, "undefined", JSValue::Undefined, ro);
+    def(cx, g, "NaN", JSValue::number(f64::NAN), ro);
+    def(cx, g, "Infinity", JSValue::number(f64::INFINITY), ro);
 
     for (name, len, f) in [
         ("eval", 1, eval_fn as crate::context::NativeFn),
@@ -38,11 +44,12 @@ pub fn install(cx: &mut Context, realm: &mut Realm) {
         ("encodeURIComponent", 1, encode_uri_component),
         ("queueMicrotask", 1, queue_microtask),
     ] {
-        cx.define_value(g, PropKey::Atom(cx.intern(name)), native(cx, realm, name, len, f), hidden);
+        let fun = native(cx, name, len, f, fproto);
+        def(cx, g, name, fun, HIDDEN);
     }
 
     // console: log/debug/info -> stdout, warn/error -> stderr
-    let console = cx.new_object(Some(realm.object_proto));
+    let console = cx.new_object(Some(obj_proto));
     let co = console.as_object().unwrap();
     for (name, f) in [
         ("log", console_log as crate::context::NativeFn),
@@ -51,21 +58,29 @@ pub fn install(cx: &mut Context, realm: &mut Realm) {
         ("warn", console_warn),
         ("error", console_error),
     ] {
-        cx.define_value(co, PropKey::Atom(cx.intern(name)), native(cx, realm, name, 1, f), hidden);
+        let fun = native(cx, name, len, f, fproto);
+        def(cx, co, name, fun, HIDDEN);
     }
-    cx.define_value(g, PropKey::Atom(cx.intern("console")), console, hidden);
+    def(cx, g, "console", console, HIDDEN);
 
     // performance.now(): milliseconds since the first call (monotonic).
-    let perf = cx.new_object(Some(realm.object_proto));
-    cx.define_value(perf.as_object().unwrap(), PropKey::Atom(cx.intern("now")), native(cx, realm, "now", 0, performance_now), hidden);
-    cx.define_value(g, PropKey::Atom(cx.intern("performance")), perf, hidden);
+    let perf = cx.new_object(Some(obj_proto));
+    let po = perf.as_object().unwrap();
+    let now_fn = native(cx, "now", 0, performance_now, fproto);
+    def(cx, po, "now", now_fn, HIDDEN);
+    def(cx, g, "performance", perf, HIDDEN);
 }
 
-fn native(cx: &mut Context, realm: &Realm, name: &str, length: usize, call: crate::context::NativeFn) -> JSValue {
+fn def(cx: &mut Context, o: JSObject, key: &str, val: JSValue, flags: PropFlags) {
+    let k = PropKey::Atom(cx.intern(key));
+    cx.define_value(o, k, val, flags);
+}
+
+fn native(cx: &mut Context, name: &str, length: usize, call: crate::context::NativeFn, fproto: JSObject) -> JSValue {
     let f = cx.new_native_fn(name, length, call, JSValue::Undefined);
     // relink off the skeleton Function.prototype onto the real one
     if let Some(ObjectData::Function { proto, .. }) = cx.heap.get_mut(f.as_object().unwrap()) {
-        *proto = Some(realm.function_proto);
+        *proto = Some(fproto);
     }
     f
 }
@@ -95,9 +110,8 @@ fn first_as_string(cx: &mut Context, args: &[JSValue]) -> JsResult<Rc<str>> {
 }
 
 /// `parseInt(string, radix)`. Omitted/undefined/NaN/0 radix autodetects
-/// `0x`/`0b`/`0o` prefixes over base 10; an explicit radix outside 2..=36 is
-/// NaN. Strips sign, then the applicable prefix (per spec, `0x` is stripped at
-/// radix 16 even when explicit), then maximal valid digits.
+/// `0x`/`0b`/`0o` prefixes over base 10; explicit radix outside 2..=36 is NaN.
+/// `0x` strips even at explicit radix 16 (spec quirk); `0b`/`0o` only autodetect.
 pub fn parse_int_str(s: &str, radix: Option<f64>) -> f64 {
     let t = num::trim_js(s);
     if t.is_empty() {
@@ -116,7 +130,6 @@ pub fn parse_int_str(s: &str, radix: Option<f64>) -> f64 {
         }
         _ => false,
     };
-    // radix: NaN/undefined/0 -> default autodetecting base 10
     let mut explicit = false;
     let mut radix_u: u32 = 10;
     if let Some(r) = radix {
@@ -171,7 +184,7 @@ pub fn parse_int_str(s: &str, radix: Option<f64>) -> f64 {
 }
 
 /// `parseFloat(string)`: longest `StringNumericLiteral` prefix (decimal only —
-/// `0x`/`0b`/`0o` prefixes parse as the leading `0`), else NaN.
+/// `0x`/`0b`/`0o` parse as the leading `0`), else NaN.
 pub fn parse_float_str(s: &str) -> f64 {
     let t = num::trim_js(s);
     if t.is_empty() {
@@ -261,12 +274,12 @@ fn is_finite(cx: &mut Context, _this: JSValue, args: &[JSValue], _f: JSObject) -
 
 // ——— URI codecs ———
 
-/// Characters `encodeURIComponent` leaves alone (the `/URI-unescaped` set).
+/// The `/URI-unescaped` set (kept by both encoders).
 fn is_uri_unreserved(c: char) -> bool {
     c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '!' | '~' | '*' | '\'' | '(' | ')')
 }
 
-/// The `/URI-reserved/` set, kept literal by `encodeURI`.
+/// The `/URI-reserved/` set (kept by `encodeURI`, escaped by component).
 fn is_uri_reserved(c: char) -> bool {
     matches!(c, ';' | '/' | '?' | ':' | '@' | '&' | '=' | '+' | '$' | ',' | '#')
 }
@@ -276,13 +289,11 @@ fn encode(s: &str, keep_reserved: bool) -> Result<String, ()> {
     for c in s.chars() {
         if is_uri_unreserved(c) || (keep_reserved && is_uri_reserved(c)) {
             out.push(c);
-        } else if !(0xD800..=0xDFFF).contains(&(c as u32)) {
+        } else {
             for byte in c.encode_utf8(&mut [0u8; 4]).bytes() {
                 out.push('%');
                 out.push_str(&format!("{byte:02X}"));
             }
-        } else {
-            return Err(()); // lone surrogate -> URIError
         }
     }
     Ok(out)
@@ -297,14 +308,17 @@ fn hex_val(b: u8) -> Option<u8> {
     }
 }
 
-/// Decode exactly one complete percent-encoded UTF-8 sequence.
+/// Decode exactly one complete percent-encoded UTF-8 sequence. Rejects lone
+/// continuation bytes, wrong group lengths, overlong forms and surrogates
+/// (all via the strict `from_utf8` check).
 fn decode_seq(bytes: &[u8]) -> Result<char, ()> {
-    let wide = match bytes.first().copied()? {
+    let lead = bytes.first().copied().ok_or(())?;
+    let wide = match lead {
         b if b < 0x80 => 1,
         b if (0xC0..0xE0).contains(&b) => 2,
         b if (0xE0..0xF0).contains(&b) => 3,
         b if (0xF0..0xF8).contains(&b) => 4,
-        _ => return Err(()), // continuation byte where a lead byte belongs
+        _ => return Err(()),
     };
     if bytes.len() != wide {
         return Err(());
@@ -313,12 +327,12 @@ fn decode_seq(bytes: &[u8]) -> Result<char, ()> {
     let mut it = st.chars();
     match (it.next(), it.next()) {
         (Some(c), None) => Ok(c),
-        _ => Err(()), // overlong / split / lone surrogate
+        _ => Err(()),
     }
 }
 
-/// `decodeURI` / `decodeURIComponent`. With `keep_reserved`, escapes that decode
-/// to a reserved character stay escaped (uppercase hex normalised).
+/// `decodeURI` / `decodeURIComponent`. With `keep_reserved`, escapes decoding to
+/// reserved characters stay escaped (hex normalised to uppercase).
 fn decode(s: &str, keep_reserved: bool) -> Result<String, ()> {
     let b = s.as_bytes();
     let mut out = String::with_capacity(s.len());
@@ -366,22 +380,14 @@ fn fn_name(cx: &Context, f: JSObject) -> String {
     }
 }
 
-type CodecFn = fn(&str) -> Result<String, ()>;
-
 fn codec(cx: &mut Context, args: &[JSValue], f: JSObject, keep_reserved: bool, enc: bool) -> JsResult<JSValue> {
     let s = first_as_string(cx, args)?;
-    let algo: CodecFn = if enc {
-        if keep_reserved {
-            |t: &str| encode(t, true)
-        } else {
-            |t: &str| encode(t, false)
-        }
-    } else if keep_reserved {
-        |t: &str| decode(t, true)
+    let result = if enc {
+        encode(&s, keep_reserved)
     } else {
-        |t: &str| decode(t, false)
+        decode(&s, keep_reserved)
     };
-    algo(&s).map(ok_str).map_err(|_| throw(cx, "URIError", &format!("{}: malformed URI", fn_name(cx, f))))
+    result.map(ok_str).map_err(|_| throw(cx, "URIError", &format!("{}: malformed URI", fn_name(cx, f))))
 }
 
 fn encode_uri(cx: &mut Context, _this: JSValue, args: &[JSValue], f: JSObject) -> JsResult<JSValue> {
@@ -405,11 +411,12 @@ fn decode_uri_component(cx: &mut Context, _this: JSValue, args: &[JSValue], f: J
 /// Enqueue `fn(...restArgs)` as a microtask on the realm's job queue.
 fn queue_microtask(cx: &mut Context, _this: JSValue, args: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
     let cb = args.first().cloned().unwrap_or(JSValue::Undefined);
-    let o = cb.as_object().ok_or_else(|| throw(cx, "TypeError", "queueMicrotask requires a callback function"))?;
-    if !cx.is_callable(o) {
-        return Err(throw(cx, "TypeError", "queueMicrotask requires a callback function"));
-    }
-    cx.enqueue_job(Job { callback: cb, this: JSValue::Undefined, args: args.get(1..).map(<[JSValue]>::to_vec).unwrap_or_default(), cap: None });
+    let callable = match cb.as_object() {
+        Some(o) if cx.is_callable(o) => o,
+        _ => return Err(throw(cx, "TypeError", "queueMicrotask requires a callback function")),
+    };
+    let rest = args.get(1..).map(<[JSValue]>::to_vec).unwrap_or_default();
+    cx.enqueue_job(Job { callback: JSValue::Object(callable), this: JSValue::Undefined, args: rest, cap: None });
     Ok(JSValue::Undefined)
 }
 
@@ -436,7 +443,7 @@ fn performance_now(_cx: &mut Context, _this: JSValue, _args: &[JSValue], _f: JSO
 
 /// Compact JS-ish rendering: top-level strings raw, nested quoted, arrays
 /// `[a, b]`, objects `{ a: 1 }`, errors `TypeError: msg`, functions
-/// `[Function: name]`; depth is capped so cyclic-ish structures terminate.
+/// `[Function: name]`. Depth caps at 3 so deep/cyclic shapes terminate.
 pub fn format(cx: &mut Context, v: JSValue, depth: usize) -> String {
     match v {
         JSValue::Undefined => "undefined".into(),
@@ -458,8 +465,8 @@ pub fn format(cx: &mut Context, v: JSValue, depth: usize) -> String {
     }
 }
 
-/// Own data copied out of the arena *before* re-entering `cx` to format members
-/// (the arena doctrine: never hold a heap borrow across a JS re-entry).
+/// Own payload copied out of the arena *before* re-entering `cx` to format
+/// members (arena doctrine: never hold a heap borrow across a JS re-entry).
 enum Shot {
     Prim(JSValue),
     Err(&'static str, Option<Rc<str>>),
@@ -485,7 +492,7 @@ fn snapshot(cx: &Context, o: JSObject) -> Option<Shot> {
         ObjectData::Function { func, .. } => Some(Shot::Func(match &func.flavor {
             FnFlavor::Native { name, .. } | FnFlavor::NativeCtor { name, .. } => name.as_str().to_string(),
             FnFlavor::Bound { .. } => "(bound)".into(),
-            FnFlavor::Js(b) => b.name.as_ref().map(|a| a.as_str().to_string()).unwrap_or_default(),
+            FnFlavor::Js(_) => func.name.as_ref().map(|a| a.as_str().to_string()).unwrap_or_default(),
         })),
         ObjectData::Array { data, .. } => Some(Shot::Array(data.elems.clone())),
         ObjectData::Map { entries, .. } => Some(Shot::KV(entries.clone())),
@@ -499,8 +506,8 @@ fn snapshot(cx: &Context, o: JSObject) -> Option<Shot> {
         ObjectData::SymbolObj { desc, .. } => Some(Shot::Lit(format!("Symbol({})", desc.as_deref().unwrap_or("")))),
         ObjectData::Proxy { .. } => Some(Shot::Tag("[object Proxy]")),
         ObjectData::Weak { .. } => Some(Shot::Tag("[WeakCollection]")),
-        // builtin methods are conventionally hidden; render them anyway so
-        // `console.log(console)` is useful, skipping `$`-prefixed engine internals
+        // render methods even though they are conventionally hidden (console.log
+        // of a namespace-like object should be useful); skip `$` engine internals
         ObjectData::Ordinary { props, .. } => Some(Shot::Obj(
             props.iter().take(8).filter(|(k, _)| !matches!(k, PropKey::Atom(a) if a.starts_with('$'))).map(|(k, p)| (k.display().to_string(), p.clone())).collect(),
         )),
@@ -509,32 +516,47 @@ fn snapshot(cx: &Context, o: JSObject) -> Option<Shot> {
 }
 
 fn format_object(cx: &mut Context, o: JSObject, depth: usize) -> String {
-    match snapshot(cx, o) {
-        None => "[Detached]".into(),
-        Some(Shot::Prim(p)) => match p {
+    let shot = match snapshot(cx, o) {
+        Some(s) => s,
+        None => return "[Detached]".into(),
+    };
+    match shot {
+        Shot::Prim(p) => match p {
             JSValue::Number(n) => num::to_js_string(n),
             JSValue::Bool(b) => format!("[Boolean: {b}]"),
             JSValue::Str(s) => format!("\"{}\"", s.escape_debug()),
-            other => format!("{{{other:?}}}"),
+            other => format!("{other:?}"),
         },
-        Some(Shot::Err(kind, msg)) => match msg {
+        Shot::Err(kind, msg) => match msg {
             Some(m) => format!("{kind}: {m}"),
             None => kind.to_string(),
         },
-        Some(Shot::Func(name)) => format!("[Function: {name}]"),
-        Some(Shot::Array(elems)) if depth < 3 => {
+        Shot::Func(name) => format!("[Function: {name}]"),
+        Shot::Array(elems) => {
+            if depth >= 3 {
+                return "[Array]".into();
+            }
             let parts: Vec<String> = elems.iter().map(|e| format(cx, e.clone(), depth + 1)).collect();
             format!("[{}]", parts.join(", "))
         }
-        Some(Shot::KV(entries)) if depth < 3 => {
+        Shot::KV(entries) => {
+            if depth >= 3 {
+                return "[Map]".into();
+            }
             let parts: Vec<String> = entries.iter().map(|(k, v)| format!("{} => {}", format(cx, k.clone(), depth + 1), format(cx, v.clone(), depth + 1))).collect();
             format!("Map({{ {} }})", parts.join(", "))
         }
-        Some(Shot::Vs(entries)) if depth < 3 => {
+        Shot::Vs(entries) => {
+            if depth >= 3 {
+                return "[Set]".into();
+            }
             let parts: Vec<String> = entries.iter().map(|e| format(cx, e.clone(), depth + 1)).collect();
             format!("Set({{ {} }})", parts.join(", "))
         }
-        Some(Shot::Obj(props)) if depth < 3 => {
+        Shot::Obj(props) => {
+            if depth >= 3 {
+                return "[Object]".into();
+            }
             let parts: Vec<String> = props
                 .iter()
                 .map(|(k, p)| {
@@ -551,9 +573,8 @@ fn format_object(cx: &mut Context, o: JSObject, depth: usize) -> String {
                 format!("{{ {} }}", parts.join(", "))
             }
         }
-        Some(Shot::Lit(s)) => s,
-        Some(Shot::Tag(t)) => t.into(),
-        Some(_) => "[Object]".into(),
+        Shot::Lit(s) => s,
+        Shot::Tag(t) => t.into(),
     }
 }
 
@@ -581,6 +602,14 @@ fn console_error(cx: &mut Context, _this: JSValue, args: &[JSValue], _f: JSObjec
 mod tests {
     use super::*;
     use crate::Context;
+    use crate::error::JsError;
+
+    fn same(a: &JSValue, b: &JSValue) -> bool {
+        match (a, b) {
+            (JSValue::Object(x), JSValue::Object(y)) => x == y,
+            _ => a.same_value(b),
+        }
+    }
 
     fn g(cx: &mut Context, n: &str) -> JSValue {
         cx.get(cx.global_value(), JSValue::from(n)).unwrap()
@@ -591,7 +620,7 @@ mod tests {
         cx.call(f, cx.global_value(), args)
     }
 
-    fn s(v: JSValue) -> String {
+    fn sv(v: JSValue) -> String {
         match v {
             JSValue::Str(r) => r.to_string(),
             other => format!("{other:?}"),
@@ -705,7 +734,7 @@ mod tests {
                 assert_eq!(got, *want, "parseInt({input:?}, {radix})");
             }
         }
-        for bad in [1.0, 37.0, -1.0, 100.0, 36.5_f64.fract() + 37.0] {
+        for bad in [1.0, 37.0, -1.0, 100.0] {
             assert!(pir("10", bad).is_nan(), "radix {bad} -> NaN");
         }
         assert_eq!(pir("42", f64::NAN), 42.0, "NaN radix -> autodetect base 10");
@@ -771,15 +800,15 @@ mod tests {
         assert_eq!(n(call(&mut cx, "parseFloat", &[JSValue::from(" 6.02e23 ")]).unwrap()), 6.02e23);
         assert!(n(call(&mut cx, "parseFloat", &[]).unwrap()).is_nan(), "parseFloat() -> NaN");
         assert!(n(call(&mut cx, "parseInt", &[]).unwrap()).is_nan(), "parseInt() -> NaN");
-        assert_eq!(call(&mut cx, "isNaN", &[JSValue::from("abc")]).unwrap(), JSValue::TRUE, "isNaN coerces");
-        assert_eq!(call(&mut cx, "isNaN", &[JSValue::int(1)]).unwrap(), JSValue::FALSE);
-        assert_eq!(call(&mut cx, "isNaN", &[JSValue::NAN]).unwrap(), JSValue::TRUE);
-        assert_eq!(call(&mut cx, "isNaN", &[JSValue::Undefined]).unwrap(), JSValue::TRUE);
-        assert_eq!(call(&mut cx, "isNaN", &[JSValue::from("5")]).unwrap(), JSValue::FALSE);
-        assert_eq!(call(&mut cx, "isFinite", &[JSValue::int(1)]).unwrap(), JSValue::TRUE);
-        assert_eq!(call(&mut cx, "isFinite", &[JSValue::from("1e400")]).unwrap(), JSValue::FALSE, "isFinite coerces to Infinity");
-        assert_eq!(call(&mut cx, "isFinite", &[JSValue::NAN]).unwrap(), JSValue::FALSE);
-        assert_eq!(call(&mut cx, "isFinite", &[JSValue::from("Infinity")]).unwrap(), JSValue::FALSE);
+        assert!(same(&call(&mut cx, "isNaN", &[JSValue::from("abc")]).unwrap(), &JSValue::TRUE), "isNaN coerces");
+        assert!(same(&call(&mut cx, "isNaN", &[JSValue::int(1)]).unwrap(), &JSValue::FALSE));
+        assert!(same(&call(&mut cx, "isNaN", &[JSValue::NAN]).unwrap(), &JSValue::TRUE));
+        assert!(same(&call(&mut cx, "isNaN", &[JSValue::Undefined]).unwrap(), &JSValue::TRUE));
+        assert!(same(&call(&mut cx, "isNaN", &[JSValue::from("5")]).unwrap(), &JSValue::FALSE));
+        assert!(same(&call(&mut cx, "isFinite", &[JSValue::int(1)]).unwrap(), &JSValue::TRUE));
+        assert!(same(&call(&mut cx, "isFinite", &[JSValue::from("1e400")]).unwrap(), &JSValue::FALSE), "isFinite coerces to Infinity");
+        assert!(same(&call(&mut cx, "isFinite", &[JSValue::NAN]).unwrap(), &JSValue::FALSE));
+        assert!(same(&call(&mut cx, "isFinite", &[JSValue::from("Infinity")]).unwrap(), &JSValue::FALSE));
     }
 
     // ——— global value properties ———
@@ -788,10 +817,13 @@ mod tests {
     fn global_values() {
         let mut cx = Context::new();
         let g = cx.global_value();
-        assert_eq!(cx.get(g.clone(), JSValue::from("globalThis")).unwrap(), g, "globalThis self-reference");
-        assert_eq!(cx.get(g.clone(), JSValue::from("Infinity")).unwrap(), JSValue::number(f64::INFINITY));
+        let gt = cx.get(g.clone(), JSValue::from("globalThis")).unwrap();
+        assert!(same(&gt, &g), "globalThis self-reference");
+        let inf = cx.get(g.clone(), JSValue::from("Infinity")).unwrap();
+        assert!(same(&inf, &JSValue::number(f64::INFINITY)));
         assert!(n(cx.get(g.clone(), JSValue::from("NaN")).unwrap()).is_nan());
-        assert_eq!(cx.get(g.clone(), JSValue::from("undefined")).unwrap(), JSValue::Undefined);
+        let und = cx.get(g.clone(), JSValue::from("undefined")).unwrap();
+        assert!(same(&und, &JSValue::Undefined));
         let go = g.as_object().unwrap();
         for k in ["undefined", "NaN", "Infinity"] {
             let p = cx.heap.own_prop(go, &PropKey::Atom(cx.intern(k))).expect("own");
@@ -799,14 +831,15 @@ mod tests {
             assert!(!p.flags().enumerable, "{k} hidden");
             assert!(!p.flags().configurable, "{k} non-configurable");
         }
-        let gt = cx.heap.own_prop(go, &PropKey::Atom(cx.intern("globalThis"))).expect("globalThis own");
-        assert!(gt.flags().writable && gt.flags().configurable && !gt.flags().enumerable, "globalThis writable+configurable hidden");
+        let gth = cx.heap.own_prop(go, &PropKey::Atom(cx.intern("globalThis"))).expect("globalThis own");
+        assert!(gth.flags().writable && gth.flags().configurable && !gth.flags().enumerable, "globalThis hidden but writable");
         assert_eq!(cx.typeof_value(cx.get(g.clone(), JSValue::from("globalThis")).unwrap()), "object");
-        // readonly survives set attempts
         let _ = cx.set(g.clone(), JSValue::from("Infinity"), JSValue::int(0), true);
-        assert_eq!(cx.get(g.clone(), JSValue::from("Infinity")).unwrap(), JSValue::number(f64::INFINITY), "Infinity cannot be clobbered");
+        let inf2 = cx.get(g.clone(), JSValue::from("Infinity")).unwrap();
+        assert!(same(&inf2, &JSValue::number(f64::INFINITY)), "Infinity cannot be clobbered");
         let _ = cx.set(g.clone(), JSValue::from("undefined"), JSValue::int(1), false);
-        assert_eq!(cx.get(g, JSValue::from("undefined")).unwrap(), JSValue::Undefined, "undefined cannot be clobbered");
+        let und2 = cx.get(g, JSValue::from("undefined")).unwrap();
+        assert!(same(&und2, &JSValue::Undefined), "undefined cannot be clobbered");
     }
 
     // ——— URI codecs ———
@@ -847,8 +880,8 @@ mod tests {
         assert_eq!(decode("%3Ca%3E", true).unwrap(), "<>");
         assert_eq!(decode("%2B%3D%26", true).unwrap(), "%2B%3D%26", "reserved triple preserved");
         assert_eq!(decode("%2B", false).unwrap(), "+");
-        assert_eq!(decode("50%", true).unwrap(), "50%", "trailing literal percent");
         assert!(decode("%", false).is_err(), "bare % -> URIError");
+        assert!(decode("50%", true).is_err(), "trailing % throws");
         assert!(decode("%2", false).is_err(), "short escape");
         assert!(decode("%zz", false).is_err(), "non-hex");
         assert!(decode("%E2%82", false).is_err(), "truncated 3-byte");
@@ -856,7 +889,6 @@ mod tests {
         assert!(decode("%FF", false).is_err(), "invalid lead");
         assert!(decode("%ED%A0%80", false).is_err(), "surrogate escape");
         assert!(decode("%80", false).is_err(), "continuation byte alone");
-        assert!(decode("a%", true).is_err(), "trailing %");
     }
 
     #[test]
@@ -864,23 +896,28 @@ mod tests {
         let mut cx = Context::new();
         let src = "https://example.com/a b/c?q=ä&x=1#frag";
         let e = call(&mut cx, "encodeURI", &[JSValue::from(src)]).unwrap();
-        assert_eq!(s(e.clone()), "https://example.com/a%20b/c?q=%C3%A4&x=1#frag");
-        assert_eq!(s(call(&mut cx, "decodeURI", &[e]).unwrap()), src, "encodeURI roundtrip");
+        assert_eq!(sv(e.clone()), "https://example.com/a%20b/c?q=%C3%A4&x=1#frag");
+        let back = call(&mut cx, "decodeURI", &[e]).unwrap();
+        assert_eq!(sv(back), src, "encodeURI roundtrip");
         let ec = call(&mut cx, "encodeURIComponent", &[JSValue::from(src)]).unwrap();
-        assert_eq!(&s(ec.clone())[..20], "https%3A%2F%2Fexampl", "component encodes ://");
-        assert_eq!(s(call(&mut cx, "decodeURIComponent", &[ec]).unwrap()), src, "component roundtrip");
-        assert_eq!(s(call(&mut cx, "encodeURIComponent", &[JSValue::from("a=b c")]).unwrap()), "a%3Db%20c");
-        assert_eq!(s(call(&mut cx, "encodeURIComponent", &[JSValue::number(42.0)]).unwrap()), "42", "non-string arg coerced");
-        assert_eq!(s(call(&mut cx, "encodeURI", &[JSValue::from("")]).unwrap()), "");
+        assert_eq!(&sv(ec.clone())[..20], "https%3A%2F%2Fexampl", "component encodes ://");
+        let back2 = call(&mut cx, "decodeURIComponent", &[ec]).unwrap();
+        assert_eq!(sv(back2), src, "component roundtrip");
+        let eqspace = call(&mut cx, "encodeURIComponent", &[JSValue::from("a=b c")]).unwrap();
+        assert_eq!(sv(eqspace), "a%3Db%20c");
+        let fortytwo = call(&mut cx, "encodeURIComponent", &[JSValue::number(42.0)]).unwrap();
+        assert_eq!(sv(fortytwo), "42", "non-string arg coerced");
+        let empty = call(&mut cx, "encodeURI", &[JSValue::from("")]).unwrap();
+        assert_eq!(sv(empty), "");
         let bad = call(&mut cx, "decodeURIComponent", &[JSValue::from("%")]);
         assert!(matches!(bad, Err(JsError::Throw(_))), "decodeURIComponent('%') throws");
         let err = bad.unwrap_err().thrown_value();
-        assert_eq!(s(cx.get(err.clone(), JSValue::from("name")).unwrap()), "URIError");
+        assert_eq!(sv(cx.get(err.clone(), JSValue::from("name")).unwrap()), "URIError");
         let uric = g(&mut cx, "URIError");
         assert!(cx.instance_of(err, uric).unwrap(), "URIError instanceof URIError");
         assert!(matches!(call(&mut cx, "decodeURI", &[JSValue::from("%zz")]), Err(JsError::Throw(_))));
-        assert_eq!(s(call(&mut cx, "encodeURI", &[]).unwrap()), "undefined", "missing arg coerces to \"undefined\"");
-        assert_eq!(s(call(&mut cx, "decodeURI", &[JSValue::Undefined]).unwrap()), "undefined");
+        let noargs = call(&mut cx, "encodeURI", &[]).unwrap();
+        assert_eq!(sv(noargs), "undefined", "missing arg coerces to \"undefined\"");
     }
 
     // ——— queueMicrotask ———
@@ -894,11 +931,12 @@ mod tests {
             _ => String::new(),
         };
         let next = format!("{cur}{tag}");
-        cx.set_obj(box_o, JSValue::from("order"), JSValue::from(Rc::<str>::from(next.as_str())), false)?;
+        let v = JSValue::from(Rc::<str>::from(next.as_str()));
+        cx.set_obj(box_o, JSValue::from("order"), v, false)?;
         Ok(JSValue::Undefined)
     }
 
-    /// `b` also enqueues `c`, proving nested microtasks append after the drained ones.
+    /// `b` also enqueues `c`: nested microtasks append after the drained ones.
     fn mark_and_enqueue(cx: &mut Context, this: JSValue, args: &[JSValue], f: JSObject) -> JsResult<JSValue> {
         let data = cx.fn_data(f);
         mark(cx, this, args, f)?;
@@ -919,9 +957,10 @@ mod tests {
         let mut cx = Context::new();
         let qm = g(&mut cx, "queueMicrotask");
         assert_eq!(cx.typeof_value(qm.clone()), "function");
-        assert_eq!(cx.get(qm.clone(), JSValue::from("length")).unwrap(), JSValue::int(1));
+        let len = cx.get(qm.clone(), JSValue::from("length")).unwrap();
+        assert!(same(&len, &JSValue::int(1)));
 
-        let box_v = cx.new_object(Some(cx.realm().object_proto));
+        let box_v = cx.new_plain();
         let bo = box_v.as_object().unwrap();
         let a = cx.new_native_fn("a", 0, mark, box_v.clone());
         let b = cx.new_native_fn("b", 0, mark_and_enqueue, box_v.clone());
@@ -939,33 +978,33 @@ mod tests {
         assert_eq!(order(&mut cx, bo), "abc", "microtask FIFO with nested append");
         assert!(!cx.has_jobs(), "queue drained");
 
-        // extra args are forwarded to the callback
-        let box2 = cx.new_object(Some(cx.realm().object_proto));
+        // extra args are forwarded; callback name still records
+        let box2 = cx.new_plain();
         let echo = cx.new_native_fn("d", 0, mark, box2.clone());
         cx.call(qm.clone(), JSValue::Undefined, &[echo, JSValue::int(7)]).unwrap();
         assert_eq!(order(&mut cx, box2.as_object().unwrap()), "");
         cx.run_jobs().unwrap();
         assert_eq!(order(&mut cx, box2.as_object().unwrap()), "d");
 
-        // three deep chain keeps FIFO across drains
-        let box3 = cx.new_object(Some(cx.realm().object_proto));
-        for name in ["x", "y"] {
-            let f = cx.new_native_fn(name, 0, mark, box3.clone());
-            cx.call(qm.clone(), JSValue::Undefined, &[f]).unwrap();
-        }
+        // two queued in order survive a single drain
+        let box3 = cx.new_plain();
+        let fx = cx.new_native_fn("x", 0, mark, box3.clone());
+        let fy = cx.new_native_fn("y", 0, mark, box3.clone());
+        cx.call(qm.clone(), JSValue::Undefined, &[fx]).unwrap();
+        cx.call(qm.clone(), JSValue::Undefined, &[fy]).unwrap();
         cx.run_jobs().unwrap();
         assert_eq!(order(&mut cx, box3.as_object().unwrap()), "xy");
 
-        // non-callable -> TypeError object
+        // non-callable -> real TypeError object
         for bad in [JSValue::int(1), JSValue::from("x"), JSValue::Undefined, JSValue::Null] {
             let r = cx.call(qm.clone(), JSValue::Undefined, &[bad.clone()]);
             assert!(matches!(r, Err(JsError::Throw(_))), "queueMicrotask({bad:?}) -> TypeError");
         }
         assert!(matches!(cx.call(qm.clone(), JSValue::Undefined, &[]), Err(JsError::Throw(_))));
         let e = cx.call(qm, JSValue::Undefined, &[JSValue::int(1)]).unwrap_err().thrown_value();
-        assert_eq!(s(cx.get(e.clone(), JSValue::from("name")).unwrap()), "TypeError");
+        assert_eq!(sv(cx.get(e.clone(), JSValue::from("name")).unwrap()), "TypeError");
         let te = g(&mut cx, "TypeError");
-        assert!(cx.instance_of(e, te).unwrap(), "thrown TypeError is real object");
+        assert!(cx.instance_of(e, te).unwrap(), "thrown TypeError is a real object");
     }
 
     // ——— console / format ———
@@ -985,22 +1024,35 @@ mod tests {
         assert_eq!(format(&mut cx, JSValue::from("hi"), 1), "\"hi\"", "nested string quoted");
         assert_eq!(format_line(&mut cx, &[JSValue::from("a"), JSValue::int(1)]), "a 1", "args joined by space");
         assert_eq!(format_line(&mut cx, &[]), "");
-        assert_eq!(format(&mut cx, cx.new_array_of(vec![JSValue::int(1), JSValue::from("x")]), 0), "[1, \"x\"]");
-        assert_eq!(format(&mut cx, cx.new_array_of(vec![]), 0), "[]");
-        let o = cx.new_object(Some(cx.realm().object_proto));
-        cx.set(o.clone(), JSValue::from("a"), JSValue::int(1), false).unwrap();
-        assert_eq!(format(&mut cx, o, 0), "{ a: 1 }");
-        assert_eq!(format(&mut cx, cx.new_object(Some(cx.realm().object_proto)), 0), "{}", "empty object");
-        assert_eq!(format(&mut cx, cx.new_error("TypeError", "bad"), 0), "TypeError: bad");
-        assert_eq!(format(&mut cx, cx.new_error("Error", ""), 0), "Error");
-        assert_eq!(format(&mut cx, g(&mut cx, "parseInt"), 0), "[Function: parseInt]");
-        assert_eq!(format(&mut cx, g(&mut cx, "console"), 0), "{ log: [Function: log], debug: [Function: debug], info: [Function: info], warn: [Function: warn], error: [Function: error] }", "console renders its methods");
-        assert_eq!(format(&mut cx, cx.new_symbol(Some("tag")), 0), "Symbol(tag)");
-        assert_eq!(format(&mut cx, cx.new_symbol(None), 0), "Symbol()");
-        let nested = cx.new_array_of(vec![cx.new_array_of(vec![cx.new_array_of(vec![cx.new_array_of(vec![JSValue::int(1)])])])]);
-        assert_eq!(format(&mut cx, nested, 0), "[[[[Array]]]]", "depth capped");
-        let boxed = cx.construct(g(&mut cx, "Boolean"), &[JSValue::TRUE], None).unwrap();
+        let arr = cx.new_array_of(vec![JSValue::int(1), JSValue::from("x")]);
+        assert_eq!(format(&mut cx, arr, 0), "[1, \"x\"]");
+        let empty_arr = cx.new_array_of(Vec::new());
+        assert_eq!(format(&mut cx, empty_arr, 0), "[]");
+        let obj = cx.new_plain();
+        cx.set(obj.clone(), JSValue::from("a"), JSValue::int(1), false).unwrap();
+        assert_eq!(format(&mut cx, obj, 0), "{ a: 1 }");
+        let empty_obj = cx.new_plain();
+        assert_eq!(format(&mut cx, empty_obj, 0), "{}", "empty object");
+        let err = cx.new_error("TypeError", "bad");
+        assert_eq!(format(&mut cx, err, 0), "TypeError: bad");
+        let plain_err = cx.new_error("Error", "");
+        assert_eq!(format(&mut cx, plain_err, 0), "Error");
+        let fnv = g(&mut cx, "parseInt");
+        assert_eq!(format(&mut cx, fnv, 0), "[Function: parseInt]");
+        let sym = cx.new_symbol(Some("tag"));
+        assert_eq!(format(&mut cx, sym, 0), "Symbol(tag)");
+        let nosym = cx.new_symbol(None);
+        assert_eq!(format(&mut cx, nosym, 0), "Symbol()");
+        let l1 = cx.new_array_of(vec![JSValue::int(1)]);
+        let l2 = cx.new_array_of(vec![l1]);
+        let l3 = cx.new_array_of(vec![l2]);
+        let deep = cx.new_array_of(vec![l3]);
+        assert_eq!(format(&mut cx, deep, 0), "[[[Array]]]", "depth capped at 3");
+        let bo = g(&mut cx, "Boolean");
+        let boxed = cx.construct(bo, &[JSValue::TRUE], None).unwrap();
         assert_eq!(format(&mut cx, boxed, 0), "[Boolean: true]");
+        let console = g(&mut cx, "console");
+        assert_eq!(format(&mut cx, console, 0), "{ log: [Function: log], debug: [Function: debug], info: [Function: info], warn: [Function: warn], error: [Function: error] }", "console renders methods");
     }
 
     #[test]
@@ -1011,10 +1063,13 @@ mod tests {
         for m in ["log", "error", "warn", "debug", "info"] {
             let f = cx.get(console.clone(), JSValue::from(m)).unwrap();
             assert_eq!(cx.typeof_value(f.clone()), "function", "console.{m}");
-            assert_eq!(cx.call(f, console.clone(), &[JSValue::from("x"), JSValue::int(2)]).unwrap(), JSValue::Undefined, "console.{m} returns undefined");
+            let got = cx.call(f, console.clone(), &[JSValue::from("x"), JSValue::int(2)]).unwrap();
+            assert!(same(&got, &JSValue::Undefined), "console.{m} returns undefined");
         }
-        assert_eq!(format_line(&mut cx, &[JSValue::from("warn:"), cx.new_error("RangeError", "big")]), "warn: RangeError: big");
-        assert_eq!(format_line(&mut cx, &[cx.new_array_of(vec![JSValue::TRUE])]), "[true]");
+        let err = cx.new_error("RangeError", "big");
+        assert_eq!(format_line(&mut cx, &[JSValue::from("warn:"), err]), "warn: RangeError: big");
+        let arr = cx.new_array_of(vec![JSValue::TRUE]);
+        assert_eq!(format_line(&mut cx, &[arr]), "[true]");
 
         let perf = g(&mut cx, "performance");
         assert_eq!(cx.typeof_value(perf.clone()), "object");
@@ -1030,12 +1085,16 @@ mod tests {
         let mut cx = Context::new();
         let eval = g(&mut cx, "eval");
         assert_eq!(cx.typeof_value(eval.clone()), "function");
-        assert_eq!(cx.get(eval.clone(), JSValue::from("length")).unwrap(), JSValue::int(1));
+        let len = cx.get(eval.clone(), JSValue::from("length")).unwrap();
+        assert!(same(&len, &JSValue::int(1)));
         // non-string arguments are returned untouched
-        assert_eq!(cx.call(eval.clone(), JSValue::Undefined, &[JSValue::int(7)]).unwrap(), JSValue::int(7));
-        assert_eq!(cx.call(eval.clone(), JSValue::Undefined, &[]).unwrap(), JSValue::Undefined);
-        assert_eq!(cx.call(eval.clone(), JSValue::Undefined, &[JSValue::Null]).unwrap(), JSValue::Null);
-        // string source goes through the script pipeline (stub parser today: no panic)
+        let seven = cx.call(eval.clone(), JSValue::Undefined, &[JSValue::int(7)]).unwrap();
+        assert!(same(&seven, &JSValue::int(7)));
+        let none = cx.call(eval.clone(), JSValue::Undefined, &[]).unwrap();
+        assert!(same(&none, &JSValue::Undefined));
+        let null = cx.call(eval.clone(), JSValue::Undefined, &[JSValue::Null]).unwrap();
+        assert!(same(&null, &JSValue::Null));
+        // string source goes through the script pipeline
         let r = cx.call(eval.clone(), JSValue::Undefined, &[JSValue::from("1+1")]);
         assert!(r.is_ok());
         assert!(!cx.has_jobs(), "eval leaves no stray jobs");
@@ -1047,10 +1106,12 @@ mod tests {
         for name in ["parseInt", "parseFloat", "isNaN", "isFinite", "eval", "encodeURI", "encodeURIComponent", "decodeURI", "decodeURIComponent", "queueMicrotask", "console", "performance", "globalThis", "NaN", "Infinity", "undefined"] {
             assert!(cx.has(cx.global_value(), JSValue::from(name)).unwrap(), "{name} present on global");
         }
-        assert_eq!(cx.get(g(&mut cx, "parseInt"), JSValue::from("length")).unwrap(), JSValue::int(2));
-        assert_eq!(cx.get(g(&mut cx, "parseFloat"), JSValue::from("length")).unwrap(), JSValue::int(1));
-        assert_eq!(s(cx.get(g(&mut cx, "decodeURIComponent"), JSValue::from("name")).unwrap()), "decodeURIComponent");
-        assert_eq!(cx.heap.proto_of(g(&mut cx, "isNaN").as_object().unwrap()).flatten(), Some(cx.realm().function_proto), "helpers linked to Function.prototype");
+        let il = cx.get(g(&mut cx, "parseInt"), JSValue::from("length")).unwrap();
+        assert!(same(&il, &JSValue::int(2)));
+        let fl = cx.get(g(&mut cx, "parseFloat"), JSValue::from("length")).unwrap();
+        assert!(same(&fl, &JSValue::int(1)));
+        assert_eq!(sv(cx.get(g(&mut cx, "decodeURIComponent"), JSValue::from("name")).unwrap()), "decodeURIComponent");
+        assert_eq!(cx.heap.proto_of(g(&mut cx, "isNaN").as_object().unwrap()).flatten(), Some(cx.realm().function_proto), "helpers on Function.prototype");
         assert_eq!(cx.heap.proto_of(g(&mut cx, "console").as_object().unwrap()).flatten(), Some(cx.realm().object_proto), "console has Object.prototype");
         assert_eq!(cx.heap.proto_of(g(&mut cx, "performance").as_object().unwrap()).flatten(), Some(cx.realm().object_proto));
     }

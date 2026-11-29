@@ -389,6 +389,7 @@ pub fn eval_expr(cx: &mut Context, ec: &mut ExecCtx, e: &Expr) -> JsResult<JSVal
 }
 
 pub mod eval;
+pub mod destructure;
 
 impl From<Flow> for JsError {
     fn from(f: Flow) -> JsError {

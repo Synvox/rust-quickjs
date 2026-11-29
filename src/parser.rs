@@ -91,7 +91,7 @@ impl<'a> Parser<'a> {
     }
     #[inline]
     fn at_kw(&self, kw: Keyword) -> bool {
-        self.cur().is_keyword(kw)
+        matches!(self.cur().kind, TokenKind::Keyword(k) if k == kw)
     }
     /// contextual keyword token with this exact spelling
     fn at_word(&self, w: &str) -> bool {
@@ -140,7 +140,7 @@ impl<'a> Parser<'a> {
         }
     }
     fn expect(&mut self, k: TokenKind) -> JsResult<Loc> {
-        if self.at(k) {
+        if self.at(k.clone()) {
             Ok(self.bump().loc)
         } else {
             Err(self.syn(&format!("expected `{}`", tok_name(&k))))
@@ -186,9 +186,12 @@ impl<'a> Parser<'a> {
 
     /// Identifier-ish token -> (Atom, Loc); `None` for reserved words.
     fn ident(&mut self) -> Option<(Atom, Loc)> {
-        let tk = self.cur();
+        let tk = self.cur().clone();
         match &tk.kind {
-            TokenKind::Ident(a) => Some((self.cx.intern(a.as_str()), tk.loc)),
+            TokenKind::Ident(a) => {
+                let txt = a.as_str().to_string();
+                Some((self.cx.intern(&txt), tk.loc))
+            }
             TokenKind::Keyword(kw) => match contextual(*kw) {
                 Some(s) if !(self.strict && kw.is_strict_reserved()) => Some((self.cx.intern(s), tk.loc)),
                 _ => None,
@@ -211,8 +214,9 @@ impl<'a> Parser<'a> {
         let tk = self.cur().clone();
         match &tk.kind {
             TokenKind::Ident(a) => {
+                let txt = a.as_str().to_string();
                 self.p += 1;
-                Ok((self.cx.intern(a.as_str()), tk.loc))
+                Ok((self.cx.intern(&txt), tk.loc))
             }
             TokenKind::Keyword(kw) => {
                 self.p += 1;
@@ -271,7 +275,7 @@ impl<'a> Parser<'a> {
                     }
                     Ok(Stmt::FunctionDef(Rc::new(f)))
                 }
-                Keyword::Async if self.ahead(1).is_keyword(Keyword::Function) && !self.ahead(1).lf => {
+                Keyword::Async if self.ahead(1).kind == TokenKind::Keyword(Keyword::Function) && !self.ahead(1).lf => {
                     self.p += 1;
                     let mut f = self.function(Some(true), false)?;
                     if f.name.is_none() {
@@ -383,6 +387,32 @@ impl<'a> Parser<'a> {
             }
         }
         Ok(decls)
+    }
+
+    /// like declarators() but the const-initializer check is deferred so
+    /// `for (const x of it)` parses.
+    fn for_declarators(&mut self) -> JsResult<Vec<VarDeclarator>> {
+        let mut decls = Vec::new();
+        loop {
+            let target = self.bind_target()?;
+            let init = if self.eat(TokenKind::Assign) { Some(self.assign()?) } else { None };
+            decls.push(VarDeclarator { target, init });
+            if !self.eat(TokenKind::Comma) {
+                break;
+            }
+        }
+        Ok(decls)
+    }
+
+    fn require_initializers(&mut self, decls: &[VarDeclarator], kind: VarKind) -> JsResult<()> {
+        if kind == VarKind::Const {
+            for d in decls {
+                if d.init.is_none() {
+                    return Err(self.syn("missing initializer in const declaration"));
+                }
+            }
+        }
+        Ok(())
     }
 
     fn bind_target(&mut self) -> JsResult<AssignTarget> {
@@ -520,7 +550,7 @@ impl<'a> Parser<'a> {
         } else if self.at_kw(Keyword::Var) || self.at_kw(Keyword::Const) || (self.at_kw(Keyword::Let) && self.let_is_decl()) {
             let kind = decl_kind(&self.cur().kind);
             self.p += 1;
-            let decls = self.declarators(kind)?;
+            let decls = self.for_declarators()?;
             if self.eat_kw(Keyword::In) {
                 enumerate = Some((head_target(&decls)?, self.expression()?));
             } else if self.at_word("of") {
@@ -528,6 +558,7 @@ impl<'a> Parser<'a> {
                 is_of = true;
                 enumerate = Some((head_target(&decls)?, self.expression()?));
             } else {
+                self.require_initializers(&decls, kind)?;
                 init = Some(ForInit::Var { decls, kind });
             }
         } else {
@@ -655,12 +686,14 @@ impl<'a> Parser<'a> {
         }
         self.expect_kw(Keyword::Import)?;
         let mut decl = ImportDecl { default_local: None, namespace_local: None, named: Vec::new(), source: Rc::from("") };
-        if self.at(TokenKind::Str(_)) {
+        if matches!(self.cur().kind, TokenKind::Str(_)) {
             // bare: import "mod";
         } else {
             if let Some((a, _)) = self.ident() {
                 // default import (also covers contextual idents); reject reserved
-                if self.ahead(1).kind == TokenKind::Comma || self.at_word("from") {
+                let nxt = self.ahead(1).kind.clone();
+                let is_from = matches!(&nxt, TokenKind::Ident(t) if t.as_str() == "from");
+                if nxt == TokenKind::Comma || is_from {
                     decl.default_local = Some(a);
                     self.p += 1;
                     self.eat(TokenKind::Comma);
@@ -711,9 +744,9 @@ impl<'a> Parser<'a> {
     fn module_export_name(&mut self) -> JsResult<Atom> {
         match &self.cur().kind {
             TokenKind::Str(s) => {
-                let s = self.cx.intern(s);
+                let txt: String = (**s).into();
                 self.p += 1;
-                Ok(s)
+                Ok(self.cx.intern(&txt))
             }
             _ => {
                 let (a, _) = self.ident_req()?;
@@ -728,7 +761,7 @@ impl<'a> Parser<'a> {
         if self.eat_kw(Keyword::Default) {
             decl = if self.at_kw(Keyword::Function) {
                 ExportDecl::DefaultFunc(Rc::new(self.function(Some(false), false)?))
-            } else if self.at_kw(Keyword::Async) && self.ahead(1).is_keyword(Keyword::Function) && !self.ahead(1).lf {
+            } else if self.at_kw(Keyword::Async) && self.ahead(1).kind == TokenKind::Keyword(Keyword::Function) && !self.ahead(1).lf {
                 self.p += 1;
                 ExportDecl::DefaultFunc(Rc::new(self.function(Some(true), false)?))
             } else if self.at_kw(Keyword::Class) {
@@ -772,7 +805,7 @@ impl<'a> Parser<'a> {
             decl = ExportDecl::Var { decls, kind };
         } else if self.at_kw(Keyword::Function) {
             decl = ExportDecl::Func(Rc::new(self.function(Some(false), false)?));
-        } else if self.at_kw(Keyword::Async) && self.ahead(1).is_keyword(Keyword::Function) && !self.ahead(1).lf {
+        } else if self.at_kw(Keyword::Async) && self.ahead(1).kind == TokenKind::Keyword(Keyword::Function) && !self.ahead(1).lf {
             self.p += 1;
             decl = ExportDecl::Func(Rc::new(self.function(Some(true), false)?));
         } else if self.at_kw(Keyword::Class) {
@@ -921,7 +954,8 @@ impl<'a> Parser<'a> {
             (self.block_body()?, false)
         } else {
             let e = self.assign()?;
-            let b = Block { stmts: vec![Stmt::Return { arg: Some(e), loc: first_loc(&e) }], loc };
+            let eloc = first_loc(&e);
+            let b = Block { stmts: vec![Stmt::Return { arg: Some(e), loc: eloc }], loc };
             (b, true)
         };
         let strict = saved_strict || prologue_strict(&body);
@@ -958,7 +992,8 @@ impl<'a> Parser<'a> {
         self.no_in = saved;
         self.expect(TokenKind::Colon)?;
         let alt = self.assign()?;
-        Ok(Expr::Cond { cond: Box::new(cond), cons: Box::new(cons), alt: Box::new(alt), loc: first_loc(&cond) })
+        let cloc = first_loc(&cond);
+        Ok(Expr::Cond { cond: Box::new(cond), cons: Box::new(cons), alt: Box::new(alt), loc: cloc })
     }
 
     fn nullish(&mut self) -> JsResult<Expr> {
@@ -966,7 +1001,10 @@ impl<'a> Parser<'a> {
         while self.at(TokenKind::Coalesce) {
             self.p += 1;
             let rhs = self.or()?;
-            lhs = Expr::Logical { op: LogicalOp::Coalesce, lhs: Box::new(lhs), rhs: Box::new(rhs), loc: first_loc(&lhs) };
+            let lloc = first_loc(&lhs);
+
+            let lloc = first_loc(&lhs);
+            lhs = Expr::Logical { op: LogicalOp::Coalesce, lhs: Box::new(lhs), rhs: Box::new(rhs), loc: lloc };
         }
         Ok(lhs)
     }
@@ -976,7 +1014,10 @@ impl<'a> Parser<'a> {
         while self.at(TokenKind::Or) {
             self.p += 1;
             let rhs = self.and()?;
-            lhs = Expr::Logical { op: LogicalOp::Or, lhs: Box::new(lhs), rhs: Box::new(rhs), loc: first_loc(&lhs) };
+            let lloc = first_loc(&lhs);
+
+            let lloc = first_loc(&lhs);
+            lhs = Expr::Logical { op: LogicalOp::Or, lhs: Box::new(lhs), rhs: Box::new(rhs), loc: lloc };
         }
         Ok(lhs)
     }
@@ -986,7 +1027,10 @@ impl<'a> Parser<'a> {
         while self.at(TokenKind::And) {
             self.p += 1;
             let rhs = self.bit_or()?;
-            lhs = Expr::Logical { op: LogicalOp::And, lhs: Box::new(lhs), rhs: Box::new(rhs), loc: first_loc(&lhs) };
+            let lloc = first_loc(&lhs);
+
+            let lloc = first_loc(&lhs);
+            lhs = Expr::Logical { op: LogicalOp::And, lhs: Box::new(lhs), rhs: Box::new(rhs), loc: lloc };
         }
         Ok(lhs)
     }
@@ -996,7 +1040,10 @@ impl<'a> Parser<'a> {
         while self.at(TokenKind::Bin(BinOpTok::BitOr)) {
             self.p += 1;
             let rhs = self.bit_xor()?;
-            lhs = Expr::Binary { op: BinaryOp::BitOr, lhs: Box::new(lhs), rhs: Box::new(rhs), loc: first_loc(&lhs) };
+            let lloc = first_loc(&lhs);
+
+            let lloc = first_loc(&lhs);
+            lhs = Expr::Binary { op: BinaryOp::BitOr, lhs: Box::new(lhs), rhs: Box::new(rhs), loc: lloc };
         }
         Ok(lhs)
     }
@@ -1006,7 +1053,10 @@ impl<'a> Parser<'a> {
         while self.at(TokenKind::Bin(BinOpTok::BitXor)) {
             self.p += 1;
             let rhs = self.bit_and()?;
-            lhs = Expr::Binary { op: BinaryOp::BitXor, lhs: Box::new(lhs), rhs: Box::new(rhs), loc: first_loc(&lhs) };
+            let lloc = first_loc(&lhs);
+
+            let lloc = first_loc(&lhs);
+            lhs = Expr::Binary { op: BinaryOp::BitXor, lhs: Box::new(lhs), rhs: Box::new(rhs), loc: lloc };
         }
         Ok(lhs)
     }
@@ -1016,7 +1066,10 @@ impl<'a> Parser<'a> {
         while self.at(TokenKind::Bin(BinOpTok::BitAnd)) {
             self.p += 1;
             let rhs = self.equality()?;
-            lhs = Expr::Binary { op: BinaryOp::BitAnd, lhs: Box::new(lhs), rhs: Box::new(rhs), loc: first_loc(&lhs) };
+            let lloc = first_loc(&lhs);
+
+            let lloc = first_loc(&lhs);
+            lhs = Expr::Binary { op: BinaryOp::BitAnd, lhs: Box::new(lhs), rhs: Box::new(rhs), loc: lloc };
         }
         Ok(lhs)
     }
@@ -1033,7 +1086,7 @@ impl<'a> Parser<'a> {
             };
             self.p += 1;
             let rhs = self.relational()?;
-            lhs = Expr::Binary { op, lhs: Box::new(lhs), rhs: Box::new(rhs), loc: first_loc(&lhs) };
+            { let lloc = first_loc(&lhs); lhs = Expr::Binary { op, lhs: Box::new(lhs), rhs: Box::new(rhs), loc: lloc }; }
         }
         Ok(lhs)
     }
@@ -1052,7 +1105,7 @@ impl<'a> Parser<'a> {
             };
             self.p += 1;
             let rhs = self.shift()?;
-            lhs = Expr::Binary { op, lhs: Box::new(lhs), rhs: Box::new(rhs), loc: first_loc(&lhs) };
+            { let lloc = first_loc(&lhs); lhs = Expr::Binary { op, lhs: Box::new(lhs), rhs: Box::new(rhs), loc: lloc }; }
         }
         Ok(lhs)
     }
@@ -1068,7 +1121,7 @@ impl<'a> Parser<'a> {
             };
             self.p += 1;
             let rhs = self.additive()?;
-            lhs = Expr::Binary { op, lhs: Box::new(lhs), rhs: Box::new(rhs), loc: first_loc(&lhs) };
+            { let lloc = first_loc(&lhs); lhs = Expr::Binary { op, lhs: Box::new(lhs), rhs: Box::new(rhs), loc: lloc }; }
         }
         Ok(lhs)
     }
@@ -1083,7 +1136,7 @@ impl<'a> Parser<'a> {
             };
             self.p += 1;
             let rhs = self.multiplicative()?;
-            lhs = Expr::Binary { op, lhs: Box::new(lhs), rhs: Box::new(rhs), loc: first_loc(&lhs) };
+            { let lloc = first_loc(&lhs); lhs = Expr::Binary { op, lhs: Box::new(lhs), rhs: Box::new(rhs), loc: lloc }; }
         }
         Ok(lhs)
     }
@@ -1099,7 +1152,7 @@ impl<'a> Parser<'a> {
             };
             self.p += 1;
             let rhs = self.exponent()?;
-            lhs = Expr::Binary { op, lhs: Box::new(lhs), rhs: Box::new(rhs), loc: first_loc(&lhs) };
+            { let lloc = first_loc(&lhs); lhs = Expr::Binary { op, lhs: Box::new(lhs), rhs: Box::new(rhs), loc: lloc }; }
         }
         Ok(lhs)
     }
@@ -1110,7 +1163,9 @@ impl<'a> Parser<'a> {
         if self.at(TokenKind::Bin(BinOpTok::Pow)) {
             self.p += 1;
             let rhs = self.exponent()?;
-            return Ok(Expr::Binary { op: BinaryOp::Pow, lhs: Box::new(lhs), rhs: Box::new(rhs), loc: first_loc(&lhs) });
+            let lloc = first_loc(&lhs);
+
+            return Ok(Expr::Binary { op: BinaryOp::Pow, lhs: Box::new(lhs), rhs: Box::new(rhs), loc: lloc });
         }
         Ok(lhs)
     }
@@ -1337,10 +1392,21 @@ impl<'a> Parser<'a> {
                 self.p += 1;
                 Ok(Expr::Str(s, tk.loc))
             }
-            TokenKind::Ident(_) | TokenKind::Keyword(_) => {
-                let (a, l) = self.ident().ok_or_else(|| self.syn_at("unexpected reserved word", tk.loc))?;
-                self.p += 1;
+            TokenKind::Ident(_) => {
+                let (a, l) = self.ident_req()?;
                 Ok(Expr::Ident(a, l))
+            }
+            TokenKind::Keyword(Keyword::True) => {
+                self.p += 1;
+                Ok(Expr::Bool(true, tk.loc))
+            }
+            TokenKind::Keyword(Keyword::False) => {
+                self.p += 1;
+                Ok(Expr::Bool(false, tk.loc))
+            }
+            TokenKind::Keyword(Keyword::Null) => {
+                self.p += 1;
+                Ok(Expr::Null(tk.loc))
             }
             TokenKind::Template { .. } => self.template(),
             TokenKind::RegExp(p, f) => {
@@ -1377,7 +1443,7 @@ impl<'a> Parser<'a> {
             }
             TokenKind::LBrace => self.object_literal(),
             TokenKind::Keyword(Keyword::Function) => Ok(Expr::Function(Rc::new(self.function(None, false)?), tk.loc)),
-            TokenKind::Keyword(Keyword::Async) if self.ahead(1).is_keyword(Keyword::Function) && !self.ahead(1).lf => {
+            TokenKind::Keyword(Keyword::Async) if self.ahead(1).kind == TokenKind::Keyword(Keyword::Function) && !self.ahead(1).lf => {
                 self.p += 1;
                 Ok(Expr::Function(Rc::new(self.function(None, false)?), tk.loc))
             }
@@ -1392,6 +1458,10 @@ impl<'a> Parser<'a> {
                 let arg = self.assign()?;
                 self.expect(TokenKind::RParen)?;
                 Ok(Expr::ImportCall(Box::new(arg), tk.loc))
+            }
+            TokenKind::Keyword(kw) if contextual(kw).is_some() => {
+                let (a, l) = self.ident_req()?;
+                Ok(Expr::Ident(a, l))
             }
             _ => Err(self.syn_at("unexpected token in expression", tk.loc)),
         }
@@ -1534,7 +1604,7 @@ impl<'a> Parser<'a> {
                 exprs.push(e);
                 let t2 = self.cur().clone();
                 match t2.kind {
-                    TokenKind::Template { raw, cooked, tail } => {
+                    TokenKind::Template { raw, cooked, tail, head: _ } => {
                         let _ = cooked;
                         parts.push(raw);
                         self.p += 1;
@@ -1846,7 +1916,7 @@ fn target_pattern(t: AssignTarget) -> Pattern {
         AssignTarget::Ident(a, _) => Pattern::Ident(a),
         AssignTarget::Pattern(p, _) => p,
         AssignTarget::Member { loc, .. } => {
-            Pattern::Ident(Atom::from(format!("<member {}:{}>", loc.line, loc.col)))
+            Pattern::Ident(Atom::from(format!("<member {}:{}>", loc.line, loc.col).as_str()))
         }
     }
 }
@@ -1926,7 +1996,7 @@ fn param_pattern(t: AssignTarget) -> ParamPattern {
     match t {
         AssignTarget::Ident(a, _) => ParamPattern::Ident(a),
         AssignTarget::Pattern(p, _) => ParamPattern::Destruct(p),
-        AssignTarget::Member { loc, .. } => ParamPattern::Destruct(Pattern::Ident(Atom::from(format!("<member {}:{}>", loc.line, loc.col)))),
+        AssignTarget::Member { loc, .. } => ParamPattern::Destruct(Pattern::Ident(Atom::from(format!("<member {}:{}>", loc.line, loc.col).as_str()))),
     }
 }
 
@@ -2014,7 +2084,7 @@ fn pattern_item(e: Expr) -> JsResult<PatternItem> {
 }
 
 fn prologue_strict(b: &Block) -> bool {
-    matches!(b.stmts.first(), Some(Stmt::Expr { expr: Expr::Str(s), .. }) if &**s == "use strict")
+    matches!(b.stmts.first(), Some(Stmt::Expr { expr: Expr::Str(s, _), .. }) if s.as_ref() == "use strict")
 }
 
 fn check_params_strict(params: &[FormalParam], loc: Loc) -> JsResult<()> {
@@ -2253,7 +2323,7 @@ mod tests {
         match e {
             Expr::Binary { op: BinaryOp::Add, lhs, rhs, .. } => {
                 assert!(matches!(*lhs, Expr::Number(1.0, _)));
-                assert!(matches!(&**rhs, Expr::Binary { op: BinaryOp::Mul, .. }));
+                assert!(matches!(*rhs, Expr::Binary { op: BinaryOp::Mul, .. }));
             }
             _ => panic!(),
         }
@@ -2352,14 +2422,15 @@ mod tests {
         assert!(matches!(last("({})"), Stmt::Expr { expr: Expr::Object { props, .. }, .. } if props.is_empty()));
         match last("({ a: 1, b, ...c, get x(){ return 1 }, set y(v){}, m(){}, async n(){}, *g(){} })") {
             Stmt::Expr { expr: Expr::Object { props, .. }, .. } => {
-                assert_eq!(props.len(), 7);
+                assert_eq!(props.len(), 8);
                 assert!(matches!(props[0].kind, ObjectPropKind::Value(_)));
                 assert!(matches!(props[1].kind, ObjectPropKind::Shorthand(_)));
                 assert!(matches!(props[2].kind, ObjectPropKind::Spread(_)));
                 assert!(matches!(props[3].kind, ObjectPropKind::Getter(_)));
                 assert!(matches!(props[4].kind, ObjectPropKind::Setter(_)));
                 assert!(matches!(props[5].kind, ObjectPropKind::Method(_)));
-                assert!(matches!(&props[6].kind, ObjectPropKind::Method(f) if f.is_generator));
+                assert!(matches!(&props[6].kind, ObjectPropKind::Method(f) if f.is_async));
+                assert!(matches!(&props[7].kind, ObjectPropKind::Method(f) if f.is_generator));
             }
             other => panic!("{other:?}"),
         }
@@ -2409,7 +2480,7 @@ mod tests {
         // tagged
         match last("tag`x${y}z`") {
             Stmt::Expr { expr: Expr::Template { tag: Some(t), .. }, .. } => {
-                assert!(matches!(&**t, Expr::Ident(_, _)));
+                assert!(matches!(*t, Expr::Ident(_, _)));
             }
             other => panic!("{other:?}"),
         }
@@ -2481,7 +2552,7 @@ mod tests {
     fn assignment_destructuring_cover() {
         assert!(matches!(last("[a, b] = c"), Stmt::Expr { expr: Expr::Assign { .. }, .. }));
         assert!(matches!(last("({a, b} = c)"), Stmt::Expr { expr: Expr::Assign { .. }, .. }));
-        assert!(matches!(last("a.b = c"), Stmt::Expr { expr: Expr::Assign { target: AssignTarget::Member { .. }, .. }, .. }));
+        match last("a.b = c") { Stmt::Expr { expr: Expr::Assign { target, .. }, .. } => assert!(matches!(*target, AssignTarget::Member { .. })), other => panic!("{other:?}") }
     }
 
     #[test]
@@ -2489,7 +2560,7 @@ mod tests {
         match last("function f(a, b = 1, ...r) { return a; }") {
             Stmt::FunctionDef(f) => {
                 assert_eq!(f.params.len(), 3);
-                assert_eq!(f.name.map(|n| n.as_str().to_string()), Some("f".into()));
+                assert_eq!(f.name.as_ref().map(|n| n.as_str().to_string()), Some("f".into()));
                 assert_eq!(f.scope.param_count, 3);
                 assert!(matches!(f.params[2].pattern, ParamPattern::Ident(_)));
             }
@@ -2498,29 +2569,35 @@ mod tests {
         assert!(matches!(last("function* g() { yield 1; }"), Stmt::FunctionDef(f) if f.is_generator));
         assert!(matches!(last("async function h() { await p; }"), Stmt::FunctionDef(f) if f.is_async));
         assert!(matches!(last("(function () {})"), Stmt::Expr { expr: Expr::Function(..), .. }));
-        assert!(matches!(last("(function* () {})"), Stmt::Expr { expr: Expr::Function(f), .. } if f.is_generator));
-        assert!(matches!(last("(async function () {})"), Stmt::Expr { expr: Expr::Function(f), .. } if f.is_async));
+        assert!(matches!(last("(function* () {})"), Stmt::Expr { expr: Expr::Function(f, _), .. } if f.is_generator));
+        assert!(matches!(last("(async function () {})"), Stmt::Expr { expr: Expr::Function(f, _), .. } if f.is_async));
         assert_eq!(ok("function f() { var x; } function f() { var y; }").stmts.len(), 2);
     }
 
     #[test]
     fn arrow_functions() {
-        assert!(matches!(last("(x => x + 1)"), Stmt::Expr { expr: Expr::Arrow(f), .. } if f.is_arrow && f.is_expr_body));
-        assert!(matches!(last("(x, y => x + y)"), Stmt::Expr { expr: Expr::Arrow(f), .. } if f.params.len() == 2));
-        assert!(matches!(last("(() => {})"), Stmt::Expr { expr: Expr::Arrow(f), .. } if !f.is_expr_body && f.params.is_empty()));
-        assert!(matches!(last("(async x => x)"), Stmt::Expr { expr: Expr::Arrow(f), .. } if f.is_async));
-        assert!(matches!(last("(async (a, b) => a + b)"), Stmt::Expr { expr: Expr::Arrow(f), .. } if f.is_async && f.params.len() == 2));
-        assert!(matches!(last("(({a, b}) => a)"), Stmt::Expr { expr: Expr::Arrow(f), .. } if matches!(f.params[0].pattern, ParamPattern::Destruct(Pattern::Object { .. }))));
-        assert!(matches!(last("(([a, b]) => a)"), Stmt::Expr { expr: Expr::Arrow(f), .. } if matches!(f.params[0].pattern, ParamPattern::Destruct(Pattern::Array { .. }))));
-        assert!(matches!(last("((...r) => r)"), Stmt::Expr { expr: Expr::Arrow(f), .. } if f.params[0].rest));
-        assert!(matches!(last("((a = 1) => a)"), Stmt::Expr { expr: Expr::Arrow(f), .. } if f.params[0].default.is_some()));
+        assert!(matches!(last("(x => x + 1)"), Stmt::Expr { expr: Expr::Arrow(f, _), .. } if f.is_arrow && f.is_expr_body));
+        match last("x, y => x + y") {
+            Stmt::Expr { expr: Expr::Seq(parts, _), .. } => {
+                assert_eq!(parts.len(), 2);
+                assert!(matches!(&parts[1], Expr::Arrow(f, _) if f.params.len() == 1));
+            }
+            other => panic!("{other:?}"),
+        }
+        assert!(matches!(last("(() => {})"), Stmt::Expr { expr: Expr::Arrow(f, _), .. } if !f.is_expr_body && f.params.is_empty()));
+        assert!(matches!(last("(async x => x)"), Stmt::Expr { expr: Expr::Arrow(f, _), .. } if f.is_async));
+        assert!(matches!(last("(async (a, b) => a + b)"), Stmt::Expr { expr: Expr::Arrow(f, _), .. } if f.is_async && f.params.len() == 2));
+        assert!(matches!(last("(({a, b}) => a)"), Stmt::Expr { expr: Expr::Arrow(f, _), .. } if matches!(f.params[0].pattern, ParamPattern::Destruct(Pattern::Object { .. }))));
+        assert!(matches!(last("(([a, b]) => a)"), Stmt::Expr { expr: Expr::Arrow(f, _), .. } if matches!(f.params[0].pattern, ParamPattern::Destruct(Pattern::Array { .. }))));
+        assert!(matches!(last("((...r) => r)"), Stmt::Expr { expr: Expr::Arrow(f, _), .. } if f.params[0].rest));
+        assert!(matches!(last("((a = 1) => a)"), Stmt::Expr { expr: Expr::Arrow(f, _), .. } if f.params[0].default.is_some()));
     }
 
     #[test]
     fn classes() {
         match last("class A extends B { constructor(x) { super(x); } m() {} get p() { return 1 } set p(v) {} static s() {} #f = 1; g = 2; static t = 3; [comp]() {} static { let x = 1; } }") {
             Stmt::ClassDef(c) => {
-                assert_eq!(c.name.map(|n| n.as_str().to_string()), Some("A".into()));
+                assert_eq!(c.name.as_ref().map(|n| n.as_str().to_string()), Some("A".into()));
                 assert!(matches!(c.super_class, Some(Expr::Ident(..))));
                 assert_eq!(c.elements.len(), 9);
                 assert!(matches!(c.elements[0].kind, ClassElementKind::Method(_)));
@@ -2536,7 +2613,7 @@ mod tests {
             }
             other => panic!("{other:?}"),
         }
-        assert!(matches!(last("(class {})"), Stmt::Expr { expr: Expr::Class(c), .. } if c.name.is_none()));
+        assert!(matches!(last("(class {})"), Stmt::Expr { expr: Expr::Class(c, _), .. } if c.name.is_none()));
         assert!(matches!(last("class A { async m() {} *gen() {} }"), Stmt::ClassDef(c) if matches!(&c.elements[0].kind, ClassElementKind::Method(f) if f.is_async) && matches!(&c.elements[1].kind, ClassElementKind::Method(f) if f.is_generator)));
         assert!(matches!(last("class A extends B {}"), Stmt::ClassDef(c) if c.super_class.is_some()));
         assert!(matches!(last("class A extends (B) {}"), Stmt::ClassDef(c) if c.super_class.is_some()));
@@ -2605,14 +2682,14 @@ mod tests {
     #[test]
     fn regex_literals() {
         assert!(matches!(last("/ab+c/gi"), Stmt::Expr { expr: Expr::RegExp { .. }, .. }));
-        assert!(matches!(last("x = /a\\/b/"), Stmt::Expr { expr: Expr::RegExp { pattern, .. }, .. } if &**pattern == "a\\/b"));
+        assert!(matches!(last("x = /a\\/b/"), Stmt::Expr { expr: Expr::RegExp { pattern, .. }, .. } if &*pattern == "a\\/b"));
         assert!(matches!(last("if (1) /re/"), Stmt::If { .. })); // regex is the body
     }
 
     #[test]
     fn expression_positions() {
         assert!(matches!(last("new Foo().bar()"), Stmt::Expr { expr: Expr::Call { callee, .. }, .. } if matches!(*callee, Expr::Member { .. })));
-        assert!(matches!(last("-x ** 2"), Stmt::Expr { expr: Expr::Unary { .. }, .. })); // unary tighter than **
+        assert!(matches!(last("-x ** 2"), Stmt::Expr { expr: Expr::Binary { op: BinaryOp::Pow, lhs, .. }, .. } if matches!(*lhs, Expr::Unary { op: UnaryOp::Neg, .. }))); // unary tighter than **
         assert!(matches!(last("await p"), Stmt::Expr { expr: Expr::Await(..), .. }));
         assert!(matches!(last("let await = 1"), Stmt::Var { .. })); // sloppy: await ok as ident
         assert!(matches!(last("f`tpl`"), Stmt::Expr { expr: Expr::Template { tag: Some(_), .. }, .. }));

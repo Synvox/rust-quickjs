@@ -18,7 +18,7 @@ pub fn install(cx: &mut Context, realm: &mut Realm) {
     let ctor = cx.new_native_ctor("Function", 1, function_ctor, JSValue::Undefined, None);
     let ctor_obj = ctor.as_object().unwrap();
 
-    cx.define_value(proto, pk(cx, "constructor"), ctor.clone(), PropFlags::HIDDEN_CONSTRUCTOR_FOR_PROTO);
+    cx.define_value(proto, pk("constructor"), ctor.clone(), PropFlags::HIDDEN_CONSTRUCTOR_FOR_PROTO);
     def_method(cx, proto, "toString", 0, to_string);
     def_method(cx, proto, "call", 1, call);
     def_method(cx, proto, "apply", 2, apply);
@@ -27,8 +27,8 @@ pub fn install(cx: &mut Context, realm: &mut Realm) {
     attach_ctor(cx, realm, "Function", ctor);
 }
 
-fn pk(cx: &mut Context, s: &str) -> PropKey {
-    PropKey::Atom(cx.intern(s))
+fn pk(s: &str) -> PropKey {
+    PropKey::Atom(Atom::from(s))
 }
 
 fn arg(args: &[JSValue], i: usize) -> JSValue {
@@ -40,7 +40,7 @@ fn native_to_string(cx: &mut Context, f: JSObject) -> JsResult<JSValue> {
         JSValue::Str(s) => s.as_ref().to_string(),
         _ => String::new(),
     };
-    Ok(JSValue::from(format!("function {name}() {{ [native code] }}")))
+    Ok(JSValue::from(format!("function {name}() {{ [native code] }}").as_str()))
 }
 
 // ——— Function.prototype.toString ———
@@ -137,12 +137,12 @@ fn bind(cx: &mut Context, this: JSValue, args: &[JSValue], _f: JSObject) -> JsRe
             arrow_this: None,
         },
     });
-    cx.define_value(f, pk(cx, "name"), JSValue::from(name.as_str()), PropFlags { writable: false, enumerable: false, configurable: true });
-    cx.define_value(f, pk(cx, "length"), JSValue::int(length as i32), PropFlags { writable: false, enumerable: false, configurable: true });
+    cx.define_value(f, pk("name"), JSValue::from(name.as_str()), PropFlags { writable: false, enumerable: false, configurable: true });
+    cx.define_value(f, pk("length"), JSValue::int(length as i32), PropFlags { writable: false, enumerable: false, configurable: true });
     if let Some(po) = proto_obj {
         let poo = po.as_object().unwrap();
-        cx.define_value(f, pk(cx, "prototype"), JSValue::Object(poo), PropFlags { writable: true, enumerable: false, configurable: false });
-        cx.define_value(poo, pk(cx, "constructor"), JSValue::Object(f), PropFlags { writable: true, enumerable: false, configurable: true });
+        cx.define_value(f, pk("prototype"), JSValue::Object(poo), PropFlags { writable: true, enumerable: false, configurable: false });
+        cx.define_value(poo, pk("constructor"), JSValue::Object(f), PropFlags { writable: true, enumerable: false, configurable: true });
     }
     Ok(JSValue::Object(f))
 }
@@ -198,6 +198,6 @@ fn function_ctor(cx: &mut Context, _this_obj: JSObject, args: &[JSValue], _f: JS
     }
     let fv = cx.new_function_js(body_ast, Some(env), Some(cx.intern("anonymous")), None);
     let fo = fv.as_object().unwrap();
-    cx.define_value(fo, pk(cx, "$src"), JSValue::from(Rc::<str>::from(src.as_str())), PropFlags::HIDDEN);
+    cx.define_value(fo, pk("$src"), JSValue::from(Rc::<str>::from(src.as_str())), PropFlags::HIDDEN);
     Ok(fv)
 }

@@ -25,7 +25,7 @@ pub fn install(cx: &mut Context, realm: &mut Realm) {
     crate::builtins::def_method(cx, proto, "test", 1, regexp_test);
     crate::builtins::def_method(cx, proto, "toString", 0, regexp_to_string);
 
-    let wks: [(&JSValue, crate::builtins::NativeFn); 5] = [
+    let wks: [(&JSValue, crate::context::NativeFn); 5] = [
         (&realm.wks.match_, regexp_match_method),
         (&realm.wks.match_all, regexp_match_all_method),
         (&realm.wks.replace, regexp_replace_method),

@@ -155,27 +155,65 @@ fn step_obj(cx: &mut Context, done: bool, value: JSValue) -> JSValue {
 
 // ——————————————————————————————————————————————————————————— constructor ———
 
-/// `Array(len)` / `Array(v0, ...)` — works called *and* constructed (native
-/// fn flavor: `new Array(...)` funnels through `call` and we return the new
-/// array, which `construct` honors).
-fn array_ctor(cx: &mut Context, _this: JSValue, args: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
-    if args.len() == 1 {
+/// `Array(len)` / `Array(v0, ...)` — of-like values for every form.
+/// `new Array(...)` reaches this callable native as a plain call whose `this`
+/// is the constructed (empty, proto-derived) instance; we retag that instance
+/// to the dense Array exotic in place when its prototype chain leads to
+/// `Array.prototype` — preserving object identity for subclasses
+/// (`class A extends Array`). Plain calls build fresh arrays instead.
+fn array_ctor(cx: &mut Context, this: JSValue, args: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
+    let (elems, length) = if args.len() == 1 {
         if let JSValue::Number(n) = args[0] {
             let t = crate::number::to_integer(n);
             if t != n || n < 0.0 || t > 4294967295.0 {
                 return Err(JsError::range_err("Invalid array length"));
             }
-            return Ok(new_arr_len(cx, t as u32));
+            (Vec::new(), t as u32) // sparse: holes
+        } else {
+            (vec![args[0].clone()], 1)
         }
-        return Ok(new_arr(cx, vec![args[0].clone()]));
+    } else {
+        (args.to_vec(), args.len() as u32)
+    };
+    if let JSValue::Object(o) = this {
+        // constructed instance: Ordinary, untouched, chain → Array.prototype
+        let constructed = matches!(cx.heap.get(o), Some(ObjectData::Ordinary { props, proto, .. }) if props.is_empty() && chain_has(cx, *proto));
+        if constructed {
+            let p = cx.heap.proto_of(o).unwrap_or(None);
+            let arr_proto = cx.realm().array_proto;
+            *cx.heap.get_mut(o).unwrap() = ObjectData::Array {
+                shape: Shape::new(ObjKind::Array, Atom::from("Array")),
+                proto: Some(p.unwrap_or(arr_proto)),
+                props: PropMap::new(),
+                data: ArrayData { elems, length },
+            };
+            return Ok(this);
+        }
     }
-    Ok(new_arr(cx, args.to_vec()))
+    if length == elems.len() as u32 {
+        Ok(new_arr(cx, elems))
+    } else {
+        Ok(new_arr_len(cx, length))
+    }
+}
+
+/// Does this prototype chain reach `Array.prototype`?
+fn chain_has(cx: &Context, start: Option<JSObject>) -> bool {
+    let arr = cx.realm().array_proto;
+    let mut cur = start;
+    while let Some(p) = cur {
+        if p == arr {
+            return true;
+        }
+        cur = cx.heap.proto_of(p).flatten();
+    }
+    false
 }
 
 // ——————————————————————————————————————————————————————————— statics ———
 
 fn array_is_array(cx: &mut Context, _this: JSValue, args: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
-    Ok(JSValue::Bool(args.first().map_or(false, |a| is_array_v(cx, *a))))
+    Ok(JSValue::Bool(args.first().map_or(false, |a| is_array_v(cx, a.clone()))))
 }
 
 fn array_of(cx: &mut Context, _this: JSValue, args: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
@@ -230,7 +268,7 @@ fn make_iter(cx: &mut Context, arr: JSValue, kind: &'static str) -> JSValue {
     JSValue::Object(it)
 }
 
-fn iter_self(cx: &mut Context, this: JSValue, _args: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
+fn iter_self(_cx: &mut Context, this: JSValue, _args: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
     Ok(this)
 }
 
@@ -246,12 +284,10 @@ fn iter_next(cx: &mut Context, this: JSValue, _args: &[JSValue], f: JSObject) ->
         Some(Prop::Data { value, .. }) => cx.to_number(value.clone())? as i64,
         _ => 0,
     };
-    let kind: &str = match cx.fn_data(f) {
-        JSValue::Str(s) => match &*s {
-            "keys" => "keys",
-            "entries" => "entries",
-            _ => "values",
-        },
+    let kindv = cx.fn_data(f);
+    let kind: &'static str = match &kindv {
+        JSValue::Str(s) if &**s == "keys" => "keys",
+        JSValue::Str(s) if &**s == "entries" => "entries",
         _ => "values",
     };
     let ao = match arr.as_object() {
@@ -376,9 +412,10 @@ fn array_last_index_of(cx: &mut Context, this: JSValue, args: &[JSValue], _f: JS
 
 // ——————————————————————————————————————————————————————————— iteration ———
 
-/// Call `cb(v, i, obj)` per element of the live window (length re-read each
-/// step so mutations during iteration are observed, per spec).
-fn for_each_window(cx: &mut Context, o: JSObject, cb: &JSValue, ta: &JSValue, mut f: impl FnMut(&mut Context, usize, JSValue) -> JsResult<bool>) -> JsResult<()> {
+/// Walk the live window (length re-read each step so mutations during
+/// iteration are observed, per spec), invoking `f(cx, index, element)` whose
+/// `false` return stops the walk.
+fn for_each_window(cx: &mut Context, o: JSObject, mut f: impl FnMut(&mut Context, usize, JSValue) -> JsResult<bool>) -> JsResult<()> {
     let mut i = 0usize;
     loop {
         let len = len_of(cx, o)?;
@@ -397,7 +434,7 @@ fn array_for_each(cx: &mut Context, this: JSValue, args: &[JSValue], _f: JSObjec
     let o = recv(cx, this)?;
     let cb = callback_arg(cx, args)?;
     let ta = args.get(1).cloned().unwrap_or(JSValue::Undefined);
-    for_each_window(cx, o, &cb, &ta, |cx, i, v| {
+    for_each_window(cx, o, |cx, i, v| {
         cx.call(cb.clone(), ta.clone(), &[v, JSValue::from(i as f64), JSValue::Object(o)])?;
         Ok(true)
     })?;
@@ -410,7 +447,7 @@ fn array_map(cx: &mut Context, this: JSValue, args: &[JSValue], _f: JSObject) ->
     let ta = args.get(1).cloned().unwrap_or(JSValue::Undefined);
     let len = len_of(cx, o)?;
     let mut out: Vec<JSValue> = Vec::with_capacity(len);
-    for_each_window(cx, o, &cb, &ta, |cx, i, v| {
+    for_each_window(cx, o, |cx, i, v| {
         out.push(cx.call(cb.clone(), ta.clone(), &[v, JSValue::from(i as f64), JSValue::Object(o)])?);
         Ok(true)
     })?;
@@ -422,7 +459,7 @@ fn array_filter(cx: &mut Context, this: JSValue, args: &[JSValue], _f: JSObject)
     let cb = callback_arg(cx, args)?;
     let ta = args.get(1).cloned().unwrap_or(JSValue::Undefined);
     let mut out: Vec<JSValue> = Vec::new();
-    for_each_window(cx, o, &cb, &ta, |cx, i, v| {
+    for_each_window(cx, o, |cx, i, v| {
         if Context::to_boolean(cx.call(cb.clone(), ta.clone(), &[v.clone(), JSValue::from(i as f64), JSValue::Object(o)])?) {
             out.push(v);
         }
@@ -436,7 +473,7 @@ fn array_every(cx: &mut Context, this: JSValue, args: &[JSValue], _f: JSObject) 
     let cb = callback_arg(cx, args)?;
     let ta = args.get(1).cloned().unwrap_or(JSValue::Undefined);
     let mut keep = true;
-    for_each_window(cx, o, &cb, &ta, |cx, i, v| {
+    for_each_window(cx, o, |cx, i, v| {
         if !Context::to_boolean(cx.call(cb.clone(), ta.clone(), &[v, JSValue::from(i as f64), JSValue::Object(o)])?) {
             keep = false;
             return Ok(false);
@@ -451,7 +488,7 @@ fn array_some(cx: &mut Context, this: JSValue, args: &[JSValue], _f: JSObject) -
     let cb = callback_arg(cx, args)?;
     let ta = args.get(1).cloned().unwrap_or(JSValue::Undefined);
     let mut hit = false;
-    for_each_window(cx, o, &cb, &ta, |cx, i, v| {
+    for_each_window(cx, o, |cx, i, v| {
         if Context::to_boolean(cx.call(cb.clone(), ta.clone(), &[v, JSValue::from(i as f64), JSValue::Object(o)])?) {
             hit = true;
             return Ok(false);
@@ -466,7 +503,7 @@ fn find_impl(cx: &mut Context, this: JSValue, args: &[JSValue]) -> JsResult<Opti
     let cb = callback_arg(cx, args)?;
     let ta = args.get(1).cloned().unwrap_or(JSValue::Undefined);
     let mut found: Option<(usize, JSValue)> = None;
-    for_each_window(cx, o, &cb, &ta, |cx, i, v| {
+    for_each_window(cx, o, |cx, i, v| {
         if Context::to_boolean(cx.call(cb.clone(), ta.clone(), &[v.clone(), JSValue::from(i as f64), JSValue::Object(o)])?) {
             found = Some((i, v));
             return Ok(false);

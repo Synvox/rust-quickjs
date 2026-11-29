@@ -18,7 +18,7 @@
 //!   stating so. No other code path produces RegExp objects meanwhile.
 
 use crate::builtins::{attach_ctor, def_getter, def_method};
-use crate::context::{utf16_len, Context};
+use crate::context::{utf16_len, Context, Realm};
 use crate::error::{JsError, JsResult};
 use crate::number::{to_integer, to_length, to_uint16, trim_js};
 use crate::object::*;
@@ -88,11 +88,11 @@ fn this_string(cx: &Context, this: JSValue) -> JsResult<Rc<str>> {
     match &this {
         JSValue::Str(s) => Ok(s.clone()),
         JSValue::Object(o) => {
-            if let Some(ObjectData::Wrapper { prim: JSValue::Str(s), .. }) = cx.heap.get(o) {
+            if let Some(ObjectData::Wrapper { prim: JSValue::Str(s), .. }) = cx.heap.get(*o) {
                 return Ok(s.clone());
             }
             if let Some(Prop::Data { value: JSValue::Str(s), .. }) =
-                cx.heap.own_prop(o, &PropKey::Atom(Atom::from("$prim")))
+                cx.heap.own_prop(*o, &PropKey::Atom(Atom::from("$prim")))
             {
                 return Ok(s.clone());
             }
@@ -151,8 +151,10 @@ fn string_ctor(cx: &mut Context, this: JSValue, args: &[JSValue], _f: JSObject) 
                 *shape = Shape::new(ObjKind::String, Atom::from("String"));
             }
             let u = units(&prim);
-            cx.define_value(to, PropKey::Atom(cx.intern("$prim")), JSValue::Str(prim.clone()), PropFlags::HIDDEN);
-            cx.define_value(to, PropKey::Atom(cx.intern("length")), JSValue::uint(u.len() as u32), PropFlags::READ_ONLY);
+            let k = PropKey::Atom(cx.intern("$prim"));
+            cx.define_value(to,k, JSValue::Str(prim.clone()), PropFlags::HIDDEN);
+            let k = PropKey::Atom(cx.intern("length"));
+            cx.define_value(to,k, JSValue::uint(u.len() as u32), PropFlags::READ_ONLY);
             for (i, cu) in u.iter().enumerate() {
                 cx.define_value(to, PropKey::Index(i as u32), c1(*cu), PropFlags { writable: false, enumerable: true, configurable: false });
             }
@@ -178,7 +180,7 @@ fn s_from_code_point(cx: &mut Context, _this: JSValue, args: &[JSValue], _f: JSO
     for a in args {
         let n = cx.to_number(a.clone())?;
         let i = to_integer(n);
-        if !(0.0..=0x10FFFF).contains(&i) || (!n.is_nan() && i != n) {
+        if !(0.0..=1114111.0).contains(&i) || (!n.is_nan() && i != n) {
             return Err(JsError::range_err("Invalid code point"));
         }
         if (i as u32) > 0xFFFF {
@@ -209,15 +211,18 @@ fn s_raw(cx: &mut Context, _this: JSValue, args: &[JSValue], _f: JSObject) -> Js
         template.clone()
     };
     let subs = args.len().saturating_sub(1);
-    let lit = to_length(cx.to_number(cx.get(raw.clone(), JSValue::from("length"))?)?) as usize;
+    let lenv = cx.get(raw.clone(), JSValue::from("length"))?;
+    let lit = to_length(cx.to_number(lenv)?) as usize;
     let cnt = if lit.saturating_sub(1) < subs { lit.saturating_sub(1) } else { subs };
     let mut out = String::new();
     // `cx.get` indexes both objects and string primitives (spec's ToObject).
     for k in 0..cnt {
-        out.push_str(&cx.to_string(cx.get(raw.clone(), JSValue::uint(k as u32))?)?);
+        let e = cx.get(raw.clone(), JSValue::uint(k as u32))?;
+        out.push_str(&cx.to_string(e)?);
         out.push_str(&cx.to_string(args[1 + k].clone())?);
     }
-    out.push_str(&cx.to_string(cx.get(raw.clone(), JSValue::uint(cnt as u32))?)?);
+    let last = cx.get(raw.clone(), JSValue::uint(cnt as u32))?;
+    out.push_str(&cx.to_string(last)?);
     Ok(JSValue::Str(Rc::from(out.as_str())))
 }
 
@@ -227,11 +232,11 @@ fn s_raw(cx: &mut Context, _this: JSValue, args: &[JSValue], _f: JSObject) -> Js
 /// object hasn't yet). `Ok(None)` while the engine reports unavailable.
 fn regexp_needle(cx: &mut Context, rx: JSObject) -> JsResult<Option<(RegExpData, LreFlags)>> {
     let (source, flags, cached) = match cx.heap.get(rx) {
-        Some(ObjectData::RegExp { source, flags, re }) => (source.clone(), flags.clone(), re.clone()),
+        Some(ObjectData::RegExp { source, flags, re, .. }) => (source.clone(), flags.clone(), re.clone()),
         _ => return Err(JsError::type_err("RegExp needle required")),
     };
-    if let Some(re) = cached {
-        return Ok(Some(((**re).clone(), LreFlags::parse(&flags))));
+    if let Some(rc) = cached {
+        return Ok(Some(((*rc).clone(), LreFlags::parse(&flags))));
     }
     let fl = LreFlags::parse(&flags);
     match regexp::compile(&source, fl.clone()) {
@@ -250,7 +255,8 @@ fn engine_down() -> JsError {
 }
 
 fn number_prop(cx: &mut Context, o: JSObject, name: &str) -> JsResult<f64> {
-    cx.to_number(cx.get(JSValue::Object(o), JSValue::from(name))?)
+    let v = cx.get(JSValue::Object(o), JSValue::from(name))?;
+    cx.to_number(v)
 }
 
 fn set_last_index(cx: &mut Context, rx: JSObject, i: f64) {
@@ -269,8 +275,10 @@ fn match_result(cx: &mut Context, re: &RegExpData, caps: &[Option<Capture>], su:
             .collect(),
     );
     if let (Some(idx), Some(oo)) = (meta, arr.as_object()) {
-        cx.define_value(oo, PropKey::Atom(cx.intern("index")), JSValue::uint(idx as u32), PropFlags::DEFAULT);
-        cx.define_value(oo, PropKey::Atom(cx.intern("input")), sa.clone(), PropFlags::DEFAULT);
+        let k = PropKey::Atom(cx.intern("index"));
+        cx.define_value(oo,k, JSValue::uint(idx as u32), PropFlags::DEFAULT);
+        let k = PropKey::Atom(cx.intern("input"));
+        cx.define_value(oo,k, sa.clone(), PropFlags::DEFAULT);
         let groups = cx.new_plain();
         let go = groups.as_object().unwrap();
         for i in 1..caps.len() {
@@ -279,10 +287,12 @@ fn match_result(cx: &mut Context, re: &RegExpData, caps: &[Option<Capture>], su:
                     Some(c) => s(&su[c.start.min(su.len())..c.end.min(su.len())]),
                     None => JSValue::Undefined,
                 };
-                cx.define_value(go, PropKey::Atom(cx.intern(name)), v, PropFlags::DEFAULT);
+                let k = PropKey::Atom(cx.intern(name));
+                cx.define_value(go,k, v, PropFlags::DEFAULT);
             }
         }
-        cx.define_value(oo, PropKey::Atom(cx.intern("groups")), groups, PropFlags::DEFAULT);
+        let k = PropKey::Atom(cx.intern("groups"));
+        cx.define_value(oo,k, groups, PropFlags::DEFAULT);
     }
     Ok(arr)
 }
@@ -503,7 +513,7 @@ fn match_regexp(cx: &mut Context, rx: JSObject, sa: &JSValue) -> JsResult<JSValu
 /// MatchAll iterator: hidden `$re`/`$s`/`$i` state; `next` yields exec
 /// results (empty match advances, done at end resets lastIndex).
 fn match_all_regexp(cx: &mut Context, rx: JSObject, sa: &JSValue) -> JsResult<JSValue> {
-    let (re, _) = match regexp_needle(cx, rx)? {
+    let (_re, _) = match regexp_needle(cx, rx)? {
         Some(x) => x,
         None => return Err(engine_down()),
     };
@@ -515,9 +525,13 @@ fn match_all_regexp(cx: &mut Context, rx: JSObject, sa: &JSValue) -> JsResult<JS
     def_method(cx, proto, "next", 0, string_iterator_next);
     let it = cx.new_object(Some(proto));
     let io = it.as_object().unwrap();
-    cx.define_value(io, PropKey::Atom(cx.intern("$re")), JSValue::Object(rx), PropFlags::HIDDEN);
-    cx.define_value(io, PropKey::Atom(cx.intern("$data")), sa.clone(), PropFlags::HIDDEN);
-    cx.define_value(io, PropKey::Atom(cx.intern("$idx")), JSValue::number(number_prop(cx, rx, "lastIndex")?.max(0.0)), PropFlags::DEFAULT);
+    let k = PropKey::Atom(cx.intern("$re"));
+    cx.define_value(io,k, JSValue::Object(rx), PropFlags::HIDDEN);
+    let k = PropKey::Atom(cx.intern("$data"));
+    cx.define_value(io,k, sa.clone(), PropFlags::HIDDEN);
+    let k = PropKey::Atom(cx.intern("$idx"));
+    let li = number_prop(cx, rx, "lastIndex")?.max(0.0);
+    cx.define_value(io,k, JSValue::number(li), PropFlags::DEFAULT);
     Ok(it)
 }
 
@@ -543,8 +557,10 @@ fn string_iterator_next(cx: &mut Context, this: JSValue, _a: &[JSValue], _f: JSO
     let out = cx.new_plain();
     let oo = out.as_object().unwrap();
     if i >= su.len() {
-        cx.define_value(oo, PropKey::Atom(cx.intern("value")), JSValue::Undefined, PropFlags::DEFAULT);
-        cx.define_value(oo, PropKey::Atom(cx.intern("done")), JSValue::TRUE, PropFlags::DEFAULT);
+        let k = PropKey::Atom(cx.intern("value"));
+        cx.define_value(oo,k, JSValue::Undefined, PropFlags::DEFAULT);
+        let k = PropKey::Atom(cx.intern("done"));
+        cx.define_value(oo,k, JSValue::TRUE, PropFlags::DEFAULT);
         set_last_index(cx, rx, 0.0);
         return Ok(out);
     }
@@ -558,14 +574,20 @@ fn string_iterator_next(cx: &mut Context, this: JSValue, _a: &[JSValue], _f: JSO
             let me = m.caps[0].map(|c| c.end).unwrap_or(i);
             let next = if me == ms { advance_index(&su, ms, fl.unicode) } else { me };
             set_last_index(cx, rx, next as f64);
-            cx.define_value(io, PropKey::Atom(cx.intern("$idx")), JSValue::number(next as f64), PropFlags::DEFAULT);
-            cx.define_value(oo, PropKey::Atom(cx.intern("value")), match_result(cx, &re, &m.caps, &su, &sa, Some(ms))?, PropFlags::DEFAULT);
-            cx.define_value(oo, PropKey::Atom(cx.intern("done")), JSValue::FALSE, PropFlags::DEFAULT);
+            let k = PropKey::Atom(cx.intern("$idx"));
+            cx.define_value(io,k, JSValue::number(next as f64), PropFlags::DEFAULT);
+            let k = PropKey::Atom(cx.intern("value"));
+            let vv = match_result(cx, &re, &m.caps, &su, &sa, Some(ms))?;
+            cx.define_value(oo,k, vv, PropFlags::DEFAULT);
+            let k = PropKey::Atom(cx.intern("done"));
+            cx.define_value(oo,k, JSValue::FALSE, PropFlags::DEFAULT);
         }
         None => {
             set_last_index(cx, rx, 0.0);
-            cx.define_value(oo, PropKey::Atom(cx.intern("value")), JSValue::Undefined, PropFlags::DEFAULT);
-            cx.define_value(oo, PropKey::Atom(cx.intern("done")), JSValue::TRUE, PropFlags::DEFAULT);
+            let k = PropKey::Atom(cx.intern("value"));
+            cx.define_value(oo,k, JSValue::Undefined, PropFlags::DEFAULT);
+            let k = PropKey::Atom(cx.intern("done"));
+            cx.define_value(oo,k, JSValue::TRUE, PropFlags::DEFAULT);
         }
     }
     Ok(out)
@@ -637,11 +659,11 @@ fn m_value_of(cx: &mut Context, this: JSValue, _a: &[JSValue], _f: JSObject) -> 
     match &this {
         JSValue::Str(_) => Ok(this),
         JSValue::Object(o) => {
-            if let Some(ObjectData::Wrapper { prim: p @ JSValue::Str(_), .. }) = cx.heap.get(o) {
+            if let Some(ObjectData::Wrapper { prim: p @ JSValue::Str(_), .. }) = cx.heap.get(*o) {
                 return Ok(p.clone());
             }
             if let Some(Prop::Data { value: p @ JSValue::Str(_), .. }) =
-                cx.heap.own_prop(o, &PropKey::Atom(Atom::from("$prim")))
+                cx.heap.own_prop(*o, &PropKey::Atom(Atom::from("$prim")))
             {
                 return Ok(p.clone());
             }
@@ -1015,9 +1037,10 @@ fn m_replace(cx: &mut Context, this: JSValue, a: &[JSValue], _f: JSObject) -> Js
     };
     let caps = [Some(Capture { start: ms, end: ms + nu.len() })];
     let rep = subst(cx, None, &su, &caps, rf, &JSValue::Str(sa.clone()))?;
+    let reps = cx.to_string(rep)?;
     let mut out = String::new();
     out.push_str(&String::from_utf16_lossy(&su[..ms]));
-    out.push_str(&cx.to_string(rep)?);
+    out.push_str(&reps);
     out.push_str(&String::from_utf16_lossy(&su[ms + nu.len()..]));
     Ok(JSValue::Str(Rc::from(out.as_str())))
 }
@@ -1054,7 +1077,8 @@ fn m_replace_all(cx: &mut Context, this: JSValue, a: &[JSValue], _f: JSObject) -
         let mut out = String::new();
         for i in 0..=su.len() {
             let caps = [Some(Capture { start: i, end: i })];
-            out.push_str(&cx.to_string(subst(cx, None, &su, &caps, rf.clone(), &sav)?)?);
+            let r0 = subst(cx, None, &su, &caps, rf.clone(), &sav)?;
+            out.push_str(&cx.to_string(r0)?);
             if i < su.len() {
                 out.push_str(&String::from_utf16_lossy(&su[i..i + 1]));
             }
@@ -1068,7 +1092,8 @@ fn m_replace_all(cx: &mut Context, this: JSValue, a: &[JSValue], _f: JSObject) -
         if su[i..i + nu.len()] == nu[..] {
             out.push_str(&String::from_utf16_lossy(&su[p..i]));
             let caps = [Some(Capture { start: i, end: i + nu.len() })];
-            out.push_str(&cx.to_string(subst(cx, None, &su, &caps, rf.clone(), &sav)?)?);
+            let r0 = subst(cx, None, &su, &caps, rf.clone(), &sav)?;
+            out.push_str(&cx.to_string(r0)?);
             p = i + nu.len();
             i = p;
         } else {
@@ -1151,8 +1176,10 @@ fn string_iterator_new(cx: &mut Context, this: JSValue, _a: &[JSValue], _f: JSOb
     def_method(cx, proto, "next", 0, string_iter_next);
     let it = cx.new_object(Some(proto));
     let io = it.as_object().unwrap();
-    cx.define_value(io, PropKey::Atom(cx.intern("$data")), JSValue::Str(sv), PropFlags::HIDDEN);
-    cx.define_value(io, PropKey::Atom(cx.intern("$idx")), JSValue::uint(0), PropFlags::DEFAULT);
+    let k = PropKey::Atom(cx.intern("$data"));
+    cx.define_value(io,k, JSValue::Str(sv), PropFlags::HIDDEN);
+    let k = PropKey::Atom(cx.intern("$idx"));
+    cx.define_value(io,k, JSValue::uint(0), PropFlags::DEFAULT);
     Ok(it)
 }
 
@@ -1174,14 +1201,19 @@ fn string_iter_next(cx: &mut Context, this: JSValue, _a: &[JSValue], _f: JSObjec
     let out = cx.new_plain();
     let oo = out.as_object().unwrap();
     if i >= su.len() {
-        cx.define_value(oo, PropKey::Atom(cx.intern("value")), JSValue::Undefined, PropFlags::DEFAULT);
-        cx.define_value(oo, PropKey::Atom(cx.intern("done")), JSValue::TRUE, PropFlags::DEFAULT);
+        let k = PropKey::Atom(cx.intern("value"));
+        cx.define_value(oo,k, JSValue::Undefined, PropFlags::DEFAULT);
+        let k = PropKey::Atom(cx.intern("done"));
+        cx.define_value(oo,k, JSValue::TRUE, PropFlags::DEFAULT);
         return Ok(out);
     }
     let w = cp_width(&su, i);
-    cx.define_value(oo, PropKey::Atom(cx.intern("value")), s(&su[i..i + w]), PropFlags::DEFAULT);
-    cx.define_value(oo, PropKey::Atom(cx.intern("done")), JSValue::FALSE, PropFlags::DEFAULT);
-    cx.define_value(io, PropKey::Atom(cx.intern("$idx")), JSValue::uint((i + w) as u32), PropFlags::DEFAULT);
+    let k = PropKey::Atom(cx.intern("value"));
+    cx.define_value(oo,k, s(&su[i..i + w]), PropFlags::DEFAULT);
+    let k = PropKey::Atom(cx.intern("done"));
+    cx.define_value(oo,k, JSValue::FALSE, PropFlags::DEFAULT);
+    let k = PropKey::Atom(cx.intern("$idx"));
+    cx.define_value(io,k, JSValue::uint((i + w) as u32), PropFlags::DEFAULT);
     Ok(out)
 }
 
@@ -1194,12 +1226,19 @@ pub fn install(cx: &mut Context, realm: &mut Realm) {
     // String.prototype so wrappers share the intrinsic method table.
     let ctor = cx.new_native_fn("String", 1, string_ctor, JSValue::Undefined);
     let co = ctor.as_object().unwrap();
-    cx.define_value(co, PropKey::Atom(cx.intern("prototype")), JSValue::Object(realm.string_proto), PropFlags { writable: true, enumerable: false, configurable: false });
+    let k = PropKey::Atom(cx.intern("prototype"));
+    cx.define_value(co,k, JSValue::Object(realm.string_proto), PropFlags { writable: true, enumerable: false, configurable: false });
     attach_ctor(cx, realm, "String", ctor);
 
-    cx.define_value(co, PropKey::Atom(cx.intern("fromCharCode")), cx.new_native_fn("fromCharCode", 1, s_from_char_code, JSValue::Undefined), PropFlags::HIDDEN);
-    cx.define_value(co, PropKey::Atom(cx.intern("fromCodePoint")), cx.new_native_fn("fromCodePoint", 1, s_from_code_point, JSValue::Undefined), PropFlags::HIDDEN);
-    cx.define_value(co, PropKey::Atom(cx.intern("raw")), cx.new_native_fn("raw", 1, s_raw, JSValue::Undefined), PropFlags::HIDDEN);
+    let k = PropKey::Atom(cx.intern("fromCharCode"));
+    let v = cx.new_native_fn("fromCharCode", 1, s_from_char_code, JSValue::Undefined);
+    cx.define_value(co,k,v, PropFlags::HIDDEN);
+    let k = PropKey::Atom(cx.intern("fromCodePoint"));
+    let v = cx.new_native_fn("fromCodePoint", 1, s_from_code_point, JSValue::Undefined);
+    cx.define_value(co,k,v, PropFlags::HIDDEN);
+    let k = PropKey::Atom(cx.intern("raw"));
+    let v = cx.new_native_fn("raw", 1, s_raw, JSValue::Undefined);
+    cx.define_value(co,k,v, PropFlags::HIDDEN);
 
     let proto = realm.string_proto;
     def_getter(cx, proto, "length", get_length, None);
@@ -1240,7 +1279,8 @@ pub fn install(cx: &mut Context, realm: &mut Realm) {
     def_method(cx, proto, "normalize", 1, m_normalize);
 
     let it_sym = realm.wks.iterator.as_symbol().expect("Symbol.iterator");
-    cx.define_value(proto, PropKey::Symbol(it_sym), cx.new_native_fn("[Symbol.iterator]", 0, string_iterator_new, JSValue::Undefined), PropFlags::HIDDEN);
+    let v = cx.new_native_fn("[Symbol.iterator]", 0, string_iterator_new, JSValue::Undefined);
+    cx.define_value(proto, PropKey::Symbol(it_sym),v, PropFlags::HIDDEN);
 }
 
 fn m_trim(cx: &mut Context, this: JSValue, _a: &[JSValue], _f: JSObject) -> JsResult<JSValue> {

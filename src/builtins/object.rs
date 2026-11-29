@@ -19,7 +19,7 @@ pub fn install(cx: &mut Context, realm: &mut Realm) {
     let ctor = make_ctor(cx, realm);
     let ctor_obj = ctor.as_object().unwrap();
 
-    cx.define_value(proto, pk(cx, "constructor"), ctor.clone(), PropFlags::HIDDEN_CONSTRUCTOR_FOR_PROTO);
+    cx.define_value(proto, pk("constructor"), ctor.clone(), PropFlags::HIDDEN_CONSTRUCTOR_FOR_PROTO);
     def_method(cx, proto, "hasOwnProperty", 1, has_own_property);
     def_method(cx, proto, "isPrototypeOf", 1, is_prototype_of);
     def_method(cx, proto, "propertyIsEnumerable", 1, property_is_enumerable);
@@ -75,9 +75,9 @@ fn make_ctor(cx: &mut Context, realm: &Realm) -> JSValue {
             arrow_this: None,
         },
     });
-    cx.define_value(f, pk(cx, "prototype"), JSValue::Object(realm.object_proto), PropFlags { writable: true, enumerable: false, configurable: false });
-    cx.define_value(f, pk(cx, "name"), JSValue::from("Object"), PropFlags { writable: false, enumerable: false, configurable: true });
-    cx.define_value(f, pk(cx, "length"), JSValue::int(1), PropFlags { writable: false, enumerable: false, configurable: true });
+    cx.define_value(f, pk("prototype"), JSValue::Object(realm.object_proto), PropFlags { writable: true, enumerable: false, configurable: false });
+    cx.define_value(f, pk("name"), JSValue::from("Object"), PropFlags { writable: false, enumerable: false, configurable: true });
+    cx.define_value(f, pk("length"), JSValue::int(1), PropFlags { writable: false, enumerable: false, configurable: true });
     JSValue::Object(f)
 }
 
@@ -92,8 +92,8 @@ fn object_call(cx: &mut Context, _this: JSValue, args: &[JSValue], _f: JSObject)
 
 // ——— small helpers ———
 
-fn pk(cx: &mut Context, s: &str) -> PropKey {
-    PropKey::Atom(cx.intern(s))
+fn pk(s: &str) -> PropKey {
+    PropKey::Atom(Atom::from(s))
 }
 
 fn arg<'a>(args: &'a [JSValue], i: usize) -> JSValue {
@@ -239,17 +239,17 @@ fn descriptor_value(cx: &mut Context, p: &Prop) -> JSValue {
     let all = PropFlags { writable: true, enumerable: true, configurable: true };
     match p {
         Prop::Data { value, flags } => {
-            cx.define_value(dobj, pk(cx, "value"), value.clone(), all);
-            cx.define_value(dobj, pk(cx, "writable"), bool_v(flags.writable), all);
+            cx.define_value(dobj, pk("value"), value.clone(), all);
+            cx.define_value(dobj, pk("writable"), bool_v(flags.writable), all);
         }
         Prop::Accessor { get, set, flags } => {
-            cx.define_value(dobj, pk(cx, "get"), get.clone(), all);
-            cx.define_value(dobj, pk(cx, "set"), set.clone(), all);
+            cx.define_value(dobj, pk("get"), get.clone(), all);
+            cx.define_value(dobj, pk("set"), set.clone(), all);
             let _ = flags;
         }
     }
-    cx.define_value(dobj, pk(cx, "enumerable"), bool_v(p.flags().enumerable), all);
-    cx.define_value(dobj, pk(cx, "configurable"), bool_v(p.flags().configurable), all);
+    cx.define_value(dobj, pk("enumerable"), bool_v(p.flags().enumerable), all);
+    cx.define_value(dobj, pk("configurable"), bool_v(p.flags().configurable), all);
     d
 }
 
@@ -398,13 +398,13 @@ fn define_from_descriptor(cx: &mut Context, o: JSObject, key: PropKey, desc: JSV
     // out-of-range indices
     match cx.heap.get(o) {
         Some(ObjectData::Wrapper { prim: JSValue::Str(s), .. }) => {
-            let allowed_index = matches!(&key, PropKey::Index(i) => (*i as usize) < crate::context::utf16_len(s));
+            let allowed_index = matches!(&key, PropKey::Index(i) if (*i as usize) < crate::context::utf16_len(s));
             if !allowed_index {
                 return Ok(JSValue::Object(o));
             }
         }
         Some(ObjectData::TypedArray { view, .. }) => {
-            let oor = matches!(&key, PropKey::Index(i) => (*i as usize) >= view.length);
+            let oor = matches!(&key, PropKey::Index(i) if (*i as usize) >= view.length);
             let is_len = matches!(&key, PropKey::Atom(a) if a.as_str() == "length");
             if oor || is_len {
                 return Ok(JSValue::Object(o));
@@ -483,7 +483,7 @@ fn to_string(cx: &mut Context, this: JSValue, _args: &[JSValue], _f: JSObject) -
             }
         }
     };
-    Ok(JSValue::from(format!("[object {tag}]")))
+    Ok(JSValue::from(format!("[object {tag}]").as_str()))
 }
 
 /// Internal class slot: `ObjKind` wins over the mutable `shape.class`

@@ -1697,11 +1697,11 @@ mod tests {
         assert_eq!(numof(&mut cx, d.clone(), "byteOffset"), 0.0);
         assert!(matches!(prop(&mut cx, d.clone(), "buffer"), JSValue::Object(o) if o == buf.as_object().unwrap()));
         // getUint16 BE default
-        call_m(&mut cx, d.clone(), "setUint16", &[num(0.0), num(0x0102.0)]).unwrap();
-        assert_eq!(numof_val(&mut cx, call_m(&mut cx, d.clone(), "getUint16", &[num(0.0)]).unwrap()), 0x0102.0); // BE
-        assert_eq!(numof_val(&mut cx, call_m(&mut cx, d.clone(), "getUint16", &[num(0.0), JSValue::Bool(false)]).unwrap()), 0x0102.0);
+        call_m(&mut cx, d.clone(), "setUint16", &[num(0.0), num(258.0)]).unwrap();
+        assert_eq!(numof_val(&mut cx, call_m(&mut cx, d.clone(), "getUint16", &[num(0.0)]).unwrap()), 258.0); // BE
+        assert_eq!(numof_val(&mut cx, call_m(&mut cx, d.clone(), "getUint16", &[num(0.0), JSValue::Bool(false)]).unwrap()), 258.0);
         // LE read of same bytes -> 0x0201
-        assert_eq!(numof_val(&mut cx, call_m(&mut cx, d.clone(), "getUint16", &[num(0.0), JSValue::Bool(true)]).unwrap()), 0x0201.0);
+        assert_eq!(numof_val(&mut cx, call_m(&mut cx, d.clone(), "getUint16", &[num(0.0), JSValue::Bool(true)]).unwrap()), 513.0);
         // round-trip all types
         call_m(&mut cx, d.clone(), "setInt8", &[num(0.0), num(-5.0)]).unwrap();
         assert_eq!(numof_val(&mut cx, call_m(&mut cx, d.clone(), "getInt8", &[num(0.0)]).unwrap()), -5.0);
@@ -1718,12 +1718,12 @@ mod tests {
         let mut cx = ctx();
         let buf = new_ta_of(&mut cx, "ArrayBuffer", &[num(4.0)]);
         let d = new_ta_of(&mut cx, "DataView", &[buf.clone()]);
-        call_m(&mut cx, d.clone(), "setUint32", &[num(0.0), num(0x12345678.0)]).unwrap(); // BE
-        assert_eq!(elem(&mut cx, new_ta_of(&mut cx, "Uint8Array", &[buf.clone()]), 0), 0x12.0);
+        call_m(&mut cx, d.clone(), "setUint32", &[num(0.0), num(305419896.0)]).unwrap(); // BE
+        assert_eq!(elem(&mut cx, new_ta_of(&mut cx, "Uint8Array", &[buf.clone()]), 0), 18.0);
         let buf2 = new_ta_of(&mut cx, "ArrayBuffer", &[num(4.0)]);
         let d2 = new_ta_of(&mut cx, "DataView", &[buf2.clone()]);
-        call_m(&mut cx, d2, "setUint32", &[num(0.0), num(0x12345678.0), JSValue::Bool(true)]).unwrap(); // LE
-        assert_eq!(elem(&mut cx, new_ta_of(&mut cx, "Uint8Array", &[buf2]), 0), 0x78.0);
+        call_m(&mut cx, d2, "setUint32", &[num(0.0), num(305419896.0), JSValue::Bool(true)]).unwrap(); // LE
+        assert_eq!(elem(&mut cx, new_ta_of(&mut cx, "Uint8Array", &[buf2]), 0), 120.0);
     }
 
     #[test]

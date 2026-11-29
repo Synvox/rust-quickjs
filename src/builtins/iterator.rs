@@ -1,29 +1,45 @@
-//! `%IteratorPrototype%` helpers and a reusable simple array iterator.
+//! `%IteratorPrototype%` and a reusable simple array iterator.
 //!
 //! Installs NOTHING global: `Realm::iterator_proto` is allocated and linked by
-//! `builtins::create_realm`; this module only exposes the pieces other
+//! `builtins::create_realm`; this module only supplies the pieces other
 //! builtins (and tests) need to hand out spec-shaped iterator objects —
-//! `%IteratorPrototype%.next` (always done, so a bare iterator ends cleanly)
-//! plus `make_simple_array_iterator`, a `{$arr, $idx}`-backed values iterator
-//! whose prototype is `%IteratorPrototype%`.
+//! `%IteratorPrototype%.next` (always done, so a bare intrinsic ends cleanly)
+//! and `make_simple_array_iterator`, a values iterator whose prototype is
+//! `%IteratorPrototype%` and whose state lives in hidden `$arr`/`$idx` slots.
 
-use crate::context::{Context, NativeFn};
+use crate::context::{Context, NativeFn, Realm};
 use crate::error::JsResult;
-use crate::object::{Prop, PropFlags, PropKey, JSObject};
+use crate::object::{ObjKind, ObjectData, Prop, PropFlags, PropMap, PropKey, Shape, JSObject};
 use crate::value::{Atom, JSValue};
+use std::rc::Rc;
+
+// ——————————————————————————————————————————————————————————— helpers ———
 
 #[inline]
 fn key(cx: &mut Context, s: &str) -> PropKey {
     PropKey::from_atom(cx.intern(s))
 }
 
-/// Realm's `%IteratorPrototype%`.
+#[inline]
+fn hkey(s: &str) -> PropKey {
+    PropKey::from_atom(Atom::from(s))
+}
+
+/// Hidden-slot read (atoms compare by content, so no interning needed).
+fn read_hidden(cx: &Context, o: JSObject, name: &str) -> JSValue {
+    match cx.heap.own_prop(o, &hkey(name)) {
+        Some(Prop::Data { value, .. }) => value.clone(),
+        _ => JSValue::Undefined,
+    }
+}
+
+/// `%IteratorPrototype%`.
 #[inline]
 pub fn iterator_proto(cx: &Context) -> JSObject {
     cx.realm().iterator_proto
 }
 
-/// `IteratorResult` step object `{done, value}` (ordinary object, per spec).
+/// `IteratorResult` step object `{done, value}` (ordinary, fresh per call).
 pub fn iterator_result(cx: &mut Context, done: bool, value: JSValue) -> JSValue {
     let o = cx.new_plain().as_object().unwrap();
     cx.define_value(o, key(cx, "done"), JSValue::Bool(done), PropFlags::DEFAULT);
@@ -31,28 +47,18 @@ pub fn iterator_result(cx: &mut Context, done: bool, value: JSValue) -> JSValue 
     JSValue::Object(o)
 }
 
-/// Install `%IteratorPrototype%.next` — a finished iterator (`done: true`),
-/// which is what the bare intrinsic yields.
-pub fn install_iterator_proto(cx: &mut Context) {
-    let proto = cx.realm().iterator_proto;
-    let next: NativeFn = |cx, _this, _args, _f| Ok(iterator_result(cx, true, JSValue::Undefined));
-    let f = cx.new_native_fn("next", 0, next, JSValue::Undefined);
-    let k = key(cx, "next");
-    cx.define_value(proto, k, f, PropFlags::HIDDEN);
-}
-
 /// Values iterator over a dense array (or any `.length`-indexed receiver):
-/// `{ next, [Symbol.iterator] }` with `%IteratorPrototype%` as its proto and
-/// hidden `$arr`/`$idx` state. Length is re-read on every `next`, so items
-/// appended mid-iteration are visited.
+/// `%IteratorPrototype%` as proto, `{next, [Symbol.iterator]}` own methods,
+/// `{$arr, $idx}` hidden state. Length is re-read on every `next`, so items
+/// appended mid-iteration are still visited; holes read as `undefined`.
 pub fn make_simple_array_iterator(cx: &mut Context, arr: JSValue) -> JSValue {
     let it = cx.heap.alloc(ObjectData::Ordinary {
-        shape: crate::object::Shape::new(crate::object::ObjKind::Ordinary, Atom::from("Array Iterator")),
+        shape: Shape::new(ObjKind::Ordinary, Atom::from("Array Iterator")),
         proto: Some(cx.realm().iterator_proto),
-        props: crate::object::PropMap::new(),
+        props: PropMap::new(),
     });
-    cx.define_value(it, key(cx, "$arr"), arr, PropFlags::HIDDEN);
-    cx.define_value(it, key(cx, "$idx"), JSValue::from(0.0), PropFlags::HIDDEN);
+    cx.define_value(it, hkey("$arr"), arr, PropFlags::HIDDEN);
+    cx.define_value(it, hkey("$idx"), JSValue::from(0.0), PropFlags::HIDDEN);
     let next = cx.new_native_fn("next", 0, simple_iter_next, JSValue::Undefined);
     cx.define_value(it, key(cx, "next"), next, PropFlags::DEFAULT);
     let selff = cx.new_native_fn("[Symbol.iterator]", 0, iter_self, JSValue::Undefined);
@@ -61,50 +67,161 @@ pub fn make_simple_array_iterator(cx: &mut Context, arr: JSValue) -> JSValue {
     JSValue::Object(it)
 }
 
+/// `%IteratorPrototype%.next`: a bare intrinsic iterator is already done.
+pub fn install_iterator_proto(cx: &mut Context) {
+    let proto = cx.realm().iterator_proto;
+    let next: NativeFn = |cx, _this, _args, _f| Ok(iterator_result(cx, true, JSValue::Undefined));
+    let f = cx.new_native_fn("next", 0, next, JSValue::Undefined);
+    let k = key(cx, "next");
+    cx.define_value(proto, k, f, PropFlags::HIDDEN);
+}
+
+/// `install` hook: touches only `%IteratorPrototype%`, no globals.
+pub fn install(cx: &mut Context, _realm: &mut Realm) {
+    install_iterator_proto(cx);
+}
+
+// ———————————————————————————————————————————————————— trampolines ———
+
 fn iter_self(_cx: &mut Context, this: JSValue, _args: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
     Ok(this)
 }
 
 fn simple_iter_next(cx: &mut Context, this: JSValue, _args: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
     let thiso = cx.to_object(this)?;
-    let arr = match cx.heap.own_prop(thiso, &PropKey::from_atom(Atom::from("$arr"))) {
-        Some(Prop::Data { value, .. }) => value.clone(),
-        _ => JSValue::Undefined,
-    };
-    let mut idx = cx.to_number(read(cx, thiso, "$idx"))?;
+    let arr = read_hidden(cx, thiso, "$arr");
+    let mut idx = cx.to_number(read_hidden(cx, thiso, "$idx"))?;
     let ao = match arr.as_object() {
         Some(o) => o,
         None => return Ok(iterator_result(cx, true, JSValue::Undefined)),
     };
     let len = match cx.heap.get(ao) {
-        Some(crate::object::ObjectData::Array { data, .. }) => data.length as f64,
+        Some(ObjectData::Array { data, .. }) => data.length as f64,
         _ => cx.to_number(cx.get(JSValue::Object(ao), JSValue::from("length"))?)?,
     };
-    if idx >= len || idx < 0.0 {
+    if idx < 0.0 || idx >= len {
         return Ok(iterator_result(cx, true, JSValue::Undefined));
     }
     let cur = idx as usize;
     idx += 1.0;
     cx.set(JSValue::Object(thiso), JSValue::from("$idx"), JSValue::from(idx), false)?;
-    let v = if let Some(crate::object::ObjectData::Array { data, .. }) = cx.heap.get(ao) {
-        data.elems.get(cur).cloned().unwrap_or(JSValue::Undefined)
-    } else {
-        let ks: std::rc::Rc<str> = std::rc::Rc::from(cur.to_string());
-        cx.get(JSValue::Object(ao), JSValue::Str(ks))?
+    let v = match cx.heap.get(ao) {
+        Some(ObjectData::Array { data, .. }) => data.elems.get(cur).cloned().unwrap_or(JSValue::Undefined),
+        _ => {
+            let ks: Rc<str> = Rc::from(cur.to_string());
+            cx.get(JSValue::Object(ao), JSValue::Str(ks))?
+        }
     };
     Ok(iterator_result(cx, false, v))
 }
 
-fn read(cx: &Context, o: JSObject, name: &str) -> JSValue {
-    match cx.heap.own_prop(o, &PropKey::from_atom(Atom::from(name))) {
-        Some(Prop::Data { value, .. }) => value.clone(),
-        _ => JSValue::Undefined,
+// ——————————————————————————————————————————————————————— tests ———
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn cx() -> Context {
+        Context::new()
+    }
+
+    fn nums(cx: &mut Context, xs: &[f64]) -> JSValue {
+        cx.new_array_of(xs.iter().map(|n| JSValue::Number(*n)).collect())
+    }
+
+    #[test]
+    fn proto_next_is_installed_and_done() {
+        let mut cx = cx();
+        install_iterator_proto(&mut cx);
+        let proto = cx.realm().iterator_proto;
+        let next = cx.get(JSValue::Object(proto), JSValue::from("next")).unwrap();
+        assert_eq!(cx.typeof_value(next.clone()), "function");
+        let step = cx.call(next, JSValue::Object(proto), &[]).unwrap();
+        assert_eq!(cx.get(step.clone(), JSValue::from("done")).unwrap(), JSValue::TRUE);
+        assert!(cx.get(step, JSValue::from("value")).unwrap().is_undefined());
+    }
+
+    #[test]
+    fn proto_next_is_hidden() {
+        let mut cx = cx();
+        install_iterator_proto(&mut cx);
+        assert!(!cx.own_keys(cx.realm().iterator_proto).iter().any(|k| k.as_str() == Some("next")));
+    }
+
+    #[test]
+    fn installs_no_globals() {
+        let mut cx = cx();
+        let g = cx.realm().global;
+        let proto = cx.realm().iterator_proto;
+        let before = cx.own_keys(g);
+        install(&mut cx, &mut cx.realm);
+        assert_eq!(cx.own_keys(g).len(), before.len());
+        assert!(cx.own_keys(proto).iter().any(|k| k.as_str() == Some("next")));
+    }
+
+    #[test]
+    fn iterator_walks_values_in_order() {
+        let mut cx = cx();
+        let it = make_simple_array_iterator(&mut cx, nums(&mut cx, &[1.0, 2.0, 3.0]));
+        let io = it.as_object().unwrap();
+        let mut seen = Vec::new();
+        while let Some(v) = cx.iter_step(io).unwrap() {
+            seen.push(v.as_number().unwrap());
+        }
+        assert_eq!(seen, vec![1.0, 2.0, 3.0]);
+    }
+
+    #[test]
+    fn iterator_of_empty_is_immediately_done() {
+        let mut cx = cx();
+        let it = make_simple_array_iterator(&mut cx, nums(&mut cx, &[]));
+        assert!(cx.iter_step(it.as_object().unwrap()).unwrap().is_none());
+    }
+
+    #[test]
+    fn iterator_prototype_is_iterator_proto() {
+        let cx = cx();
+        let it = make_simple_array_iterator(&mut cx, nums(&mut cx, &[]));
+        let p = cx.heap.proto_of(it.as_object().unwrap()).flatten().unwrap();
+        assert_eq!(p, cx.realm().iterator_proto);
+    }
+
+    #[test]
+    fn symbol_iterator_returns_itself() {
+        let mut cx = cx();
+        let it = make_simple_array_iterator(&mut cx, nums(&mut cx, &[7.0]));
+        let again = cx.get(it.clone(), cx.realm().wks.iterator.clone()).unwrap();
+        assert!(matches!((it.as_object(), again.as_object()), (Some(a), Some(b)) if a == b));
+    }
+
+    #[test]
+    fn iterator_sees_appended_items() {
+        let mut cx = cx();
+        let a = nums(&mut cx, &[1.0]);
+        let it = make_simple_array_iterator(&mut cx, a.clone());
+        let io = it.as_object().unwrap();
+        assert!(cx.iter_step(io).unwrap().is_some());
+        let ao = a.as_object().unwrap();
+        cx.set(a.clone(), JSValue::from("1"), JSValue::from(2.0), false).unwrap();
+        cx.set(a.clone(), JSValue::from("length"), JSValue::from(2.0), false).unwrap();
+        assert_eq!(cx.iter_step(io).unwrap().unwrap().as_number(), Some(2.0));
+        assert!(cx.iter_step(io).unwrap().is_none());
+    }
+
+    #[test]
+    fn exhausted_iterator_stays_done() {
+        let mut cx = cx();
+        let it = make_simple_array_iterator(&mut cx, nums(&mut cx, &[1.0]));
+        let io = it.as_object().unwrap();
+        assert!(cx.iter_step(io).unwrap().is_some());
+        assert!(cx.iter_step(io).unwrap().is_none());
+        assert!(cx.iter_step(io).unwrap().is_none());
+    }
+
+    #[test]
+    fn detached_receiver_yields_done() {
+        let mut cx = cx();
+        let it = make_simple_array_iterator(&mut cx, JSValue::Undefined);
+        assert!(cx.iter_step(it.as_object().unwrap()).unwrap().is_none());
     }
 }
-
-/// `install` hook: only `%IteratorPrototype%.next`; no globals.
-pub fn install(cx: &mut Context, _realm: &mut crate::context::Realm) {
-    install_iterator_proto(cx);
-}
-
-use crate::object::ObjectData;
