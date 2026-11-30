@@ -11,6 +11,18 @@ pub fn install(cx: &mut Context, realm: &mut Realm) {
     let ctor = cx.new_native_ctor("RegExp", 2, regexp_ctor, JSValue::Undefined, Some((ObjKind::RegExp, "RegExp")));
     let proto = realm.regexp_proto;
 
+    // relink: the ctor's auto-generated orphan prototype is replaced by the
+    // realm's `RegExp.prototype` (where accessors + @@match live)
+    let ctor_o = ctor.as_object().unwrap();
+    let proto_key = PropKey::Atom(cx.intern("prototype"));
+    if let Some(Prop::Data { value: JSValue::Object(auto), .. }) = cx.heap.own_prop(ctor_o, &proto_key) {
+        let auto = *auto;
+        cx.heap.free(auto);
+    }
+    cx.define_value(ctor_o, proto_key, JSValue::Object(proto), PropFlags { writable: true, enumerable: false, configurable: false });
+    let ck = cx.intern("constructor");
+    cx.define_value(proto, PropKey::Atom(ck), ctor.clone(), PropFlags::HIDDEN_CONSTRUCTOR_FOR_PROTO);
+
     def_acc(cx, proto, "source", acc_source);
     def_acc(cx, proto, "flags", acc_flags);
     def_acc(cx, proto, "global", acc_flag_global);
@@ -117,12 +129,22 @@ fn regexp_ctor(cx: &mut Context, this: JSObject, args: &[JSValue], _new_target: 
         Err(e) => return Err(JsError::syntax(&e.message, crate::ast::Loc::UNKNOWN)),
     };
 
+    let default_proto = cx.realm().regexp_proto;
+    let rx_atom = cx.intern("RegExp");
+    let (proto, props) = match cx.heap.get_mut(this) {
+        Some(ObjectData::Ordinary { proto, props, .. }) => (*proto, std::mem::take(props)),
+        _ => (None, PropMap::new()),
+    };
+    let proto = proto.unwrap_or(default_proto);
     if let Some(od) = cx.heap.get_mut(this) {
-        if let ObjectData::RegExp { source, flags: fl, re: slot, .. } = od {
-            *source = src;
-            *fl = flags;
-            *slot = re;
-        }
+        *od = ObjectData::RegExp {
+            shape: Shape::new(ObjKind::RegExp, rx_atom),
+            proto: Some(proto),
+            props,
+            source: src,
+            flags,
+            re: re,
+        };
     }
     let lk = cx.intern("lastIndex");
     cx.define_value(this, PropKey::Atom(lk), JSValue::number(0.0), PropFlags::HIDDEN);

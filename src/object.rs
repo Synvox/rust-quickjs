@@ -370,6 +370,15 @@ pub struct Reaction {
 #[derive(Clone, Debug)]
 pub struct ErrorData {
     pub kind: &'static str,
+    /// DOMException slots: name/message live here (instances own only
+    /// `stack`; name/message/code are prototype accessors reading this).
+    pub dom: Option<DomData>,
+}
+
+#[derive(Clone, Debug)]
+pub struct DomData {
+    pub name: std::rc::Rc<str>,
+    pub message: std::rc::Rc<str>,
 }
 
 /// Proxy payload.

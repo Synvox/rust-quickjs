@@ -231,7 +231,7 @@ impl Context {
             shape: Shape::new(ObjKind::Error, Atom::from(kind_s)),
             proto: Some(proto),
             props: PropMap::new(),
-            err: ErrorData { kind: kind_s },
+            err: ErrorData { kind: kind_s, dom: None },
         });
         if !msg.is_empty() {
             let k = PropKey::Atom(self.intern("message"));
@@ -750,6 +750,17 @@ impl Context {
         if let JSValue::Object(o) = v {
             if let Some(ObjectData::Error { err, .. }) = self.heap.get(*o) {
                 let kind = err.kind;
+                // DOMException keeps name/message in dom slots (no own
+                // message property); render "name: message" like quickjs.
+                if kind == "DOMException" {
+                    if let Some(dom) = &err.dom {
+                        return if dom.message.is_empty() {
+                            dom.name.to_string()
+                        } else {
+                            format!("{}: {}", dom.name, dom.message)
+                        };
+                    }
+                }
                 let msg = match self.heap.own_prop(*o, &PropKey::Atom(Atom::from("message"))) {
                     Some(Prop::Data { value: JSValue::Str(s), .. }) => s.to_string(),
                     _ => String::new(),

@@ -816,12 +816,12 @@ impl RegExpData {
         let mut m = Matcher { steps: 0, flags: &self.flags, input, nodes: &self.nodes };
         if self.flags.sticky {
             let caps = vec![None; self.ncaps];
-            m.run(Rest::End, start, caps).map(|(end, mut caps)| { caps[0] = Some((start.min(input.len()), end)); MatchInfo { caps: caps.into_iter().map(|c| c.map(|(s,e)| Capture { start: s, end: e })).collect() } })
+            m.run(Rest::More(Rc::new((RestItem::Node(self.root), Rest::End))), start, caps).map(|(end, mut caps)| { caps[0] = Some((start.min(input.len()), end)); MatchInfo { caps: caps.into_iter().map(|c| c.map(|(s,e)| Capture { start: s, end: e })).collect() } })
         } else {
             let mut pos = start.min(input.len());
             loop {
                 let caps = vec![None; self.ncaps];
-                if let Some((end, mut caps)) = m.run(Rest::End, pos, caps) {
+                if let Some((end, mut caps)) = m.run(Rest::More(Rc::new((RestItem::Node(self.root), Rest::End))), pos, caps) {
                     caps[0] = Some((pos, end));
                     return Some(MatchInfo { caps: caps.into_iter().map(|c| c.map(|(s,e)| Capture { start: s, end: e })).collect() });
                 }

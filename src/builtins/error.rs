@@ -42,6 +42,7 @@ pub fn kind_static(name: &str) -> &'static str {
         "EvalError" => "EvalError",
         "URIError" => "URIError",
         "AggregateError" => "AggregateError",
+        "DOMException" => "DOMException",
         _ => "Error",
     }
 }
@@ -129,7 +130,7 @@ fn error_construct(cx: &mut Context, inst: JSObject, args: &[JSValue], f: JSObje
             shape: Shape::new(ObjKind::Error, Atom::from(kind)),
             proto: Some(proto),
             props,
-            err: ErrorData { kind },
+            err: ErrorData { kind, dom: None },
         };
     }
     init_instance(cx, inst, kind, msg.as_deref());
@@ -183,7 +184,7 @@ pub fn new_instance(cx: &mut Context, kind: &str, msg: &str) -> JSValue {
         shape: Shape::new(ObjKind::Error, Atom::from(kind)),
         proto: Some(proto),
         props: PropMap::new(),
-        err: ErrorData { kind },
+        err: ErrorData { kind, dom: None },
     });
     init_instance(cx, o, kind, if msg.is_empty() { None } else { Some(msg) });
     JSValue::Object(o)
@@ -220,7 +221,6 @@ fn error_to_string(cx: &mut Context, this: JSValue, _args: &[JSValue], _f: JSObj
 mod tests {
     use super::*;
     use crate::Context;
-    use crate::error::JsError;
 
     fn same(a: &JSValue, b: &JSValue) -> bool {
         match (a, b) {
@@ -257,7 +257,7 @@ mod tests {
         cx.to_string(v).unwrap().to_string()
     }
 
-    const KINDS: &[&str] = &["Error", "TypeError", "RangeError", "ReferenceError", "SyntaxError", "EvalError", "URIError", "AggregateError"];
+    const KINDS: &[&str] = &["Error", "TypeError", "RangeError", "ReferenceError", "SyntaxError", "EvalError", "URIError", "AggregateError", "DOMException"];
 
     #[test]
     fn registers_every_kind() {
@@ -382,8 +382,14 @@ mod tests {
         let stf = p(&mut cx, syn_v, "toString");
         assert_eq!(cx.typeof_value(stf), "function");
         let err_ctor = g(&mut cx, "Error");
-        let err = cx.call(err_ctor, JSValue::Undefined, &[JSValue::from("x")]);
-        assert!(matches!(err, Err(JsError::Type(_))), "native ctor not callable without new");
+        let err = cx.call(err_ctor.clone(), JSValue::Undefined, &[JSValue::from("x")]);
+        // Spec/quickjs-ng `JS_CFUNC_constructor_or_func`: the error ctors are
+        // callable without `new` and construct an error object.
+        let err = err.expect("Error callable without new");
+        assert!(err.is_object(), "Error() without new yields an object");
+        assert_eq!(sv(p(&mut cx, err.clone(), "message")), "x", "Error() without new takes the message");
+        assert_eq!(sv(p(&mut cx, err.clone(), "name")), "Error");
+        assert!(cx.instance_of(err, err_ctor).unwrap(), "Error() result instanceof Error");
     }
 
     #[test]
