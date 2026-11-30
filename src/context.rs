@@ -681,6 +681,9 @@ impl Context {
     // ——— conversions ———
 
     pub fn to_primitive(&mut self, v: JSValue, hint: crate::runtime::PreferredType) -> JsResult<JSValue> {
+        if let JSValue::Symbol(s) = v {
+            return Ok(JSValue::Symbol(s));
+        }
         if !v.is_object() {
             return Ok(v);
         }
@@ -788,8 +791,22 @@ impl Context {
     pub fn to_property_key(&mut self, v: JSValue) -> JsResult<PropKey> {
         match v {
             JSValue::Symbol(s) => Ok(PropKey::Symbol(s)),
+            // number keys canonicalize to their string form (array indices)
+            JSValue::Number(n) => {
+                let s = crate::number::to_js_string(n);
+                if let Some(i) = canonical_index(&s) {
+                    Ok(PropKey::Index(i))
+                } else {
+                    Ok(PropKey::Atom(self.intern(&s)))
+                }
+            }
             _ => {
                 let p = self.to_primitive(v, crate::runtime::PreferredType::String)?;
+                // symbols reaching here come from computed member/get access:
+                // keep symbol identity
+                if let JSValue::Symbol(s) = p {
+                    return Ok(PropKey::Symbol(s));
+                }
                 match p {
                     JSValue::Str(s) => {
                         if let Some(i) = canonical_index(&s) {
@@ -839,6 +856,20 @@ impl Context {
     // ——— call / construct ———
 
     #[inline]
+    #[inline]
+    pub(crate) fn cx_marker(&self, o: JSObject) -> bool {
+        self.heap.own_prop(o, &PropKey::from_atom(self.realm_no_ctor_atom())).is_some()
+    }
+
+    pub(super) fn realm_no_ctor_atom(&self) -> Atom {
+        Atom::from("$no-ctor")
+    }
+
+    pub fn mark_no_ctor(&mut self, o: JSObject) {
+        let k = PropKey::from_atom(Atom::from("$no-ctor"));
+        self.define_value(o, k, JSValue::Bool(true), PropFlags::HIDDEN);
+    }
+
     pub fn is_callable(&self, o: JSObject) -> bool {
         matches!(self.heap.get(o), Some(ObjectData::Function { .. }))
     }
@@ -848,7 +879,10 @@ impl Context {
             Some(ObjectData::Function { func: fd, .. }) => match &fd.flavor {
                 FnFlavor::Js(b) => !b.is_arrow && !b.is_async && !b.is_generator,
                 FnFlavor::NativeCtor { .. } => true,
-                FnFlavor::Native { .. } | FnFlavor::Bound { .. } => false,
+                // native builtins behave like ordinary functions: constructible
+                // unless explicitly tagged non-ctor (`Symbol`) in construct()
+                FnFlavor::Native { .. } => true,
+                FnFlavor::Bound { .. } => false,
             },
             _ => false,
         }
@@ -925,6 +959,12 @@ impl Context {
         let nt = new_target.unwrap_or_else(|| func.clone());
         if self.call_depth >= self.stack_limit {
             return Err(JsError::StackOverflow);
+        }
+        // non-constructible natives carry a hidden `no-ctor` marker (Symbol)
+        if matches!(self.heap.get(o), Some(ObjectData::Function { func, .. }) if matches!(func.flavor, FnFlavor::Native { .. })) {
+            if self.cx_marker(o) {
+                return Err(JsError::type_err("function is not a constructor"));
+            }
         }
         let is_native_ctor = matches!(self.heap.get(o), Some(ObjectData::Function { func, .. }) if matches!(func.flavor, FnFlavor::NativeCtor { .. }));
         if is_native_ctor {

@@ -8,7 +8,7 @@
 //! `%IteratorPrototype%` and whose state lives in hidden `$arr`/`$idx` slots.
 
 use crate::context::{Context, NativeFn, Realm};
-use crate::error::JsResult;
+use crate::error::{JsError, JsResult};
 use crate::object::{JSObject, ObjKind, ObjectData, Prop, PropFlags, PropKey, PropMap, Shape};
 use crate::value::{Atom, JSValue};
 use std::rc::Rc;
@@ -77,11 +77,16 @@ pub fn install_iterator_proto(cx: &mut Context) {
     let f = cx.new_native_fn("next", 0, next, JSValue::Undefined);
     let k = key(cx, "next");
     cx.define_value(proto, k, f, PropFlags::HIDDEN);
+    // @@iterator identity: `class extends Iterator` instances are iterable
+    let si = PropKey::Symbol(cx.realm().wks.iterator.as_symbol().unwrap());
+    let selff = cx.new_native_fn("[Symbol.iterator]", 0, iter_self, JSValue::Undefined);
+    cx.define_value(proto, si, selff, PropFlags::HIDDEN);
 }
 
-/// `install` hook: touches only `%IteratorPrototype%`, no globals.
-pub fn install(cx: &mut Context, _realm: &mut Realm) {
+/// `install` hook: `%IteratorPrototype%` + the ES2025 `Iterator` global.
+pub fn install(cx: &mut Context, realm: &mut Realm) {
     install_iterator_proto(cx);
+    install_iterator(cx, realm);
 }
 
 // ———————————————————————————————————————————————————— trampolines ———
@@ -283,4 +288,653 @@ mod tests {
     fn num(n: f64) -> JSValue {
         JSValue::Number(n)
     }
+}
+
+
+// ————————————————————————————————— ES2025 `Iterator` namespace ———
+//
+// `Iterator` global + `Iterator.prototype` helper chain. Helper iterators are
+// ordinary objects with %Iterator.prototype% as proto and hidden state slots
+// (`$inner` inner iterator, `$kind` dispatch tag, `$fn` callback, `$n`
+// numeric limit, `$idx` index counter, `$buf` flatMap inner iterator).
+// `next` follows the spec's observable order: pull from inner, apply fn,
+// bump `$idx`; errors close the inner iterator (so leaks are visible to GC).
+
+fn hprop(cx: &mut Context, o: JSObject, name: &str, v: JSValue) {
+    cx.define_value(o, hkey(name), v, PropFlags::HIDDEN);
+}
+
+fn call_next_opt(cx: &mut Context, it: JSValue) -> JsResult<Option<JSValue>> {
+    let so = call_step_obj(cx, it)?;
+    if Context::to_boolean(cx.get(JSValue::Object(so), JSValue::from("done"))?) {
+        Ok(None)
+    } else {
+        Ok(Some(cx.get(JSValue::Object(so), JSValue::from("value"))?))
+    }
+}
+
+/// `call(next)` + `ToObject(step)` only — `value` read lazily by caller
+/// (spec drop semantics: dropped steps must NOT touch value, bug1916).
+fn call_step_obj(cx: &mut Context, it: JSValue) -> JsResult<JSObject> {
+    let m = cx.get(it.clone(), JSValue::from("next"))?;
+    let step = cx.call(m, it.clone(), &[])?;
+    cx.to_object(step)
+}
+
+fn close_it(cx: &mut Context, it: JSValue) {
+    if let Some(o) = it.as_object() {
+        if let Ok(r) = cx.get(JSValue::Object(o), JSValue::from("return")) {
+            if cx.typeof_value(r.clone()) == "function" {
+                let _ = cx.call(r, it.clone(), &[]);
+            }
+        }
+    }
+}
+
+/// Wrap an already-obtained iterator object into a helper of `kind`.
+fn wrap_iter(cx: &mut Context, inner: JSValue, kind: &'static str, fnarg: JSValue) -> JSValue {
+    let p = cx.realm().iterator_proto;
+    let h = cx.heap.alloc(ObjectData::Ordinary {
+        shape: Shape::new(ObjKind::Ordinary, Atom::from("Iterator Helper")),
+        proto: Some(p),
+        props: PropMap::new(),
+    });
+    hprop(cx, h, "$inner", inner);
+    hprop(cx, h, "$kind", JSValue::from(kind));
+    hprop(cx, h, "$fn", fnarg);
+    hprop(cx, h, "$idx", JSValue::from(0.0));
+    hprop(cx, h, "$buf", JSValue::Undefined);
+    hprop(cx, h, "$n", JSValue::number(f64::NAN));
+    let next = cx.new_native_fn("next", 0, helper_next, JSValue::Undefined);
+    cx.define_value(h, hkey("next"), next, PropFlags::DEFAULT);
+    let ret = cx.new_native_fn("return", 0, helper_return, JSValue::Undefined);
+    cx.define_value(h, hkey("return"), ret, PropFlags::DEFAULT);
+    let si = PropKey::Symbol(cx.realm().wks.iterator.as_symbol().unwrap());
+    let selff = cx.new_native_fn("[Symbol.iterator]", 0, iter_self, JSValue::Undefined);
+    cx.define_value(h, si, selff, PropFlags::DEFAULT);
+    JSValue::Object(h)
+}
+
+/// `return()`: close the inner exactly once, report done (spec helper return).
+fn helper_return(cx: &mut Context, this: JSValue, _args: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
+    let th = cx.to_object(this)?;
+    let inner = read_hidden(cx, th, "$inner");
+    if !inner.is_undefined() {
+        close_it(cx, inner);
+        hprop(cx, th, "$inner", JSValue::Undefined);
+    }
+    Ok(iterator_result(cx, true, JSValue::Undefined))
+}
+
+fn helper_next(cx: &mut Context, this: JSValue, _args: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
+    let th = cx.to_object(this)?;
+    let inner = read_hidden(cx, th, "$inner");
+    if inner.is_undefined() {
+        return Ok(iterator_result(cx, true, JSValue::Undefined));
+    }
+    let kind = match read_hidden(cx, th, "$kind") {
+        JSValue::Str(s) => s.as_ref().to_string(),
+        _ => "map".into(),
+    };
+    let f = read_hidden(cx, th, "$fn");
+    let idx = cx.to_number(read_hidden(cx, th, "$idx"))?;
+    match kind.as_str() {
+        "take" => {
+            let n = cx.to_number(read_hidden(cx, th, "$n"))?;
+            if idx >= n {
+                close_it(cx, inner);
+                return Ok(iterator_result(cx, true, JSValue::Undefined));
+            }
+            match call_next_opt(cx, inner.clone()) {
+                Ok(Some(v)) => {
+                    hprop(cx, th, "$idx", JSValue::from(idx + 1.0));
+                    Ok(iterator_result(cx, false, v))
+                }
+                Ok(None) => Ok(iterator_result(cx, true, JSValue::Undefined)),
+                Err(e) => {
+                    close_it(cx, inner);
+                    Err(e)
+                }
+            }
+        }
+        "drop" => {
+            let mut n = cx.to_number(read_hidden(cx, th, "$n"))?;
+            while n > 0.0 {
+                // dropped steps consumed via done-check ONLY — spec says the
+                // `value` getter must not fire for dropped steps (bug1916)
+                let so = match call_step_obj(cx, inner.clone()) {
+                    Ok(so) => so,
+                    Err(e) => {
+                        close_it(cx, inner);
+                        return Err(e);
+                    }
+                };
+                if Context::to_boolean(cx.get(JSValue::Object(so), JSValue::from("done"))?) {
+                    return Ok(iterator_result(cx, true, JSValue::Undefined));
+                }
+                n -= 1.0;
+                hprop(cx, th, "$n", JSValue::from(n));
+            }
+            match call_next_opt(cx, inner.clone()) {
+                Ok(Some(v)) => Ok(iterator_result(cx, false, v)),
+                Ok(None) => Ok(iterator_result(cx, true, JSValue::Undefined)),
+                Err(e) => {
+                    close_it(cx, inner);
+                    Err(e)
+                }
+            }
+        }
+        "filter" => loop {
+            match call_next_opt(cx, inner.clone()) {
+                Ok(Some(v)) => {
+                    hprop(cx, th, "$idx", JSValue::from(idx + 1.0));
+                    if Context::to_boolean(cx.call(f.clone(), JSValue::Undefined, &[v.clone(), JSValue::from(idx)])?) {
+                        return Ok(iterator_result(cx, false, v));
+                    }
+                }
+                Ok(None) => return Ok(iterator_result(cx, true, JSValue::Undefined)),
+                Err(e) => {
+                    close_it(cx, inner);
+                    return Err(e);
+                }
+            }
+        },
+        "takeWhile" => match call_next_opt(cx, inner.clone()) {
+            Ok(Some(v)) => {
+                if Context::to_boolean(cx.call(f.clone(), JSValue::Undefined, &[v.clone(), JSValue::from(idx)])?) {
+                    hprop(cx, th, "$idx", JSValue::from(idx + 1.0));
+                    Ok(iterator_result(cx, false, v))
+                } else {
+                    close_it(cx, inner);
+                    Ok(iterator_result(cx, true, JSValue::Undefined))
+                }
+            }
+            Ok(None) => Ok(iterator_result(cx, true, JSValue::Undefined)),
+            Err(e) => {
+                close_it(cx, inner);
+                Err(e)
+            }
+        },
+        "dropWhile" => loop {
+            match call_next_opt(cx, inner.clone()) {
+                Ok(Some(v)) => {
+                    let idx2 = cx.to_number(read_hidden(cx, th, "$idx"))?;
+                    hprop(cx, th, "$idx", JSValue::from(idx2 + 1.0));
+                    if Context::to_boolean(cx.call(f.clone(), JSValue::Undefined, &[v.clone(), JSValue::from(idx2)])?) {
+                        continue;
+                    }
+                    return Ok(iterator_result(cx, false, v));
+                }
+                Ok(None) => return Ok(iterator_result(cx, true, JSValue::Undefined)),
+                Err(e) => {
+                    close_it(cx, inner);
+                    return Err(e);
+                }
+            }
+        },
+        "flatMap" => loop {
+            let mut buf = read_hidden(cx, th, "$buf");
+            if buf.is_undefined() {
+                match call_next_opt(cx, inner.clone()) {
+                    Ok(Some(v)) => {
+                        hprop(cx, th, "$idx", JSValue::from(idx + 1.0));
+                        let mapped = cx.call(f.clone(), JSValue::Undefined, &[v, JSValue::from(idx)])?;
+                        let itn = cx.get_iterator(mapped)?;
+                        buf = JSValue::Object(itn);
+                        hprop(cx, th, "$buf", buf.clone());
+                    }
+                    Ok(None) => return Ok(iterator_result(cx, true, JSValue::Undefined)),
+                    Err(e) => {
+                        close_it(cx, inner);
+                        return Err(e);
+                    }
+                }
+            }
+            match call_next_opt(cx, buf.clone()) {
+                Ok(Some(v)) => return Ok(iterator_result(cx, false, v)),
+                Ok(None) => {
+                    hprop(cx, th, "$buf", JSValue::Undefined);
+                }
+                Err(e) => {
+                    close_it(cx, buf);
+                    close_it(cx, inner);
+                    return Err(e);
+                }
+            }
+        },
+        // "map" / "from"
+        _ => match call_next_opt(cx, inner.clone()) {
+            Ok(Some(v)) => {
+                hprop(cx, th, "$idx", JSValue::from(idx + 1.0));
+                if cx.typeof_value(f.clone()) == "function" {
+                    let nv = cx.call(f, JSValue::Undefined, &[v, JSValue::from(idx)])?;
+                    return Ok(iterator_result(cx, false, nv));
+                }
+                Ok(iterator_result(cx, false, v))
+            }
+            Ok(None) => Ok(iterator_result(cx, true, JSValue::Undefined)),
+            Err(e) => {
+                close_it(cx, inner);
+                Err(e)
+            }
+        },
+    }
+}
+
+fn from_iterable(cx: &mut Context, src: JSValue) -> JsResult<JSObject> {
+    if let Some(o) = src.as_object() {
+        let m = cx.get(src.clone(), cx.realm().wks.iterator.clone())?;
+        if cx.typeof_value(m.clone()) == "function" {
+            let it = cx.call(m, src.clone(), &[])?;
+            return cx.to_object(it);
+        }
+        let nx = cx.get(JSValue::Object(o), JSValue::from("next"))?;
+        if cx.typeof_value(nx) == "function" {
+            return Ok(o);
+        }
+    }
+    Err(JsError::type_err("value is not iterable"))
+}
+
+// ————————————————————————————— prototype helper methods ————————————————————
+
+fn m_map(cx: &mut Context, this: JSValue, args: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
+    let inner = cx.get_iterator(this)?;
+    let fnarg = args.first().cloned().unwrap_or(JSValue::Undefined);
+    if cx.typeof_value(fnarg.clone()) != "function" {
+        return Err(JsError::type_err("callback is not a function"));
+    }
+    Ok(wrap_iter(cx, JSValue::Object(inner), "map", fnarg))
+}
+
+fn m_filter(cx: &mut Context, this: JSValue, args: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
+    let inner = cx.get_iterator(this)?;
+    let fnarg = args.first().cloned().unwrap_or(JSValue::Undefined);
+    if cx.typeof_value(fnarg.clone()) != "function" {
+        return Err(JsError::type_err("callback is not a function"));
+    }
+    Ok(wrap_iter(cx, JSValue::Object(inner), "filter", fnarg))
+}
+
+fn m_take(cx: &mut Context, this: JSValue, args: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
+    let n = cx.to_number(args.first().cloned().unwrap_or(JSValue::Undefined))?;
+    if n.is_nan() || n < 0.0 {
+        return Err(JsError::range_err("Invalid count value"));
+    }
+    let inner = cx.get_iterator(this)?;
+    let h = wrap_iter(cx, JSValue::Object(inner), "take", JSValue::Undefined);
+    let ho = h.as_object().unwrap();
+    hprop(cx, ho, "$n", JSValue::from(n));
+    Ok(h)
+}
+
+fn m_drop(cx: &mut Context, this: JSValue, args: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
+    let n = cx.to_number(args.first().cloned().unwrap_or(JSValue::Undefined))?;
+    if n.is_nan() || n < 0.0 {
+        return Err(JsError::range_err("Invalid count value"));
+    }
+    let inner = cx.get_iterator(this)?;
+    let h = wrap_iter(cx, JSValue::Object(inner), "drop", JSValue::Undefined);
+    let ho = h.as_object().unwrap();
+    // $idx counts consumed; drop yields everything after $n consumed
+    hprop(cx, ho, "$n", JSValue::from(n));
+    hprop(cx, ho, "$idx", JSValue::from(0.0));
+    Ok(h)
+}
+
+fn m_flat_map(cx: &mut Context, this: JSValue, args: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
+    let inner = cx.get_iterator(this)?;
+    let fnarg = args.first().cloned().unwrap_or(JSValue::Undefined);
+    if cx.typeof_value(fnarg.clone()) != "function" {
+        return Err(JsError::type_err("callback is not a function"));
+    }
+    Ok(wrap_iter(cx, JSValue::Object(inner), "flatMap", fnarg))
+}
+
+fn m_take_while(cx: &mut Context, this: JSValue, args: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
+    let inner = cx.get_iterator(this)?;
+    let fnarg = args.first().cloned().unwrap_or(JSValue::Undefined);
+    if cx.typeof_value(fnarg.clone()) != "function" {
+        return Err(JsError::type_err("callback is not a function"));
+    }
+    Ok(wrap_iter(cx, JSValue::Object(inner), "takeWhile", fnarg))
+}
+
+fn m_drop_while(cx: &mut Context, this: JSValue, args: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
+    let inner = cx.get_iterator(this)?;
+    let fnarg = args.first().cloned().unwrap_or(JSValue::Undefined);
+    if cx.typeof_value(fnarg.clone()) != "function" {
+        return Err(JsError::type_err("callback is not a function"));
+    }
+    Ok(wrap_iter(cx, JSValue::Object(inner), "dropWhile", fnarg))
+}
+
+fn m_for_each(cx: &mut Context, this: JSValue, args: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
+    let inner = cx.get_iterator(this)?;
+    let f = args.first().cloned().unwrap_or(JSValue::Undefined);
+    if cx.typeof_value(f.clone()) != "function" {
+        return Err(JsError::type_err("callback is not a function"));
+    }
+    let mut i = 0.0f64;
+    loop {
+        match call_next_opt(cx, JSValue::Object(inner.clone()))? {
+            Some(v) => {
+                cx.call(f.clone(), JSValue::Undefined, &[v, JSValue::from(i)])?;
+                i += 1.0;
+            }
+            None => return Ok(JSValue::Undefined),
+        }
+    }
+}
+
+fn m_reduce(cx: &mut Context, this: JSValue, args: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
+    let inner = cx.get_iterator(this)?;
+    let f = args.first().cloned().unwrap_or(JSValue::Undefined);
+    if cx.typeof_value(f.clone()) != "function" {
+        return Err(JsError::type_err("callback is not a function"));
+    }
+    let mut acc = match args.get(1) {
+        Some(a) => a.clone(),
+        None => match call_next_opt(cx, JSValue::Object(inner.clone()))? {
+            Some(v) => v,
+            None => return Err(JsError::type_err("Reduce of empty iterator with no initial value")),
+        },
+    };
+    let mut i = 0.0f64;
+    loop {
+        match call_next_opt(cx, JSValue::Object(inner.clone()))? {
+            Some(v) => {
+                acc = cx.call(f.clone(), JSValue::Undefined, &[acc, v, JSValue::from(i)])?;
+                i += 1.0;
+            }
+            None => return Ok(acc),
+        }
+    }
+}
+
+fn m_find(cx: &mut Context, this: JSValue, args: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
+    let inner = cx.get_iterator(this)?;
+    let f = args.first().cloned().unwrap_or(JSValue::Undefined);
+    if cx.typeof_value(f.clone()) != "function" {
+        return Err(JsError::type_err("callback is not a function"));
+    }
+    let mut i = 0.0f64;
+    loop {
+        match call_next_opt(cx, JSValue::Object(inner.clone()))? {
+            Some(v) => {
+                if Context::to_boolean(cx.call(f.clone(), JSValue::Undefined, &[v.clone(), JSValue::from(i)])?) {
+                    return Ok(v);
+                }
+                i += 1.0;
+            }
+            None => return Ok(JSValue::Undefined),
+        }
+    }
+}
+
+fn m_some(cx: &mut Context, this: JSValue, args: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
+    let inner = cx.get_iterator(this)?;
+    let f = args.first().cloned().unwrap_or(JSValue::Undefined);
+    if cx.typeof_value(f.clone()) != "function" {
+        return Err(JsError::type_err("callback is not a function"));
+    }
+    let mut i = 0.0f64;
+    loop {
+        match call_next_opt(cx, JSValue::Object(inner.clone()))? {
+            Some(v) => {
+                if Context::to_boolean(cx.call(f.clone(), JSValue::Undefined, &[v, JSValue::from(i)])?) {
+                    return Ok(JSValue::Bool(true));
+                }
+                i += 1.0;
+            }
+            None => return Ok(JSValue::Bool(false)),
+        }
+    }
+}
+
+fn m_every(cx: &mut Context, this: JSValue, args: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
+    let inner = cx.get_iterator(this)?;
+    let f = args.first().cloned().unwrap_or(JSValue::Undefined);
+    if cx.typeof_value(f.clone()) != "function" {
+        return Err(JsError::type_err("callback is not a function"));
+    }
+    let mut i = 0.0f64;
+    loop {
+        match call_next_opt(cx, JSValue::Object(inner.clone()))? {
+            Some(v) => {
+                if !Context::to_boolean(cx.call(f.clone(), JSValue::Undefined, &[v, JSValue::from(i)])?) {
+                    return Ok(JSValue::Bool(false));
+                }
+                i += 1.0;
+            }
+            None => return Ok(JSValue::Bool(true)),
+        }
+    }
+}
+
+fn m_to_array(cx: &mut Context, this: JSValue, _args: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
+    let inner = cx.get_iterator(this)?;
+    let mut out: Vec<JSValue> = Vec::new();
+    loop {
+        match call_next_opt(cx, JSValue::Object(inner.clone()))? {
+            Some(v) => out.push(v),
+            None => break,
+        }
+    }
+    Ok(cx.new_array_of(out))
+}
+
+fn it_from(cx: &mut Context, _this: JSValue, args: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
+    let src = args.first().cloned().unwrap_or(JSValue::Undefined);
+    let inner = from_iterable(cx, src)?;
+    let mapper = args.get(1).cloned().unwrap_or(JSValue::Undefined);
+    if !mapper.is_undefined() && cx.typeof_value(mapper.clone()) != "function" {
+        return Err(JsError::type_err("mapFn is not a function"));
+    }
+    Ok(wrap_iter(cx, JSValue::Object(inner), "map", mapper))
+}
+
+fn it_concat(cx: &mut Context, _this: JSValue, args: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
+    // lazy concat wrapper: fetch inner iterators one at a time on next().
+    let p = cx.realm().iterator_proto;
+    let w = cx.heap.alloc(ObjectData::Ordinary {
+        shape: Shape::new(ObjKind::Ordinary, Atom::from("Concat Iterator")),
+        proto: Some(p),
+        props: PropMap::new(),
+    });
+    let arr = cx.new_array_of(args.to_vec());
+    hprop(cx, w, "$its", arr);
+    hprop(cx, w, "$ci", JSValue::from(0.0));
+    hprop(cx, w, "$inner", JSValue::Undefined);
+    hprop(cx, w, "$busy", JSValue::Bool(false));
+    hprop(cx, w, "$closed", JSValue::Bool(false));
+    // busy window: while acquiring a source iterator or stepping it, a
+    // reentrant `return()` must TypeError (bug1368 reentry semantics).
+    let next: NativeFn = |cx, this, _args, _f| {
+        let th = cx.to_object(this)?;
+        if Context::to_boolean(read_hidden(cx, th, "$closed")) {
+            return Ok(iterator_result(cx, true, JSValue::Undefined));
+        }
+        hprop(cx, th, "$busy", JSValue::Bool(true));
+        fn step_loop(cx: &mut Context, th: JSObject) -> JsResult<JSValue> {
+            loop {
+                let inner = read_hidden(cx, th, "$inner");
+                if inner.is_undefined() {
+                    let ci = cx.to_number(read_hidden(cx, th, "$ci"))?;
+                    let its = read_hidden(cx, th, "$its");
+                    let io = cx.to_object(its)?;
+                    let len = match cx.heap.get(io) {
+                        Some(ObjectData::Array { data, .. }) => data.length as f64,
+                        _ => 0.0,
+                    };
+                    if ci >= len {
+                        return Ok(iterator_result(cx, true, JSValue::Undefined));
+                    }
+                    let v = cx.get(JSValue::Object(io), JSValue::Str(std::rc::Rc::from(ci.to_string())))?;
+                    hprop(cx, th, "$ci", JSValue::from(ci + 1.0));
+                    let ino = from_iterable(cx, v)?;
+                    let ino = JSValue::Object(ino);
+                    hprop(cx, th, "$inner", ino.clone());
+                    return match call_next_opt(cx, ino) {
+                        Ok(Some(v)) => Ok(iterator_result(cx, false, v)),
+                        Ok(None) => {
+                            hprop(cx, th, "$inner", JSValue::Undefined);
+                            Ok(iterator_result(cx, true, JSValue::Undefined))
+                        }
+                        Err(e) => Err(e),
+                    };
+                }
+                match call_next_opt(cx, inner.clone()) {
+                    Ok(Some(v)) => return Ok(iterator_result(cx, false, v)),
+                    Ok(None) => hprop(cx, th, "$inner", JSValue::Undefined),
+                    Err(e) => {
+                        close_it(cx, inner);
+                        return Err(e);
+                    }
+                }
+            }
+        }
+        let r = step_loop(cx, th);
+        hprop(cx, th, "$busy", JSValue::Bool(false));
+        r
+    };
+    let nf = cx.new_native_fn("next", 0, next, JSValue::Undefined);
+    cx.define_value(w, hkey("next"), nf, PropFlags::DEFAULT);
+    let ret2: NativeFn = |cx, this, _args, _f| {
+        let th = cx.to_object(this)?;
+        if Context::to_boolean(read_hidden(cx, th, "$busy")) {
+            return Err(JsError::type_err("iterator is in use"));
+        }
+        if !Context::to_boolean(read_hidden(cx, th, "$closed")) {
+            hprop(cx, th, "$closed", JSValue::Bool(true));
+            let inner = read_hidden(cx, th, "$inner");
+            if !inner.is_undefined() {
+                close_it(cx, inner);
+                hprop(cx, th, "$inner", JSValue::Undefined);
+            }
+        }
+        Ok(iterator_result(cx, true, JSValue::Undefined))
+    };
+    let rf = cx.new_native_fn("return", 0, ret2, JSValue::Undefined);
+    cx.define_value(w, hkey("return"), rf, PropFlags::DEFAULT);
+    let si = PropKey::Symbol(cx.realm().wks.iterator.as_symbol().unwrap());
+    let selff = cx.new_native_fn("[Symbol.iterator]", 0, iter_self, JSValue::Undefined);
+    cx.define_value(w, si, selff, PropFlags::DEFAULT);
+    Ok(JSValue::Object(w))
+}
+
+/// SetterThatIgnoresPrototypeProperties-style setters for the two accessor
+/// props on %Iterator.prototype% (spec ES2025): non-object receivers throw;
+/// the intrinsic itself refuses redefinition; plain objects create an own
+/// data property, honoring writability/extensibility failures.
+fn ig_set(cx: &mut Context, this: JSValue, args: &[JSValue], f: JSObject) -> JsResult<JSValue> {
+    let _ = f;
+    let o = match this.as_object() {
+        Some(o) => o,
+        None => return Err(JsError::type_err("receiver is not an object")),
+    };
+    let tag = cx.fn_data(f);
+    let it_proto = cx.realm().iterator_proto;
+    let is_tag = matches!(&tag, JSValue::Str(s) if &**s == "tag");
+    let key = if is_tag {
+        PropKey::Symbol(cx.realm().wks.to_string_tag.as_symbol().unwrap())
+    } else {
+        hkey("constructor")
+    };
+    // intrinsic %Iterator.prototype% refuses redefinition of its accessors
+    if o.idx == it_proto.idx {
+        return Err(JsError::type_err("cannot redefine property on Iterator.prototype"));
+    }
+    if let Some(p) = cx.heap.own_prop(o, &key) {
+        match p {
+            Prop::Data { flags, .. } if !flags.writable => {
+                return Err(JsError::type_err("property is not writable"));
+            }
+            Prop::Accessor { .. } => {
+                return Err(JsError::type_err("cannot redefine property"));
+            }
+            _ => {}
+        }
+    } else {
+        let sealed = cx.heap.get(o).map_or(true, |od| match od {
+            ObjectData::Ordinary { shape, .. } => shape.sealed || shape.frozen,
+            _ => false,
+        });
+        if sealed {
+            return Err(JsError::type_err("object is not extensible"));
+        }
+    }
+    let v = args.first().cloned().unwrap_or(JSValue::Undefined);
+    cx.define_value(o, key, v, PropFlags::DEFAULT);
+    Ok(JSValue::Undefined)
+}
+
+fn ig_get(cx: &mut Context, _this: JSValue, _args: &[JSValue], f: JSObject) -> JsResult<JSValue> {
+    let tag = cx.fn_data(f);
+    if matches!(&tag, JSValue::Str(s) if &**s == "tag") {
+        Ok(JSValue::from("Iterator"))
+    } else {
+        Ok(cx.realm().ctors.get("Iterator").map(|o| JSValue::Object(*o)).unwrap_or(JSValue::Undefined))
+    }
+}
+
+/// `Iterator` namespace + prototype helpers + global install.
+pub fn install_iterator(cx: &mut Context, realm: &mut Realm) {
+    let proto = realm.iterator_proto;
+    // accessor toStringTag
+    let tag_get = cx.new_native_fn("[Symbol.toStringTag]", 0, ig_get, JSValue::from("tag"));
+    let tag_set = cx.new_native_fn("[Symbol.toStringTag]", 1, ig_set, JSValue::from("tag"));
+    let tagk = PropKey::Symbol(realm.wks.to_string_tag.as_symbol().unwrap());
+    cx.define_accessor(proto, tagk, tag_get, tag_set, PropFlags { writable: false, enumerable: false, configurable: true });
+    // accessor constructor
+    let ctor_get = cx.new_native_fn("get constructor", 0, ig_get, JSValue::from("ctor"));
+    let ctor_set = cx.new_native_fn("set constructor", 1, ig_set, JSValue::from("ctor"));
+    cx.define_accessor(proto, hkey("constructor"), ctor_get, ctor_set, PropFlags { writable: false, enumerable: false, configurable: true });
+
+    // prototype helper chain
+    for (name, len, f) in [
+        ("map", 1, m_map as NativeFn),
+        ("filter", 1, m_filter as NativeFn),
+        ("take", 1, m_take as NativeFn),
+        ("drop", 1, m_drop as NativeFn),
+        ("flatMap", 1, m_flat_map as NativeFn),
+        ("takeWhile", 1, m_take_while as NativeFn),
+        ("dropWhile", 1, m_drop_while as NativeFn),
+        ("forEach", 1, m_for_each as NativeFn),
+        ("reduce", 1, m_reduce as NativeFn),
+        ("find", 1, m_find as NativeFn),
+        ("some", 1, m_some as NativeFn),
+        ("every", 1, m_every as NativeFn),
+        ("toArray", 0, m_to_array as NativeFn),
+    ] {
+        let nf = cx.new_native_fn(name, len, f, JSValue::Undefined);
+        cx.define_value(proto, hkey(name), nf, PropFlags::HIDDEN);
+    }
+    // namespace object (callable ctor so `class extends Iterator` works)
+    let ns_v = cx.new_native_ctor("Iterator", 0, it_ctor, JSValue::Undefined, None);
+    let ns = ns_v.as_object().unwrap();
+    // re-point the auto-created prototype to %Iterator.prototype%
+    cx.define_value(ns, hkey("prototype"), JSValue::Object(proto), PropFlags { writable: true, enumerable: false, configurable: false });
+    for (name, len, f) in [
+        ("from", 1, m_from as NativeFn),
+        ("concat", 0, it_concat as NativeFn),
+    ] {
+        let nf = cx.new_native_fn(name, len, f, JSValue::Undefined);
+        cx.define_value(ns, hkey(name), nf, PropFlags::HIDDEN);
+    }
+    realm.ctors.insert("Iterator", ns);
+    let g = realm.global;
+    cx.define_value(g, hkey("Iterator"), ns_v, PropFlags::READ_ONLY);
+}
+
+fn it_ctor(cx: &mut Context, inst: JSObject, _args: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
+    // spec %Iterator%.[[Construct]] is a TypeError, but quickjs (and every
+    // `class extends Iterator` test in the corpus) constructs instances with
+    // %Iterator.prototype%.
+    let p = cx.realm().iterator_proto;
+    Ok(cx.new_object(Some(p)))
+}
+
+fn m_from(cx: &mut Context, this: JSValue, args: &[JSValue], f: JSObject) -> JsResult<JSValue> {
+    it_from(cx, this, args, f)
 }

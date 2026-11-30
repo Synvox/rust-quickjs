@@ -6,12 +6,12 @@ use crate::object::*;
 use crate::value::JSValue;
 
 pub fn install(cx: &mut Context, realm: &mut Realm) {
-    let sym_ns = cx.new_plain();
-    let ns = sym_ns.as_object().unwrap();
-
-    // Symbol(...) callable: symbols are NOT constructible.
+    // Symbol(...) callable: symbols are NOT constructible. The callable IS
+    // the namespace — well-knowns and Symbol.for live on it.
     let symbol_call = cx.new_native_fn("Symbol", 0, symbol_call_native, JSValue::Undefined);
-    // attach Symbol's own props
+    let ns = symbol_call.as_object().unwrap();
+    // symbols are NOT constructible: `new Symbol()` must TypeError
+    cx.mark_no_ctor(ns);
     let wks = &realm.wks;
     for (name, v) in [
         ("iterator", &wks.iterator),

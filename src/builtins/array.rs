@@ -244,7 +244,12 @@ fn array_from(cx: &mut Context, _this: JSValue, args: &[JSValue], _f: JSObject) 
 /// state in its own props and the kind (`"values"|"keys"|"entries"`) in the
 /// next-function's `$data`. Length is re-read every `next`; holes → undefined.
 fn make_iter(cx: &mut Context, arr: JSValue, kind: &'static str) -> JSValue {
-    let it = cx.new_plain().as_object().unwrap();
+    // proto = %Iterator.prototype% so ES2025 helper methods chain
+    let it = cx.heap.alloc(ObjectData::Ordinary {
+        shape: Shape::new(ObjKind::Ordinary, Atom::from("Array Iterator")),
+        proto: Some(cx.realm().iterator_proto),
+        props: PropMap::new(),
+    });
     def(cx, it, "$arr", arr, PropFlags::DEFAULT);
     def(cx, it, "$idx", JSValue::from(0.0), PropFlags::DEFAULT);
     let next = cx.new_native_fn("next", 0, iter_next, JSValue::from(kind));
