@@ -540,6 +540,16 @@ impl Context {
 
     pub fn set_obj(&mut self, o: JSObject, key: JSValue, value: JSValue, strict: bool) -> JsResult<()> {
         let k = self.to_property_key(key)?;
+        // TypedArray: index writes go to the backing buffer (`ta_set`
+        // no-ops out-of-range and detached), `length` is read-only; other
+        // keys stay ordinary expandos.
+        if matches!(self.heap.get(o), Some(ObjectData::TypedArray { .. })) {
+            match &k {
+                PropKey::Index(i) => return self.ta_set(o, *i, value),
+                PropKey::Atom(a) if a.as_str() == "length" => return Ok(()),
+                _ => {}
+            }
+        }
         let is_array = matches!(self.heap.get(o), Some(ObjectData::Array { .. }));
         if is_array {
             match &k {
@@ -1462,18 +1472,27 @@ impl Context {
     // ——— typed array element access ———
 
     pub fn ta_get(&mut self, o: JSObject, i: u32) -> JsResult<JSValue> {
-        let (buffer, byte_offset, len, elem) = match self.heap.get(o) {
-            Some(ObjectData::TypedArray { view, .. }) => (view.buffer, view.byte_offset, view.length, view.elem),
+        let (buffer, byte_offset, len, elem, auto) = match self.heap.get(o) {
+            Some(ObjectData::TypedArray { view, .. }) => {
+                (view.buffer, view.byte_offset, view.length, view.elem, view.auto)
+            }
             _ => return Ok(JSValue::Undefined),
         };
-        if i as usize >= len {
-            return Ok(JSValue::Undefined);
-        }
         let bytes: Vec<u8> = match self.heap.get(buffer) {
             Some(ObjectData::ArrayBuffer { data, .. }) => data.bytes.clone(),
             _ => return Ok(JSValue::Undefined),
         };
         let es = elem.size();
+        // length-tracking views answer from the buffer's current size; the
+        // stored length covers fixed views (resize keeps it in step).
+        let len = if auto {
+            bytes.len().saturating_sub(byte_offset) / es
+        } else {
+            len
+        };
+        if i as usize >= len {
+            return Ok(JSValue::Undefined);
+        }
         let off = byte_offset + i as usize * es;
         if off + es > bytes.len() {
             return Ok(JSValue::Undefined);
@@ -1483,16 +1502,25 @@ impl Context {
 
     pub fn ta_set(&mut self, o: JSObject, i: u32, v: JSValue) -> JsResult<()> {
         let n = self.to_number(v)?;
-        let (buffer, byte_offset, len, elem) = match self.heap.get(o) {
-            Some(ObjectData::TypedArray { view, .. }) => (view.buffer, view.byte_offset, view.length, view.elem),
+        // `to_number` may run evil code that resizes the buffer; the view is
+        // read *after* coercion so length-tracking views see the new size.
+        let (buffer, byte_offset, len, elem, auto) = match self.heap.get(o) {
+            Some(ObjectData::TypedArray { view, .. }) => {
+                (view.buffer, view.byte_offset, view.length, view.elem, view.auto)
+            }
             _ => return Ok(()),
         };
-        if i as usize >= len {
-            return Ok(());
-        }
-        let es = elem.size();
-        let off = byte_offset + i as usize * es;
         if let Some(ObjectData::ArrayBuffer { data, .. }) = self.heap.get_mut(buffer) {
+            let es = elem.size();
+            let len = if auto {
+                data.bytes.len().saturating_sub(byte_offset) / es
+            } else {
+                len
+            };
+            if i as usize >= len {
+                return Ok(());
+            }
+            let off = byte_offset + i as usize * es;
             if off + es <= data.bytes.len() {
                 write_typed(elem, &mut data.bytes[off..off + es], n);
             }

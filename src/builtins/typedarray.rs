@@ -3,9 +3,15 @@
 //! `BigUint64Array`) install but throw `TypeError("BigInt unsupported")`.
 //!
 //! Layouts (see `crate::object`):
-//! - ArrayBuffer → `ObjectData::ArrayBuffer { shape, proto, props, data: BufferData { bytes, detached } }`
-//! - views       → `ObjectData::TypedArray   { shape, proto, props, view: View { buffer, byte_offset, length, elem } }`
+//! - ArrayBuffer → `ObjectData::ArrayBuffer { shape, proto, props, data: BufferData { bytes, detached, resizable, max_byte_len } }`
+//! - views       → `ObjectData::TypedArray   { shape, proto, props, view: View { buffer, byte_offset, length, declared, elem, auto } }`
 //! - DataView    → `ObjectData::DataView     { shape, proto, props, view }` (`view.length` = byte length).
+//!
+//! A buffer created with `{maxByteLength}` is `resizable`; views over it that
+//! omit an explicit length are length-tracking (`auto`) and follow the buffer,
+//! while explicit-length views keep a `declared` window. `resize` and `detach`
+//! recompute every registered view's effective `length` in place (hidden
+//! `$views` registry), which is what the spine and `ta_get`/`ta_set` read.
 //!
 //! Element IO routes through `Context::ta_get`/`ta_set`, which read/write the
 //! *shared* backing bytes, so overlapping views observe each other's writes.
@@ -43,11 +49,46 @@ fn encode_into(elem: ElementType, n: f64, out: &mut [u8]) {
     }
 }
 
+/// Live element count of a view: length-tracking views (`auto`, created over
+/// a resizable ArrayBuffer without an explicit length) follow the buffer;
+/// fixed views keep their stored length, which `resize` zeroes while the
+/// buffer is too small and restores once the window fits again.
+fn cur_view_len(cx: &Context, v: &View) -> usize {
+    if v.auto {
+        let bytes = match cx.heap.get(v.buffer) {
+            Some(ObjectData::ArrayBuffer { data, .. }) => data.bytes.len(),
+            _ => 0,
+        };
+        bytes.saturating_sub(v.byte_offset) / v.elem.size()
+    } else {
+        v.length
+    }
+}
+
+/// Spec out-of-bounds: the declared view window no longer fits inside its
+/// buffer, or the buffer is detached. Length-tracking views (`auto`) always
+/// fit, mirroring `track_rab` in quickjs-ng.
+fn view_oob(cx: &Context, v: &View) -> bool {
+    match cx.heap.get(v.buffer) {
+        Some(ObjectData::ArrayBuffer { data, .. }) => {
+            if data.detached || data.bytes.len() < v.byte_offset {
+                return true;
+            }
+            if v.auto {
+                false
+            } else {
+                data.bytes.len() < v.byte_offset + v.declared * v.elem.size()
+            }
+        }
+        _ => true,
+    }
+}
+
 /// Write an already-coerced number into element `index` of a typed array.
 fn store_elem_num(cx: &mut Context, ta: JSObject, index: usize, n: f64) {
     let (buffer, byte_offset, len, elem) = match cx.heap.get(ta) {
         Some(ObjectData::TypedArray { view, .. }) => {
-            (view.buffer, view.byte_offset, view.length, view.elem)
+            (view.buffer, view.byte_offset, cur_view_len(cx, view), view.elem)
         }
         _ => return,
     };
@@ -79,7 +120,7 @@ fn store_elem(cx: &mut Context, ta: JSObject, index: usize, v: JSValue) -> JsRes
     let n = cx.to_number(v)?;
     let (buffer, byte_offset, len, elem) = match cx.heap.get(ta) {
         Some(ObjectData::TypedArray { view, .. }) => {
-            (view.buffer, view.byte_offset, view.length, view.elem)
+            (view.buffer, view.byte_offset, cur_view_len(cx, view), view.elem)
         }
         _ => return Ok(()),
     };
@@ -130,11 +171,24 @@ fn to_obj(cx: &mut Context, v: JSValue) -> JsResult<JSObject> {
 }
 
 /// `this` must carry a TypedArray view; fields copied out (buffer, byteOffset,
-/// length, elem) so no heap borrow escapes.
+/// live length, elem) so no heap borrow escapes.
 fn ta_view(cx: &Context, this: &JSValue) -> JsResult<(JSObject, usize, usize, ElementType)> {
     match this {
         JSValue::Object(o) => match cx.heap.get(*o) {
-            Some(ObjectData::TypedArray { view, .. }) => Ok((view.buffer, view.byte_offset, view.length, view.elem)),
+            Some(ObjectData::TypedArray { view, .. }) => {
+                Ok((view.buffer, view.byte_offset, cur_view_len(cx, view), view.elem))
+            }
+            _ => Err(JsError::type_err("not a typed array")),
+        },
+        _ => Err(JsError::type_err("not an object")),
+    }
+}
+
+/// The receiver's raw `View` (for `view_oob` / spec [[Length]] checks).
+fn ta_raw_view(cx: &Context, this: &JSValue) -> JsResult<View> {
+    match this {
+        JSValue::Object(o) => match cx.heap.get(*o) {
+            Some(ObjectData::TypedArray { view, .. }) => Ok(view.clone()),
             _ => Err(JsError::type_err("not a typed array")),
         },
         _ => Err(JsError::type_err("not an object")),
@@ -147,7 +201,7 @@ fn ta_len(cx: &Context, this: &JSValue) -> JsResult<usize> {
 }
 
 /// Bytes of the view window + `(offset, len, elem)`; TypeError if detached.
-fn ta_bytes(cx: &Context, this: &JSValue) -> JsResult<(Vec<u8>, usize, usize, ElementType)> {
+fn ta_bytes(cx: &mut Context, this: &JSValue) -> JsResult<(Vec<u8>, usize, usize, ElementType)> {
     let (buffer, byte_offset, len, elem) = ta_view(cx, this)?;
     match cx.heap.get(buffer) {
         Some(ObjectData::ArrayBuffer { data, .. }) if !data.detached => {
@@ -159,6 +213,10 @@ fn ta_bytes(cx: &Context, this: &JSValue) -> JsResult<(Vec<u8>, usize, usize, El
         }
         _ => Err(JsError::type_err("detached ArrayBuffer")),
     }
+}
+
+fn is_detached_buf(cx: &Context, buffer: JSObject) -> bool {
+    matches!(cx.heap.get(buffer), Some(ObjectData::ArrayBuffer { data, .. }) if data.detached)
 }
 
 /// Relative index clamped into `[0, len]`; `none_val` for absent args.
@@ -203,7 +261,7 @@ fn read_source(cx: &mut Context, src: JSValue) -> JsResult<Vec<JSValue>> {
             return Ok(data.elems.clone());
         }
         if let Some(ObjectData::TypedArray { view, .. }) = cx.heap.get(o) {
-            let len = view.length;
+            let len = cur_view_len(cx, view);
             let elem = view.elem;
             let buffer = view.buffer;
             match cx.heap.get(buffer) {
@@ -245,31 +303,42 @@ fn read_source(cx: &mut Context, src: JSValue) -> JsResult<Vec<JSValue>> {
     Err(JsError::type_err("not iterable"))
 }
 
-/// Fresh-buffer TypedArray of `len` zeroed elements.
+/// Fresh fixed-buffer TypedArray of `len` zeroed elements.
 fn new_ta(cx: &mut Context, proto: Option<JSObject>, elem: ElementType, len: usize) -> JSValue {
     let es = elem.size();
     let buffer = cx.heap.alloc(ObjectData::ArrayBuffer {
         shape: Shape::new(ObjKind::ArrayBuffer, Atom::from("ArrayBuffer")),
         proto: Some(cx.realm().array_buffer_proto),
         props: PropMap::new(),
-        data: BufferData { bytes: vec![0u8; len * es], detached: false },
+        data: BufferData { bytes: vec![0u8; len * es], detached: false, resizable: false, max_byte_len: 0 },
     });
     let ta = cx.heap.alloc(ObjectData::TypedArray {
         shape: Shape::new(ObjKind::TypedArray, Atom::from(elem.name())),
         proto,
         props: PropMap::new(),
-        view: View { buffer, byte_offset: 0, length: len, elem },
+        view: View { buffer, byte_offset: 0, length: len, declared: len, elem, auto: false },
     });
     JSValue::Object(ta)
 }
 
-/// TypedArray view over an existing buffer window.
-fn new_ta_view(cx: &mut Context, proto: Option<JSObject>, elem: ElementType, buffer: JSObject, byte_offset: usize, length: usize) -> JSValue {
+/// TypedArray view over an existing buffer window; `auto` marks it
+/// length-tracking (`new TA(buf, off)` over a resizable buffer), in which
+/// case the effective length is derived from the buffer's current size.
+fn new_ta_view(cx: &mut Context, proto: Option<JSObject>, elem: ElementType, buffer: JSObject, byte_offset: usize, length: usize, auto: bool) -> JSValue {
+    let length = if auto {
+        let bytes = match cx.heap.get(buffer) {
+            Some(ObjectData::ArrayBuffer { data, .. }) => data.bytes.len(),
+            _ => 0,
+        };
+        bytes.saturating_sub(byte_offset) / elem.size()
+    } else {
+        length
+    };
     let ta = cx.heap.alloc(ObjectData::TypedArray {
         shape: Shape::new(ObjKind::TypedArray, Atom::from(elem.name())),
         proto,
         props: PropMap::new(),
-        view: View { buffer, byte_offset, length, elem },
+        view: View { buffer, byte_offset, length, declared: length, elem, auto },
     });
     register_view(cx, buffer, ta);
     JSValue::Object(ta)
@@ -290,12 +359,27 @@ fn fill_ta(cx: &mut Context, ta: JSValue, vals: &[JSValue]) -> JsResult<()> {
 
 // ————————————————————————————————————————————————————————— ArrayBuffer ———
 
+/// `new ArrayBuffer(byteLength, options?)`: `options.maxByteLength` makes the
+/// buffer resizable; anything else (non-object, absent, `undefined`) is fixed.
 fn ab_ctor(cx: &mut Context, this_new: JSObject, args: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
     let n = cx.to_number(arg(args, 0))?;
     if !(0.0..=4294967295.0).contains(&n) || n.fract() != 0.0 {
         return Err(JsError::range_err("Invalid ArrayBuffer length"));
     }
     let len = n as usize;
+    let mut resizable = false;
+    let mut max_byte_len = 0usize;
+    if let Some(op) = arg(args, 1).as_object() {
+        let v = cx.get(JSValue::Object(op), JSValue::from("maxByteLength"))?;
+        if !v.is_undefined() {
+            let m = crate::number::to_integer(cx.to_number(v)?);
+            if !(0.0..=4294967295.0).contains(&m) || m < len as f64 {
+                return Err(JsError::range_err("invalid array buffer max length"));
+            }
+            resizable = true;
+            max_byte_len = m as usize;
+        }
+    }
     let proto = cx.heap.proto_of(this_new).flatten();
     let props = match cx.heap.get_mut(this_new) {
         Some(ObjectData::Ordinary { props, .. }) => std::mem::take(props),
@@ -306,7 +390,7 @@ fn ab_ctor(cx: &mut Context, this_new: JSObject, args: &[JSValue], _f: JSObject)
             shape: Shape::new(ObjKind::ArrayBuffer, Atom::from("ArrayBuffer")),
             proto,
             props,
-            data: BufferData { bytes: vec![0u8; len], detached: false },
+            data: BufferData { bytes: vec![0u8; len], detached: false, resizable, max_byte_len },
         };
     }
     Ok(JSValue::Object(this_new))
@@ -339,6 +423,59 @@ fn register_view(cx: &mut Context, buffer: JSObject, view_obj: JSObject) {
     }
 }
 
+/// Every live view registered on `buffer` (hidden `$views` array).
+fn views_of(cx: &mut Context, buffer: JSObject) -> Vec<JSObject> {
+    let k = PropKey::from_atom(cx.intern("$views"));
+    match cx.heap.own_prop(buffer, &k) {
+        Some(Prop::Data { value: JSValue::Object(a), .. }) => match cx.heap.get(*a) {
+            Some(ObjectData::Array { data, .. }) => data
+                .elems
+                .iter()
+                .filter_map(|v| match v {
+                    JSValue::Object(o) => Some(*o),
+                    _ => None,
+                })
+                .collect(),
+            _ => Vec::new(),
+        },
+        _ => Vec::new(),
+    }
+}
+
+/// Recompute the effective length of every registered view after the buffer
+/// changed size (mirrors `js_array_buffer_update_typed_arrays`). Length
+/// tracking views follow the buffer; fixed views snap to zero while their
+/// window does not fit and recover their declared length when it does.
+fn refresh_views(cx: &mut Context, buffer: JSObject) {
+    let bytes = match cx.heap.get(buffer) {
+        Some(ObjectData::ArrayBuffer { data, .. }) => data.bytes.len(),
+        _ => 0,
+    };
+    for o in views_of(cx, buffer) {
+        match cx.heap.get_mut(o) {
+            Some(ObjectData::TypedArray { view, .. }) => {
+                let es = view.elem.size();
+                view.length = if view.auto {
+                    bytes.saturating_sub(view.byte_offset) / es
+                } else if bytes >= view.byte_offset + view.declared * es {
+                    view.declared
+                } else {
+                    0
+                };
+            }
+            Some(ObjectData::DataView { view, .. }) => {
+                // fixed DataViews keep their declared byte length (accesses
+                // there report the out-of-bounds window instead); tracking
+                // views follow the buffer.
+                if view.auto {
+                    view.length = bytes.saturating_sub(view.byte_offset);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
 pub fn detach(cx: &mut Context, buffer: JSObject) -> JsResult<()> {
     match cx.heap.get_mut(buffer) {
         Some(ObjectData::ArrayBuffer { data, .. }) => {
@@ -347,26 +484,58 @@ pub fn detach(cx: &mut Context, buffer: JSObject) -> JsResult<()> {
         }
         _ => return Err(JsError::type_err("not an ArrayBuffer")),
     }
-    let views: Vec<JSValue> = {
-        let k = PropKey::from_atom(cx.intern("$views"));
-        match cx.heap.own_prop(buffer, &k) {
-            Some(Prop::Data { value: JSValue::Object(a), .. }) => match cx.heap.get(*a) {
-                Some(ObjectData::Array { data, .. }) => data.elems.clone(),
-                _ => Vec::new(),
-            },
-            _ => Vec::new(),
-        }
+    // bytes are empty, so every refresh yields length 0: the spine's direct
+    // `view.length` reads stay correct without a second pass.
+    refresh_views(cx, buffer);
+    Ok(())
+}
+
+/// `ArrayBuffer.prototype.resize(newLength)`.
+fn ab_resize(cx: &mut Context, this: JSValue, args: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
+    let o = arg_obj(this)?;
+    // ToIndex: absent/undefined coerces to 0, so `resize()` shrinks to empty.
+    let n = if arg(args, 0).is_undefined() {
+        0.0
+    } else {
+        cx.to_number(arg(args, 0))?
     };
-    for v in views {
-        if let JSValue::Object(o) = v {
-            match cx.heap.get_mut(o) {
-                Some(ObjectData::TypedArray { view, .. }) => view.length = 0,
-                Some(ObjectData::DataView { view, .. }) => view.length = 0,
-                _ => {}
-            }
+    if !n.is_finite() {
+        return Err(JsError::range_err("invalid array buffer length"));
+    }
+    let len = crate::number::to_integer(n);
+    if !(0.0..=4294967295.0).contains(&len) {
+        return Err(JsError::range_err("invalid array buffer length"));
+    }
+    let len = len as usize;
+    let (detached, resizable, max_byte_len) = match cx.heap.get(o) {
+        Some(ObjectData::ArrayBuffer { data, .. }) => (data.detached, data.resizable, data.max_byte_len),
+        _ => return Err(JsError::type_err("ArrayBuffer.prototype.resize called on a non-ArrayBuffer")),
+    };
+    if detached {
+        return Err(JsError::type_err("ArrayBuffer is detached"));
+    }
+    if !resizable {
+        return Err(JsError::type_err("array buffer is not resizable"));
+    }
+    if len > max_byte_len {
+        return Err(JsError::range_err("invalid array buffer length"));
+    }
+    if let Some(ObjectData::ArrayBuffer { data, .. }) = cx.heap.get_mut(o) {
+        if len > data.bytes.len() {
+            data.bytes.resize(len, 0);
+        } else {
+            data.bytes.truncate(len);
         }
     }
-    Ok(())
+    refresh_views(cx, o);
+    Ok(JSValue::Undefined)
+}
+
+fn arg_obj(v: JSValue) -> JsResult<JSObject> {
+    match v {
+        JSValue::Object(o) => Ok(o),
+        _ => Err(JsError::type_err("not an object")),
+    }
 }
 
 pub fn is_detached(cx: &Context, v: JSValue) -> bool {
@@ -405,9 +574,86 @@ fn ab_slice(cx: &mut Context, this: JSValue, args: &[JSValue], _f: JSObject) -> 
         shape: Shape::new(ObjKind::ArrayBuffer, Atom::from("ArrayBuffer")),
         proto: Some(cx.realm().array_buffer_proto),
         props: PropMap::new(),
-        data: BufferData { bytes: out, detached: false },
+        data: BufferData { bytes: out, detached: false, resizable: false, max_byte_len: 0 },
     });
     Ok(JSValue::Object(nb))
+}
+
+/// `ArrayBuffer.prototype.detached`.
+fn ab_detached(cx: &mut Context, this: JSValue, _args: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
+    match this {
+        JSValue::Object(o) => match cx.heap.get(o) {
+            Some(ObjectData::ArrayBuffer { data, .. }) => Ok(bool_v(data.detached)),
+            _ => Err(JsError::type_err("ArrayBuffer.prototype.detached called on an incompatible object")),
+        },
+        _ => Err(JsError::type_err("not an object")),
+    }
+}
+
+/// `ArrayBuffer.prototype.transfer(newLength?)` /
+/// `transferToFixedLength(newLength?)`: the source is detached (its views
+/// snap to zero), the result takes ownership of the bytes. `transfer` carries
+/// the resizability over; `transferToFixedLength` does not.
+fn ab_transfer(cx: &mut Context, this: JSValue, args: &[JSValue], to_fixed: bool) -> JsResult<JSValue> {
+    let o = arg_obj(this)?;
+    let cur = match cx.heap.get(o) {
+        Some(ObjectData::ArrayBuffer { data, .. }) if !data.detached => data.bytes.len(),
+        Some(ObjectData::ArrayBuffer { .. }) => return Err(JsError::type_err("ArrayBuffer is detached")),
+        _ => return Err(JsError::type_err("ArrayBuffer.prototype.transfer called on a non-ArrayBuffer")),
+    };
+    // newLength coerces first (side effects visible), then detachability is
+    // re-checked.
+    let new_len = if arg(args, 0).is_undefined() {
+        cur as i64
+    } else {
+        let n = cx.to_number(arg(args, 0))?;
+        if !n.is_finite() || n < 0.0 || n > 4294967295.0 {
+            return Err(JsError::range_err("invalid array buffer length"));
+        }
+        crate::number::to_integer(n) as i64
+    };
+    let new_len = new_len as usize;
+    let (resizable, max_byte_len) = match cx.heap.get(o) {
+        Some(ObjectData::ArrayBuffer { data, .. }) => {
+            if data.detached {
+                return Err(JsError::type_err("ArrayBuffer is detached"));
+            }
+            (data.resizable, data.max_byte_len)
+        }
+        _ => return Err(JsError::type_err("not an ArrayBuffer")),
+    };
+    let (keep_resizable, keep_max) = if to_fixed || !resizable {
+        (false, 0usize)
+    } else {
+        if new_len > max_byte_len {
+            return Err(JsError::range_err("invalid array buffer length"));
+        }
+        (true, max_byte_len)
+    };
+    let bytes: Vec<u8> = match cx.heap.get(o) {
+        Some(ObjectData::ArrayBuffer { data, .. }) => {
+            let mut b = data.bytes.clone();
+            b.resize(new_len, 0);
+            b
+        }
+        _ => return Err(JsError::type_err("not an ArrayBuffer")),
+    };
+    detach(cx, o)?;
+    let nb = cx.heap.alloc(ObjectData::ArrayBuffer {
+        shape: Shape::new(ObjKind::ArrayBuffer, Atom::from("ArrayBuffer")),
+        proto: Some(cx.realm().array_buffer_proto),
+        props: PropMap::new(),
+        data: BufferData { bytes, detached: false, resizable: keep_resizable, max_byte_len: keep_max },
+    });
+    Ok(JSValue::Object(nb))
+}
+
+fn ab_transfer_m(cx: &mut Context, this: JSValue, args: &[JSValue], f: JSObject) -> JsResult<JSValue> {
+    ab_transfer(cx, this, args, false)
+}
+
+fn ab_transfer_to_fixed_m(cx: &mut Context, this: JSValue, args: &[JSValue], f: JSObject) -> JsResult<JSValue> {
+    ab_transfer(cx, this, args, true)
 }
 
 fn ab_is_view(cx: &mut Context, _this: JSValue, args: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
@@ -446,17 +692,12 @@ fn ta_ctor(cx: &mut Context, _this_new: JSObject, args: &[JSValue], f: JSObject)
     };
     let a0 = arg(args, 0);
 
-    // form 3 — (buffer, byteOffset?, length?)
+    // form 3 — (buffer, byteOffset?, length?): argument coercions run first
+    // (their `valueOf`s may resize/detach the buffer), then the buffer is
+    // snapshotted and the window validated against it.
     if let Some(b) = a0.as_object() {
         let is_ab = matches!(cx.heap.get(b), Some(ObjectData::ArrayBuffer { .. }));
         if is_ab {
-            let (bytes, detached) = match cx.heap.get(b) {
-                Some(ObjectData::ArrayBuffer { data, .. }) => (data.bytes.len(), data.detached),
-                _ => (0, true),
-            };
-            if detached {
-                return Err(JsError::type_err("detached ArrayBuffer"));
-            }
             let es = elem.size();
             let off = if arg(args, 1).is_undefined() {
                 0
@@ -467,27 +708,42 @@ fn ta_ctor(cx: &mut Context, _this_new: JSObject, args: &[JSValue], f: JSObject)
                 }
                 t as usize
             };
+            let want_len = if !arg(args, 2).is_undefined() {
+                let t = crate::number::to_integer(cx.to_number(arg(args, 2))?);
+                if t < 0.0 {
+                    return Err(JsError::range_err("length must be non-negative"));
+                }
+                Some(t as usize)
+            } else {
+                None
+            };
+            let (bytes, detached, resizable) = match cx.heap.get(b) {
+                Some(ObjectData::ArrayBuffer { data, .. }) => {
+                    (data.bytes.len(), data.detached, data.resizable)
+                }
+                _ => (0, true, false),
+            };
+            if detached {
+                return Err(JsError::type_err("detached ArrayBuffer"));
+            }
             if off > bytes {
                 return Err(JsError::range_err("byteOffset out of range"));
             }
             if off % es != 0 {
                 return Err(JsError::range_err(format!("byteOffset must be a multiple of {es}")));
             }
-            let max = (bytes - off) / es;
-            let length = if arg(args, 2).is_undefined() {
-                max
-            } else {
-                let t = crate::number::to_integer(cx.to_number(arg(args, 2))?);
-                if t < 0.0 {
-                    return Err(JsError::range_err("length must be non-negative"));
+            // no explicit length over a resizable buffer ⇒ length-tracking view
+            let auto = resizable && want_len.is_none();
+            let length = match want_len {
+                Some(l) => {
+                    if off + l * es > bytes {
+                        return Err(JsError::range_err("length out of range"));
+                    }
+                    l
                 }
-                let l = t as usize;
-                if l > max {
-                    return Err(JsError::range_err("length out of range"));
-                }
-                l
+                None => (bytes - off) / es,
             };
-            return Ok(new_ta_view(cx, proto, elem, b, off, length));
+            return Ok(new_ta_view(cx, proto, elem, b, off, length, auto));
         }
         // form 2 — iterable / array-like source
         let vals = read_source(cx, a0.clone())?;
@@ -538,6 +794,31 @@ fn g_byte_length(cx: &mut Context, this: JSValue, _args: &[JSValue], _f: JSObjec
     let (buffer, _, len, elem) = ta_view(cx, &this)?;
     Ok(num(if buffer_detached(cx, buffer) { 0 } else { len * elem.size() } as f64))
 }
+
+/// `ArrayBuffer.prototype.resizable`.
+fn ab_resizable(cx: &mut Context, this: JSValue, _args: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
+    match this {
+        JSValue::Object(o) => match cx.heap.get(o) {
+            Some(ObjectData::ArrayBuffer { data, .. }) => Ok(bool_v(data.resizable)),
+            _ => Err(JsError::type_err("ArrayBuffer.prototype.resizable called on an incompatible object")),
+        },
+        _ => Err(JsError::type_err("not an object")),
+    }
+}
+
+/// `ArrayBuffer.prototype.maxByteLength`: the ceiling when resizable, the
+/// current byte length otherwise (quickjs-ng parity).
+fn ab_max_byte_length(cx: &mut Context, this: JSValue, _args: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
+    match this {
+        JSValue::Object(o) => match cx.heap.get(o) {
+            Some(ObjectData::ArrayBuffer { data, .. }) => {
+                Ok(num(if data.resizable { data.max_byte_len } else { data.bytes.len() } as f64))
+            }
+            _ => Err(JsError::type_err("ArrayBuffer.prototype.maxByteLength called on an incompatible object")),
+        },
+        _ => Err(JsError::type_err("not an object")),
+    }
+}
 fn g_bytes_per_element(cx: &mut Context, this: JSValue, _args: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
     Ok(num(ta_view(cx, &this)?.3.size() as f64))
 }
@@ -546,38 +827,65 @@ fn g_bytes_per_element(cx: &mut Context, this: JSValue, _args: &[JSValue], _f: J
 
 fn ta_fill(cx: &mut Context, this: JSValue, args: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
     let o = this.as_object().unwrap();
-    let len = ta_len(cx, &this)?;
+    let v0 = ta_raw_view(cx, &this)?;
+    if view_oob(cx, &v0) {
+        return Err(JsError::type_err("ArrayBuffer is detached or resized"));
+    }
+    let len = cur_view_len(cx, &v0);
+    // value coerces first, then the indices; any of these may run evil
+    // `valueOf`s, so the range is clamped to the live length at the end.
+    let n = cx.to_number(arg(args, 0))?;
     let start = rel_index(cx, arg(args, 1), len, 0)?;
     let end = rel_index(cx, arg(args, 2), len, len as i64)?;
-    let v = arg(args, 0);
-    let n = cx.to_number(v)?;
-    for i in start..end {
+    let live = cur_view_len(cx, &ta_raw_view(cx, &this)?);
+    let final_ = end.min(live);
+    for i in start.min(final_)..final_ {
         store_elem_num(cx, o, i, n);
     }
     Ok(this)
 }
 
 fn ta_copy_within(cx: &mut Context, this: JSValue, args: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
-    let (bytes, off, len, elem) = ta_bytes(cx, &this)?;
-    let es = elem.size();
+    let v = ta_raw_view(cx, &this)?;
+    if view_oob(cx, &v) {
+        return Err(JsError::type_err("ArrayBuffer is detached or resized"));
+    }
+    let es = v.elem.size();
+    let len = cur_view_len(cx, &v);
     let target = rel_index(cx, arg(args, 0), len, 0)?;
     let start = rel_index(cx, arg(args, 1), len, 0)?;
     let end = rel_index(cx, arg(args, 2), len, len as i64)?;
-    let count = end.saturating_sub(start);
-    let count = count.min(len - target);
+    // the coercions above may have resized or detached the buffer: snapshot
+    // the live window bytes only now and clamp against the live length.
+    let v = ta_raw_view(cx, &this)?;
+    if view_oob(cx, &v) {
+        return Err(JsError::type_err("ArrayBuffer is detached or resized"));
+    }
+    let live = cur_view_len(cx, &v);
+    let target = target.min(live);
+    let start = start.min(live);
+    let end = end.min(live);
+    let count = end.saturating_sub(start).min(live - target);
     if count == 0 {
         return Ok(this);
     }
-    // memmove semantics, overlap-safe both directions: assemble the new window
-    // from the original snapshot, then write it back once.
-    let mut fresh = bytes.clone();
-    let d = target * es;
-    let s = start * es;
-    fresh[d..d + count * es].copy_from_slice(&bytes[s..s + count * es]);
-    let buffer = ta_view(cx, &this)?.0;
-    if let Some(ObjectData::ArrayBuffer { data, .. }) = cx.heap.get_mut(buffer) {
-        let window = off + len * es;
-        data.bytes[off..window].copy_from_slice(&fresh);
+    let off = v.byte_offset;
+    let mut bytes = match cx.heap.get(v.buffer) {
+        Some(ObjectData::ArrayBuffer { data, .. }) if !data.detached => {
+            let wend = off + live * es;
+            if wend > data.bytes.len() {
+                return Ok(this);
+            }
+            data.bytes[off..wend].to_vec()
+        }
+        _ => return Ok(this),
+    };
+    // memmove semantics, overlap-safe both directions.
+    bytes.copy_within(start * es..start * es + count * es, target * es);
+    if let Some(ObjectData::ArrayBuffer { data, .. }) = cx.heap.get_mut(v.buffer) {
+        if off + bytes.len() <= data.bytes.len() {
+            data.bytes[off..off + bytes.len()].copy_from_slice(&bytes);
+        }
     }
     Ok(this)
 }
@@ -689,7 +997,89 @@ fn ta_subarray(cx: &mut Context, this: JSValue, args: &[JSValue], _f: JSObject) 
     let end = rel_index(cx, arg(args, 1), len, len as i64)?;
     let count = end.saturating_sub(start);
     let proto = recv_proto(cx, &this);
-    Ok(new_ta_view(cx, proto, elem, buffer, off + start * es, count))
+    // a length-tracking source with no explicit `end` yields a length-tracking
+    // result; the window is not revalidated here (the constructor validates).
+    let auto = ta_raw_view(cx, &this)?.auto && arg(args, 1).is_undefined();
+    Ok(new_ta_view(cx, proto, elem, buffer, off + start * es, count, auto))
+}
+
+/// `%TypedArray%.prototype.at(index)`: the length is captured before `index`
+/// is coerced; the value comes from the *live* window, so an evil `valueOf`
+/// that grows the buffer makes the index readable again.
+fn ta_at(cx: &mut Context, this: JSValue, args: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
+    let o = this.as_object().unwrap();
+    let v = ta_raw_view(cx, &this)?;
+    if view_oob(cx, &v) {
+        return Err(JsError::type_err("ArrayBuffer is detached or resized"));
+    }
+    let len = cur_view_len(cx, &v) as i64;
+    let mut idx = crate::number::to_integer(cx.to_number(arg(args, 0))?) as i64;
+    if idx < 0 {
+        idx += len;
+    }
+    let live = cur_view_len(cx, &ta_raw_view(cx, &this)?) as i64;
+    if idx < 0 || idx >= len || idx >= live {
+        return Ok(JSValue::Undefined);
+    }
+    cx.ta_get(o, idx as u32)
+}
+
+/// `%TypedArray%.prototype.with(index, value)`: `index` is resolved against
+/// the length captured up front, `value` coercion (evil `valueOf`) may resize
+/// or detach the buffer, so the index is re-validated afterwards; the result
+/// keeps the original length and copies only what still exists.
+fn ta_with(cx: &mut Context, this: JSValue, args: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
+    let o = this.as_object().unwrap();
+    let v = ta_raw_view(cx, &this)?;
+    if view_oob(cx, &v) {
+        return Err(JsError::type_err("ArrayBuffer is detached or resized"));
+    }
+    let len = cur_view_len(cx, &v);
+    let es = v.elem.size();
+    let mut idx = crate::number::to_integer(cx.to_number(arg(args, 0))?) as i64;
+    if idx < 0 {
+        idx += len as i64;
+    }
+    let val = cx.to_number(arg(args, 1))?;
+    // re-validate after user code
+    let v2 = ta_raw_view(cx, &this)?;
+    if view_oob(cx, &v2) {
+        return Err(JsError::type_err("ArrayBuffer is detached or resized"));
+    }
+    let newlen = cur_view_len(cx, &v2);
+    if idx < 0 || idx >= newlen as i64 {
+        return Err(JsError::range_err("invalid typed array index"));
+    }
+    let idx = idx as usize;
+    let proto = recv_proto(cx, &this);
+    let out = new_ta(cx, proto, v.elem, len);
+    // copy min(len, live) elements from the source window; anything the
+    // buffer no longer holds stays zero in the result.
+    let copy_len = len.min(newlen);
+    let chunk: Vec<u8> = if copy_len > 0 {
+        match cx.heap.get(v2.buffer) {
+            Some(ObjectData::ArrayBuffer { data, .. }) if !data.detached => {
+                let s = v2.byte_offset;
+                let e = s + copy_len * es;
+                if e <= data.bytes.len() {
+                    data.bytes[s..e].to_vec()
+                } else {
+                    Vec::new()
+                }
+            }
+            _ => Vec::new(),
+        }
+    } else {
+        Vec::new()
+    };
+    if !chunk.is_empty() {
+        let obuf = ta_raw_view(cx, &out)?.buffer;
+        if let Some(ObjectData::ArrayBuffer { data, .. }) = cx.heap.get_mut(obuf) {
+            data.bytes[..chunk.len()].copy_from_slice(&chunk);
+        }
+    }
+    store_elem_num(cx, out.as_object().unwrap(), idx, val);
+    Ok(out)
 }
 
 fn callback_arg(cx: &mut Context, args: &[JSValue]) -> JsResult<JSValue> {
@@ -841,10 +1231,17 @@ fn ta_find_index(cx: &mut Context, this: JSValue, args: &[JSValue], _f: JSObject
 
 fn ta_includes(cx: &mut Context, this: JSValue, args: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
     let o = this.as_object().unwrap();
-    let len = ta_len(cx, &this)?;
+    let v0 = ta_raw_view(cx, &this)?;
+    if view_oob(cx, &v0) {
+        return Err(JsError::type_err("ArrayBuffer is detached or resized"));
+    }
+    let len = cur_view_len(cx, &v0);
     let start = rel_index(cx, arg(args, 1), len, 0)?;
     let search = arg(args, 0);
-    for i in start..len {
+    // coercion may have shrunk or detached the buffer: no throw, the scan
+    // just continues inside the live window
+    let live = cur_view_len(cx, &ta_raw_view(cx, &this)?);
+    for i in start.min(live)..live {
         if cx.ta_get(o, i as u32)?.same_value_zero(&search) {
             return Ok(bool_v(true));
         }
@@ -854,10 +1251,15 @@ fn ta_includes(cx: &mut Context, this: JSValue, args: &[JSValue], _f: JSObject) 
 
 fn ta_index_of(cx: &mut Context, this: JSValue, args: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
     let o = this.as_object().unwrap();
-    let len = ta_len(cx, &this)?;
+    let v0 = ta_raw_view(cx, &this)?;
+    if view_oob(cx, &v0) {
+        return Err(JsError::type_err("ArrayBuffer is detached or resized"));
+    }
+    let len = cur_view_len(cx, &v0);
     let start = rel_index(cx, arg(args, 1), len, 0)?;
     let search = arg(args, 0);
-    for i in start..len {
+    let live = cur_view_len(cx, &ta_raw_view(cx, &this)?);
+    for i in start.min(live)..live {
         let v = cx.ta_get(o, i as u32)?;
         if v.same_value_zero(&search) {
             return Ok(num(i as f64));
@@ -866,9 +1268,18 @@ fn ta_index_of(cx: &mut Context, this: JSValue, args: &[JSValue], _f: JSObject) 
     Ok(num(-1.0))
 }
 
+/// `%TypedArray%.prototype.lastIndexOf`: the length is captured *before*
+/// `fromIndex` is coerced (and a negative `fromIndex` resolves against that
+/// captured length), so an evil `valueOf` that shrinks a resizable buffer
+/// leaves the scan start where it was — the vanished indices simply cannot
+/// match and the scan continues in the still-valid range.
 fn ta_last_index_of(cx: &mut Context, this: JSValue, args: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
     let o = this.as_object().unwrap();
-    let len = ta_len(cx, &this)?;
+    let v0 = ta_raw_view(cx, &this)?;
+    if view_oob(cx, &v0) {
+        return Err(JsError::type_err("ArrayBuffer is detached or resized"));
+    }
+    let len = cur_view_len(cx, &v0);
     if len == 0 {
         return Ok(num(-1.0));
     }
@@ -877,15 +1288,19 @@ fn ta_last_index_of(cx: &mut Context, this: JSValue, args: &[JSValue], _f: JSObj
         if v.is_undefined() {
             len
         } else {
-            let t = crate::number::to_integer(cx.to_number(v)?);
-            if t < 0.0 {
-                return Ok(num(-1.0));
+            let mut t = crate::number::to_integer(cx.to_number(v)?) as i64;
+            if t < 0 {
+                t += len as i64;
+                if t < 0 {
+                    return Ok(num(-1.0));
+                }
             }
             (t as usize).min(len - 1) + 1
         }
     };
     let search = arg(args, 0);
-    let mut i = from;
+    let live = cur_view_len(cx, &ta_raw_view(cx, &this)?);
+    let mut i = from.min(live);
     while i > 0 {
         i -= 1;
         let v = cx.ta_get(o, i as u32)?;
@@ -951,7 +1366,7 @@ fn iter_next(cx: &mut Context, this: JSValue, _args: &[JSValue], f: JSObject) ->
         _ => "values",
     };
     let (buffer, len) = match cx.heap.get(ta) {
-        Some(ObjectData::TypedArray { view, .. }) => (view.buffer, view.length),
+        Some(ObjectData::TypedArray { view, .. }) => (view.buffer, cur_view_len(cx, view)),
         _ => (ta, 0),
     };
     if buffer_detached(cx, buffer) || idx >= len {
@@ -1028,31 +1443,51 @@ fn dv_view(cx: &Context, this: &JSValue) -> JsResult<View> {
 
 fn dv_ctor(cx: &mut Context, this_new: JSObject, args: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
     let b = arg(args, 0).as_object().ok_or_else(|| JsError::type_err("First argument to DataView constructor must be an ArrayBuffer"))?;
-    let (bytes, detached) = match cx.heap.get(b) {
-        Some(ObjectData::ArrayBuffer { data, .. }) => (data.bytes.len(), data.detached),
-        _ => return Err(JsError::type_err("First argument to DataView constructor must be an ArrayBuffer")),
-    };
-    if detached {
-        return Err(JsError::type_err("detached ArrayBuffer"));
+    if !matches!(cx.heap.get(b), Some(ObjectData::ArrayBuffer { .. })) {
+        return Err(JsError::type_err("First argument to DataView constructor must be an ArrayBuffer"));
     }
+    // argument coercions first: their `valueOf`s may resize or detach the
+    // buffer, which is only snapshotted once they are done.
     let off = if arg(args, 1).is_undefined() {
         0
     } else {
         let t = crate::number::to_integer(cx.to_number(arg(args, 1))?);
-        if t < 0.0 || t > bytes as f64 {
+        if t < 0.0 {
             return Err(JsError::range_err("byteOffset out of range"));
         }
         t as usize
     };
-    let max = bytes - off;
-    let length = if arg(args, 2).is_undefined() {
-        max
+    let want_len = if arg(args, 2).is_undefined() {
+        None
     } else {
         let t = crate::number::to_integer(cx.to_number(arg(args, 2))?);
-        if t < 0.0 || t > max as f64 {
+        if t < 0.0 {
             return Err(JsError::range_err("length out of range"));
         }
-        t as usize
+        Some(t as usize)
+    };
+    let (bytes, detached, resizable) = match cx.heap.get(b) {
+        Some(ObjectData::ArrayBuffer { data, .. }) => {
+            (data.bytes.len(), data.detached, data.resizable)
+        }
+        _ => (0, true, false),
+    };
+    if detached {
+        return Err(JsError::type_err("detached ArrayBuffer"));
+    }
+    if off > bytes {
+        return Err(JsError::range_err("byteOffset out of range"));
+    }
+    // no explicit byteLength over a resizable buffer ⇒ byte-length-tracking
+    let auto = resizable && want_len.is_none();
+    let length = match want_len {
+        Some(l) => {
+            if off + l > bytes {
+                return Err(JsError::range_err("length out of range"));
+            }
+            l
+        }
+        None => bytes - off,
     };
     let props = match cx.heap.get_mut(this_new) {
         Some(ObjectData::Ordinary { props, .. }) => std::mem::take(props),
@@ -1064,7 +1499,7 @@ fn dv_ctor(cx: &mut Context, this_new: JSObject, args: &[JSValue], _f: JSObject)
             shape: Shape::new(ObjKind::DataView, Atom::from("DataView")),
             proto: Some(dv_proto),
             props,
-            view: View { buffer: b, byte_offset: off, length, elem: ElementType::Uint8 },
+            view: View { buffer: b, byte_offset: off, length, declared: length, elem: ElementType::Uint8, auto },
         };
     }
     register_view(cx, b, this_new);
@@ -1078,7 +1513,11 @@ fn dv_byte_offset(cx: &mut Context, this: JSValue, _args: &[JSValue], _f: JSObje
     Ok(num(dv_view(cx, &this)?.byte_offset as f64))
 }
 fn dv_byte_length(cx: &mut Context, this: JSValue, _args: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
-    Ok(num(dv_view(cx, &this)?.length as f64))
+    let v = dv_view(cx, &this)?;
+    if view_oob(cx, &v) {
+        return Err(JsError::type_err("ArrayBuffer is detached or resized"));
+    }
+    Ok(num(cur_view_len(cx, &v) as f64))
 }
 
 /// Bounds-checked absolute offset of a view-relative `byteOffset` needing `need` bytes.
@@ -1089,7 +1528,8 @@ fn dv_offset(cx: &mut Context, this: &JSValue, byte_offset: JSValue, need: usize
         return Err(JsError::range_err("Invalid DataView byte offset"));
     }
     let off = crate::number::to_integer(n) as usize;
-    if off + need > view.length {
+    // live byte length: tracking views follow the buffer after a resize
+    if off + need > cur_view_len(cx, &view) {
         return Err(JsError::range_err("Out of bounds access"));
     }
     Ok(view.byte_offset + off)
@@ -1191,6 +1631,12 @@ pub fn install(cx: &mut Context, realm: &mut Realm) {
     let ttk = tt_key(cx);
     cx.define_value(ab_proto, ttk, JSValue::from("ArrayBuffer"), PropFlags { writable: false, enumerable: false, configurable: true });
     def_getter(cx, ab_proto, "byteLength", ab_byte_length_wrap, None);
+    def_getter(cx, ab_proto, "resizable", ab_resizable, None);
+    def_getter(cx, ab_proto, "maxByteLength", ab_max_byte_length, None);
+    def_getter(cx, ab_proto, "detached", ab_detached, None);
+    def_method(cx, ab_proto, "resize", 1, ab_resize);
+    def_method(cx, ab_proto, "transfer", 0, ab_transfer_m);
+    def_method(cx, ab_proto, "transferToFixedLength", 0, ab_transfer_to_fixed_m);
     def_method(cx, ab_proto, "slice", 2, ab_slice);
     let isview_fn = cx.new_native_fn("isView", 1, ab_is_view, JSValue::Undefined);
     hidden(cx, ab_ctor_o, "isView", isview_fn);
@@ -1203,7 +1649,7 @@ pub fn install(cx: &mut Context, realm: &mut Realm) {
     def_getter(cx, ta_proto, "length", g_length, None);
     def_getter(cx, ta_proto, "byteLength", g_byte_length, None);
     def_getter(cx, ta_proto, "BYTES_PER_ELEMENT", g_bytes_per_element, None);
-    let methods: [(&str, usize, NativeFn); 25] = [
+    let methods: [(&str, usize, NativeFn); 27] = [
         ("fill", 1, ta_fill),
         ("copyWithin", 2, ta_copy_within),
         ("set", 1, ta_set),
@@ -1211,6 +1657,8 @@ pub fn install(cx: &mut Context, realm: &mut Realm) {
         ("sort", 1, ta_sort),
         ("slice", 2, ta_slice),
         ("subarray", 2, ta_subarray),
+        ("at", 1, ta_at),
+        ("with", 2, ta_with),
         ("map", 1, ta_map),
         ("filter", 1, ta_filter),
         ("every", 1, ta_every),

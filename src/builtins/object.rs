@@ -686,8 +686,20 @@ fn create(cx: &mut Context, _this: JSValue, args: &[JSValue], _f: JSObject) -> J
     Ok(o)
 }
 
+/// TypedArrays and DataViews reject extensibility changes outright (their
+/// shape — index space + length — changes as the backing buffer resizes).
+fn check_ta_extensible(cx: &Context, o: JSObject) -> JsResult<()> {
+    match cx.heap.get(o) {
+        Some(ObjectData::TypedArray { .. }) | Some(ObjectData::DataView { .. }) => {
+            Err(JsError::type_err("cannot prevent extensions on a typed array"))
+        }
+        _ => Ok(()),
+    }
+}
+
 fn freeze(cx: &mut Context, _this: JSValue, args: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
     let o = arg_obj(cx, arg(args, 0))?;
+    check_ta_extensible(cx, o)?;
     let props = own_props(cx, o);
     for (k, p) in props {
         let e = p.flags().enumerable;
@@ -706,6 +718,7 @@ fn freeze(cx: &mut Context, _this: JSValue, args: &[JSValue], _f: JSObject) -> J
 
 fn seal(cx: &mut Context, _this: JSValue, args: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
     let o = arg_obj(cx, arg(args, 0))?;
+    check_ta_extensible(cx, o)?;
     let props = own_props(cx, o);
     for (k, p) in props {
         let f = p.flags();
@@ -720,6 +733,7 @@ fn seal(cx: &mut Context, _this: JSValue, args: &[JSValue], _f: JSObject) -> JsR
 
 fn prevent_extensions(cx: &mut Context, _this: JSValue, args: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
     let o = arg_obj(cx, arg(args, 0))?;
+    check_ta_extensible(cx, o)?;
     seal_shape(cx, o, false);
     Ok(JSValue::Object(o))
 }

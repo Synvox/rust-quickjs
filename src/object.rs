@@ -293,21 +293,37 @@ pub struct ArrayData {
     pub length: u32,
 }
 
-/// ArrayBuffer payload.
+/// ArrayBuffer payload. `resizable` buffers keep a `max_byte_len` ceiling and
+/// may shrink/grow via `ArrayBuffer.prototype.resize`; fixed buffers report
+/// `resizable == false` with `max_byte_len == 0`.
 #[derive(Clone, Debug)]
 pub struct BufferData {
     pub bytes: Vec<u8>,
     pub detached: bool,
+    pub resizable: bool,
+    /// `0` when the buffer is fixed-length.
+    pub max_byte_len: usize,
 }
 
 /// TypedArray view.
+///
+/// `length` is the *effective* length — what the spine answers for `length`
+/// and what every bounds check uses — and is mutated in place whenever the
+/// buffer resizes or detaches (`resize`/`detach` walk the hidden `$views`
+/// registry). `declared` keeps the spec [[Length]] so a fixed-length view
+/// recovers its length when a shrunken buffer grows back. `auto` marks a
+/// length-tracking view created over a resizable buffer without an explicit
+/// length: its effective length always follows the buffer.
 #[derive(Clone, Debug)]
 pub struct View {
     pub buffer: JSObject,
     pub byte_offset: usize,
-    /// element length
+    /// live element count (`DataView`: live byte length)
     pub length: usize,
+    /// declared length, unchanged by resize/detach
+    pub declared: usize,
     pub elem: ElementType,
+    pub auto: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
