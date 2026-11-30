@@ -856,6 +856,348 @@ impl Context {
     // ——— call / construct ———
 
     #[inline]
+    /// get with explicit receiver (Reflect.get).
+    pub fn get_with_receiver(&mut self, target: JSValue, key: JSValue, receiver: JSValue) -> JsResult<JSValue> {
+        let o = self.to_object(target)?;
+        let k = self.to_property_key(key)?;
+        match self.get_own_prop_with(o, &k) {
+            Some(Prop::Accessor { get, .. }) => {
+                if get.is_undefined() {
+                    Ok(JSValue::Undefined)
+                } else {
+                    self.call(get.clone(), receiver, &[])
+                }
+            }
+            Some(Prop::Data { value, .. }) => Ok(value.clone()),
+            None => {
+                let proto = self.heap.proto_of(o).flatten();
+                match proto {
+                    Some(p) => self.get_with_receiver(JSValue::Object(p), JSValue::Str(match &k {
+                        PropKey::Atom(a) => a.0.clone(),
+                        PropKey::Index(i) => std::rc::Rc::from(crate::number::to_js_string(*i as f64).as_str()),
+                        PropKey::Symbol(_) => return Ok(JSValue::Undefined),
+                    }), receiver),
+                    None => Ok(JSValue::Undefined),
+                }
+            }
+        }
+    }
+
+    /// set with explicit receiver (Reflect.set): returns success bool.
+    pub fn set_with_receiver(&mut self, target: JSValue, key: JSValue, value: JSValue, receiver: JSValue, has_receiver: bool) -> JsResult<bool> {
+        let o = self.to_object(target)?;
+        let k = self.to_property_key(key.clone())?;
+        match self.get_own_prop_with(o, &k) {
+            Some(Prop::Accessor { set, .. }) => {
+                if set.is_undefined() {
+                    return Ok(false);
+                }
+                if !has_receiver {
+                    return Ok(false);
+                }
+                self.call(set.clone(), receiver.clone(), &[value])?;
+                Ok(true)
+            }
+            Some(Prop::Data { flags, .. }) => {
+                if !flags.writable || !has_receiver {
+                    return Ok(false);
+                }
+                // spec: look up receiver's own property for final writable check
+                let ro = match receiver.as_object() {
+                    Some(ro) => ro,
+                    None => return Ok(false),
+                };
+                if ro != o {
+                    match self.heap.own_prop(ro, &k) {
+                        Some(Prop::Accessor { .. }) => return Ok(false),
+                        Some(Prop::Data { flags: f2, .. }) => {
+                            if !f2.writable {
+                                return Ok(false);
+                            }
+                            let _ = f2;
+                        }
+                        None => {
+                            // ordinary create on receiver
+                            if !self.is_extensible(ro) {
+                                return Ok(false);
+                            }
+                            self.define_value(ro, k, value, PropFlags::DEFAULT);
+                            return Ok(true);
+                        }
+                    }
+                }
+                self.set_obj_data(o, &k, value)
+            }
+            None => {
+                if !has_receiver {
+                    return Ok(false);
+                }
+                let ro = match receiver.as_object() {
+                    Some(ro) => ro,
+                    None => return Ok(false),
+                };
+                if !self.is_extensible(ro) {
+                    return Ok(false);
+                }
+                self.define_value(ro, k, value, PropFlags::DEFAULT);
+                Ok(true)
+            }
+        }
+    }
+
+    /// All own keys (enumerable or not) as JSValues, spec order.
+    pub fn own_keys_full(&mut self, o: JSObject) -> JSValue {
+        let mut out: Vec<JSValue> = Vec::new();
+        match self.heap.get(o) {
+            Some(ObjectData::Array { data, props, .. }) => {
+                for i in 0..data.length as usize {
+                    out.push(JSValue::from(std::rc::Rc::<str>::from(i.to_string().as_str())));
+                }
+                let mut strs: Vec<JSValue> = Vec::new();
+                let mut idx_keys: Vec<u32> = Vec::new();
+                let mut syms: Vec<JSValue> = Vec::new();
+                for (k, _p) in props.iter() {
+                    match k {
+                        PropKey::Atom(a) => strs.push(JSValue::Str(a.0.clone())),
+                        PropKey::Index(i) => idx_keys.push(i),
+                        PropKey::Symbol(s) => syms.push(JSValue::Object(s)),
+                    }
+                }
+                idx_keys.sort_unstable();
+                for i in idx_keys {
+                    out.push(JSValue::from(std::rc::Rc::<str>::from(i.to_string().as_str())));
+                }
+                out.extend(strs);
+                out.extend(syms);
+            }
+            _ => {
+                let (mut e, mut n) = self.own_keys_partition(o);
+                // own keys order: indices asc then strings then symbols —
+                // partition already groups enums/non-enums, merge by kind
+                let mut strs: Vec<JSValue> = Vec::new();
+                let mut idxs: Vec<(u32, JSValue)> = Vec::new();
+                let mut syms: Vec<JSValue> = Vec::new();
+                for v in e.drain(..).chain(n.drain(..)) {
+                    match &v {
+                        JSValue::Str(s) => {
+                            if let Some(i) = crate::number::canonical_numeric_index(s) {
+                                idxs.push((i, v));
+                            } else {
+                                strs.push(v);
+                            }
+                        }
+                        JSValue::Object(s) => syms.push(v.clone()),
+                        _ => strs.push(v),
+                    }
+                }
+                idxs.sort_by_key(|(i, _)| *i);
+                let mut seen_idx: Vec<u32> = Vec::new();
+                for (i, v) in idxs {
+                    if !seen_idx.contains(&i) {
+                        seen_idx.push(i);
+                        out.push(v);
+                    }
+                }
+                let mut seen_s: Vec<String> = Vec::new();
+                for v in strs {
+                    let key = match &v {
+                        JSValue::Str(s) => s.as_ref().to_string(),
+                        _ => continue,
+                    };
+                    if !seen_s.contains(&key) {
+                        seen_s.push(key);
+                        out.push(v);
+                    }
+                }
+                out.extend(syms);
+            }
+        }
+        self.new_array_of(out)
+    }
+
+    /// descriptor object or undefined (as JSValue).
+    pub fn get_own_descriptor(&mut self, o: JSObject, key: JSValue) -> JsResult<JSValue> {
+        let k = self.to_property_key(key)?;
+        // snapshot the slot before mutating (heap borrow ends here)
+        let snap: Option<(bool, JSValue, JSValue, JSValue, bool, bool, bool)> = match self.heap.own_prop(o, &k) {
+            Some(Prop::Data { value, flags }) => Some((true, value.clone(), JSValue::Undefined, JSValue::Undefined, flags.writable, flags.enumerable, flags.configurable)),
+            Some(Prop::Accessor { get, set, flags }) => Some((false, JSValue::Undefined, get.clone(), set.clone(), false, flags.enumerable, flags.configurable)),
+            None => None,
+        };
+        let (is_data, value, get, set, writable, enumerable, configurable) = match snap {
+            Some(t) => t,
+            None => return Ok(JSValue::Undefined),
+        };
+        let d = self.new_plain().as_object().unwrap();
+        if is_data {
+            self.define_value(d, PropKey::from_atom(Atom::from("value")), value, PropFlags::DEFAULT);
+            self.define_value(d, PropKey::from_atom(Atom::from("writable")), JSValue::Bool(writable), PropFlags::DEFAULT);
+        } else {
+            self.define_value(d, PropKey::from_atom(Atom::from("get")), get, PropFlags::DEFAULT);
+            self.define_value(d, PropKey::from_atom(Atom::from("set")), set, PropFlags::DEFAULT);
+        }
+        self.define_value(d, PropKey::from_atom(Atom::from("enumerable")), JSValue::Bool(enumerable), PropFlags::DEFAULT);
+        self.define_value(d, PropKey::from_atom(Atom::from("configurable")), JSValue::Bool(configurable), PropFlags::DEFAULT);
+        Ok(JSValue::Object(d))
+    }
+
+    /// `Object.defineProperty` semantics from a descriptor object.
+    pub fn define_property_js(&mut self, o: JSObject, key: JSValue, desc: JSValue) -> JsResult<()> {
+        let k = self.to_property_key(key)?;
+        let dobj = self.to_object(desc)?;
+        // read every descriptor attr eagerly (no closure borrowing self)
+        let d_get = self.get(JSValue::Object(dobj), JSValue::from("get"))?;
+        let d_set = self.get(JSValue::Object(dobj), JSValue::from("set"))?;
+        let d_value = self.get(JSValue::Object(dobj), JSValue::from("value"))?;
+        let d_wri = self.get(JSValue::Object(dobj), JSValue::from("writable"))?;
+        let d_enu = self.get(JSValue::Object(dobj), JSValue::from("enumerable"))?;
+        let d_cnf = self.get(JSValue::Object(dobj), JSValue::from("configurable"))?;
+        let has_get = !d_get.is_undefined();
+        let has_set = !d_set.is_undefined();
+        let has_val = !d_value.is_undefined() || matches!(self.heap.own_prop(dobj, &PropKey::from_atom(Atom::from("value"))), Some(_));
+        let has_wri = !d_wri.is_undefined();
+        let enu = if d_enu.is_undefined() { None } else { Some(Context::to_boolean(d_enu)) };
+        let cnf = if d_cnf.is_undefined() { None } else { Some(Context::to_boolean(d_cnf)) };
+        let wri = if d_wri.is_undefined() { None } else { Some(Context::to_boolean(d_wri)) };
+        let prev_flags = self.heap.own_prop(o, &k).map(|p| p.flags());
+        let enu = enu.or(prev_flags.map(|f| f.enumerable)).unwrap_or(false);
+        let cnf = cnf.or(prev_flags.map(|f| f.configurable)).unwrap_or(false);
+        if has_get || has_set {
+            if has_val || has_wri {
+                return Err(JsError::type_err("Invalid property descriptor. Cannot both specify accessors and a value or writable attribute"));
+            }
+            self.define_accessor(o, k, d_get, d_set, PropFlags { writable: false, enumerable: enu, configurable: cnf });
+        } else {
+            let writable = wri.or(prev_flags.map(|f| f.writable)).unwrap_or(false);
+            self.define_value(o, k, d_value, PropFlags { writable, enumerable: enu, configurable: cnf });
+        }
+        Ok(())
+    }
+
+    fn set_obj_data(&mut self, o: JSObject, k: &PropKey, value: JSValue) -> JsResult<bool> {
+        let new_prop = match self.heap.get_mut(o) {
+            Some(od) => match od {
+                ObjectData::Ordinary { props, .. }
+                | ObjectData::Array { props, .. }
+                | ObjectData::Function { props, .. }
+                | ObjectData::Error { props, .. }
+                | ObjectData::Wrapper { props, .. }
+                | ObjectData::Date { props, .. }
+                | ObjectData::RegExp { props, .. }
+                | ObjectData::Map { props, .. }
+                | ObjectData::Set { props, .. }
+                | ObjectData::Weak { props, .. }
+                | ObjectData::ArrayBuffer { props, .. }
+                | ObjectData::TypedArray { props, .. }
+                | ObjectData::DataView { props, .. }
+                | ObjectData::Promise { props, .. } => match props.get(k) {
+                    Some(Prop::Data { flags, .. }) => Some(Prop::data(value.clone(), *flags)),
+                    _ => None,
+                },
+                _ => None,
+            },
+            None => None,
+        };
+        match new_prop {
+            Some(p) => {
+                if let Some(od) = self.heap.get_mut(o) {
+                    match od {
+                        ObjectData::Ordinary { props, .. }
+                        | ObjectData::Array { props, .. }
+                        | ObjectData::Function { props, .. }
+                        | ObjectData::Error { props, .. }
+                        | ObjectData::Wrapper { props, .. }
+                        | ObjectData::Date { props, .. }
+                        | ObjectData::RegExp { props, .. }
+                        | ObjectData::Map { props, .. }
+                        | ObjectData::Set { props, .. }
+                        | ObjectData::Weak { props, .. }
+                        | ObjectData::ArrayBuffer { props, .. }
+                        | ObjectData::TypedArray { props, .. }
+                        | ObjectData::DataView { props, .. }
+                        | ObjectData::Promise { props, .. } => {
+                            props.set(k.clone(), p);
+                            return Ok(true);
+                        }
+                        _ => {}
+                    }
+                }
+                Ok(false)
+            }
+            None => Ok(false),
+        }
+    }
+
+    pub fn set_prototype_of(&mut self, o: JSObject, p: Option<JSObject>) -> JsResult<bool> {
+        let cur_is_non_ext = {
+            let od = match self.heap.get(o) {
+                Some(od) => od,
+                None => return Ok(false),
+            };
+            matches!(shape_of(od), Some(s) if s.sealed || s.frozen)
+        };
+        if cur_is_non_ext {
+            return Ok(false);
+        }
+        // cycle guard: walking p's chain must not reach o
+        if let Some(pp) = p {
+            let mut cur = Some(pp);
+            while let Some(c) = cur {
+                if c.idx == o.idx && c.gen == o.gen {
+                    return Ok(false);
+                }
+                cur = self.heap.proto_of(c).flatten();
+            }
+        }
+        match self.heap.get_mut(o) {
+            Some(od) => match od {
+                ObjectData::Ordinary { proto, .. }
+                | ObjectData::Array { proto, .. }
+                | ObjectData::Function { proto, .. }
+                | ObjectData::Error { proto, .. }
+                | ObjectData::Wrapper { proto, .. }
+                | ObjectData::Date { proto, .. }
+                | ObjectData::RegExp { proto, .. }
+                | ObjectData::Map { proto, .. }
+                | ObjectData::Set { proto, .. }
+                | ObjectData::Weak { proto, .. }
+                | ObjectData::ArrayBuffer { proto, .. }
+                | ObjectData::TypedArray { proto, .. }
+                | ObjectData::DataView { proto, .. }
+                | ObjectData::Promise { proto, .. } => {
+                    *proto = p;
+                    Ok(true)
+                }
+                _ => Ok(false),
+            },
+            None => Ok(false),
+        }
+    }
+
+    pub fn is_extensible(&mut self, o: JSObject) -> bool {
+        match self.heap.get(o) {
+            Some(od) => match shape_of(od) {
+                Some(s) => !(s.sealed || s.frozen),
+                None => true,
+            },
+            None => false,
+        }
+    }
+
+    pub fn prevent_extensions(&mut self, o: JSObject) -> JsResult<()> {
+        if let Some(od) = self.heap.get_mut(o) {
+            if let Some(sh) = shape_of_mut(od) {
+                sh.sealed = true;
+            }
+        }
+        Ok(())
+    }
+
+    /// own property (including symbols) raw lookup helper
+    pub fn get_own_prop_with(&self, o: JSObject, k: &PropKey) -> Option<&Prop> {
+        self.heap.own_prop(o, k)
+    }
+
     #[inline]
     pub(crate) fn cx_marker(&self, o: JSObject) -> bool {
         self.heap.own_prop(o, &PropKey::from_atom(self.realm_no_ctor_atom())).is_some()
@@ -1593,6 +1935,26 @@ pub fn own_set_any(data: &mut ObjectData, k: PropKey, p: Prop) {
         | ObjectData::DataView { props, .. }
         | ObjectData::Promise { props, .. } => props.set(k, p),
         ObjectData::SymbolObj { .. } | ObjectData::Proxy { .. } | ObjectData::Dead => {}
+    }
+}
+
+pub fn shape_of_mut(data: &mut ObjectData) -> Option<&mut Shape> {
+    match data {
+        ObjectData::Ordinary { shape, .. }
+        | ObjectData::Array { shape, .. }
+        | ObjectData::Function { shape, .. }
+        | ObjectData::Error { shape, .. }
+        | ObjectData::Wrapper { shape, .. }
+        | ObjectData::Date { shape, .. }
+        | ObjectData::RegExp { shape, .. }
+        | ObjectData::Map { shape, .. }
+        | ObjectData::Set { shape, .. }
+        | ObjectData::Weak { shape, .. }
+        | ObjectData::ArrayBuffer { shape, .. }
+        | ObjectData::TypedArray { shape, .. }
+        | ObjectData::DataView { shape, .. }
+        | ObjectData::Promise { shape, .. } => Some(shape),
+        _ => None,
     }
 }
 
