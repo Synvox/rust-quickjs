@@ -472,6 +472,18 @@ impl Context {
 
     pub fn get_obj(&mut self, o: JSObject, key: JSValue) -> JsResult<JSValue> {
         let k = self.to_property_key(key)?;
+        // Proxy: `get` trap owns reads (this=handler, receiver=proxy);
+        // absent trap → the target's own [[Get]] (exotic targets included).
+        if let Some((t, h)) = crate::builtins::proxy::parts(self, o) {
+            if let Some(f) = crate::builtins::proxy::get_trap(self, o, "get")? {
+                return self.call(
+                    JSValue::Object(f),
+                    JSValue::Object(h),
+                    &[JSValue::Object(t), crate::builtins::proxy::key_value(&k), JSValue::Object(o)],
+                );
+            }
+            return self.get_obj(t, crate::builtins::proxy::key_value(&k));
+        }
         if let Some(ObjectData::Array { data, .. }) = self.heap.get(o) {
             if let PropKey::Index(i) = &k {
                 return Ok(data.elems.get(*i as usize).cloned().unwrap_or(JSValue::Undefined));
@@ -519,6 +531,13 @@ impl Context {
             _ => return Err(JsError::type_err("Cannot use 'in' operator")),
         };
         let k = self.to_property_key(key)?;
+        if let Some((t, h)) = crate::builtins::proxy::parts(self, o) {
+            if let Some(f) = crate::builtins::proxy::get_trap(self, o, "has")? {
+                let r = self.call(JSValue::Object(f), JSValue::Object(h), &[JSValue::Object(t), crate::builtins::proxy::key_value(&k)])?;
+                return Ok(Self::to_boolean(r));
+            }
+            return self.has(JSValue::Object(t), crate::builtins::proxy::key_value(&k));
+        }
         if let Some(ObjectData::Array { data, .. }) = self.heap.get(o) {
             if let PropKey::Index(i) = &k {
                 let i = *i as usize;
@@ -540,6 +559,20 @@ impl Context {
 
     pub fn set_obj(&mut self, o: JSObject, key: JSValue, value: JSValue, strict: bool) -> JsResult<()> {
         let k = self.to_property_key(key)?;
+        if let Some((t, h)) = crate::builtins::proxy::parts(self, o) {
+            if let Some(f) = crate::builtins::proxy::get_trap(self, o, "set")? {
+                let r = self.call(
+                    JSValue::Object(f),
+                    JSValue::Object(h),
+                    &[JSValue::Object(t), crate::builtins::proxy::key_value(&k), value.clone(), JSValue::Object(o)],
+                )?;
+                if !Self::to_boolean(r) && strict {
+                    return Err(JsError::type_err("'set' on proxy: trap returned falsish for property"));
+                }
+                return Ok(());
+            }
+            return self.set_obj(t, crate::builtins::proxy::key_value(&k), value, strict);
+        }
         // TypedArray: index writes go to the backing buffer (`ta_set`
         // no-ops out-of-range and detached), `length` is read-only; other
         // keys stay ordinary expandos.
@@ -660,6 +693,17 @@ impl Context {
 
     pub fn delete(&mut self, o: JSObject, key: JSValue, strict: bool) -> JsResult<bool> {
         let k = self.to_property_key(key)?;
+        if let Some((t, h)) = crate::builtins::proxy::parts(self, o) {
+            if let Some(f) = crate::builtins::proxy::get_trap(self, o, "deleteProperty")? {
+                let r = self.call(JSValue::Object(f), JSValue::Object(h), &[JSValue::Object(t), crate::builtins::proxy::key_value(&k)])?;
+                let ok = Self::to_boolean(r);
+                if !ok && strict {
+                    return Err(JsError::type_err("'deleteProperty' on proxy: trap returned falsish for property"));
+                }
+                return Ok(ok);
+            }
+            return self.delete(t, crate::builtins::proxy::key_value(&k), strict);
+        }
         let props = match self.heap.get_mut(o) {
             Some(od) => match od {
                 ObjectData::Ordinary { props, .. }
@@ -881,6 +925,15 @@ impl Context {
     pub fn get_with_receiver(&mut self, target: JSValue, key: JSValue, receiver: JSValue) -> JsResult<JSValue> {
         let o = self.to_object(target)?;
         let k = self.to_property_key(key)?;
+        // Proxy [[Get]] always dispatches through the trap (Reflect.get on a
+        // proxy is the proxy's own [[Get]]; the explicit receiver is passed
+        // to the trap).
+        if let Some((t, h)) = crate::builtins::proxy::parts(self, o) {
+            if let Some(f) = crate::builtins::proxy::get_trap(self, o, "get")? {
+                return self.call(JSValue::Object(f), JSValue::Object(h), &[JSValue::Object(t), crate::builtins::proxy::key_value(&k), receiver]);
+            }
+            return self.get_obj(t, crate::builtins::proxy::key_value(&k));
+        }
         match self.get_own_prop_with(o, &k) {
             Some(Prop::Accessor { get, .. }) => {
                 if get.is_undefined() {
@@ -908,6 +961,14 @@ impl Context {
     pub fn set_with_receiver(&mut self, target: JSValue, key: JSValue, value: JSValue, receiver: JSValue, has_receiver: bool) -> JsResult<bool> {
         let o = self.to_object(target)?;
         let k = self.to_property_key(key.clone())?;
+        if let Some((t, h)) = crate::builtins::proxy::parts(self, o) {
+            if let Some(f) = crate::builtins::proxy::get_trap(self, o, "set")? {
+                let r = self.call(JSValue::Object(f), JSValue::Object(h), &[JSValue::Object(t), crate::builtins::proxy::key_value(&k), value.clone(), receiver.clone()])?;
+                return Ok(Self::to_boolean(r));
+            }
+            self.set_obj(t, crate::builtins::proxy::key_value(&k), value, false)?;
+            return Ok(true);
+        }
         match self.get_own_prop_with(o, &k) {
             Some(Prop::Accessor { set, .. }) => {
                 if set.is_undefined() {
@@ -967,7 +1028,16 @@ impl Context {
     }
 
     /// All own keys (enumerable or not) as JSValues, spec order.
-    pub fn own_keys_full(&mut self, o: JSObject) -> JSValue {
+    pub fn own_keys_full(&mut self, o: JSObject) -> JsResult<JSValue> {
+        // Proxy: the `ownKeys` trap result goes through CreateListFromArrayLike
+        // (strict — primitives throw); no trap → the target's keys.
+        if let Some((t, h)) = crate::builtins::proxy::parts(self, o) {
+            if let Some(f) = crate::builtins::proxy::get_trap(self, o, "ownKeys")? {
+                let list = crate::builtins::proxy::create_list_from_array_like(self, f, h, t)?;
+                return Ok(self.new_array_of(list));
+            }
+            return self.own_keys_full(t);
+        }
         let mut out: Vec<JSValue> = Vec::new();
         match self.heap.get(o) {
             Some(ObjectData::Array { data, props, .. }) => {
@@ -1033,12 +1103,25 @@ impl Context {
                 out.extend(syms);
             }
         }
-        self.new_array_of(out)
+        Ok(self.new_array_of(out))
     }
 
     /// descriptor object or undefined (as JSValue).
     pub fn get_own_descriptor(&mut self, o: JSObject, key: JSValue) -> JsResult<JSValue> {
         let k = self.to_property_key(key)?;
+        // Proxy: `getOwnPropertyDescriptor` trap result must be undefined or
+        // an object (normalized to a fresh descriptor); no trap → the
+        // target's own descriptor.
+        if let Some((t, h)) = crate::builtins::proxy::parts(self, o) {
+            if let Some(f) = crate::builtins::proxy::get_trap(self, o, "getOwnPropertyDescriptor")? {
+                let r = self.call(JSValue::Object(f), JSValue::Object(h), &[JSValue::Object(t), crate::builtins::proxy::key_value(&k)])?;
+                if r.is_undefined() {
+                    return Ok(JSValue::Undefined);
+                }
+                return crate::builtins::proxy::normalize_descriptor(self, r);
+            }
+            return self.get_own_descriptor(t, crate::builtins::proxy::key_value(&k));
+        }
         // snapshot the slot before mutating (heap borrow ends here)
         let snap: Option<(bool, JSValue, JSValue, JSValue, bool, bool, bool)> = match self.heap.own_prop(o, &k) {
             Some(Prop::Data { value, flags }) => Some((true, value.clone(), JSValue::Undefined, JSValue::Undefined, flags.writable, flags.enumerable, flags.configurable)),
@@ -1551,6 +1634,20 @@ impl Context {
     }
 
     // ——— enumeration ———
+
+    /// Own keys through the trap-aware path: on a Proxy the list comes from
+    /// the `ownKeys` trap (CreateListFromArrayLike strict) filtered by trap
+    /// descriptors when `enumerable_only`; ordinary objects keep the exact
+    /// behaviour of `own_keys`/`own_property_names`. Errors when a trap
+    /// throws (JSON.stringify / spread / Object.keys consumers surface it).
+    pub fn own_keys_trap(&mut self, o: JSObject, enumerable_only: bool) -> JsResult<Vec<JSValue>> {
+        crate::builtins::proxy::trapped_keys(self, o, enumerable_only)
+    }
+
+    /// for-in keys through the trap-aware path (see `own_keys_trap`).
+    pub fn for_in_keys_trap(&mut self, o: JSObject) -> JsResult<Vec<JSValue>> {
+        crate::builtins::proxy::for_in_keys(self, o)
+    }
 
     /// Own enumerable keys in ES order (dense array indices, strings, symbols).
     pub fn own_keys(&mut self, o: JSObject) -> Vec<JSValue> {

@@ -133,7 +133,7 @@ pub fn bind_pattern(cx: &mut Context, ec: &mut ExecCtx, pat: &Pattern, value: JS
                 bind_obj_prop(cx, ec, pp, JSValue::Object(src), &mut used, env, mode)?;
             }
             if let Some(rp) = rest {
-                let rest_obj = leftover(cx, src, &used);
+                let rest_obj = leftover(cx, src, &used)?;
                 bind_pattern(cx, ec, rp, rest_obj, env, mode)?;
             }
             Ok(())
@@ -174,10 +174,10 @@ fn bind_obj_prop(cx: &mut Context, ec: &mut ExecCtx, pp: &ObjectPatProp, obj: JS
 }
 
 /// Plain object of `src`'s enumerable own keys minus `used` (object rest).
-pub fn leftover(cx: &mut Context, src: JSObject, used: &[HeapKey]) -> JSValue {
+pub fn leftover(cx: &mut Context, src: JSObject, used: &[HeapKey]) -> JsResult<JSValue> {
     let out = cx.new_plain();
     let oo = out.as_object().unwrap();
-    for k in cx.own_keys(src) {
+    for k in cx.own_keys_trap(src, true)? {
         let hk = match &k {
             JSValue::Str(s) => match crate::object::canonical_index(s) {
                 Some(i) => HeapKey::Index(i),
@@ -195,7 +195,7 @@ pub fn leftover(cx: &mut Context, src: JSObject, used: &[HeapKey]) -> JSValue {
         };
         cx.define(oo, hk, Prop::data(v, PropFlags::DEFAULT));
     }
-    out
+    Ok(out)
 }
 
 fn set_leaf(cx: &mut Context, ec: &mut ExecCtx, a: &Atom, v: JSValue, env: &Rc<Environment>, mode: BindMode) -> JsResult<()> {
@@ -308,7 +308,7 @@ pub fn bind_expr_pat(cx: &mut Context, ec: &mut ExecCtx, e: &Expr, value: JSValu
                 }
             }
             if let Some(r) = spread {
-                let rest_obj = leftover(cx, src, &used);
+                let rest_obj = leftover(cx, src, &used)?;
                 bind_expr_pat(cx, ec, r, rest_obj, env, mode)?;
             }
             Ok(())

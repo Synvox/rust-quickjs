@@ -338,7 +338,7 @@ fn eval_for(cx: &mut Context, ec: &mut ExecCtx, f: &ForStmt) -> JsResult<JSValue
                 return Ok(JSValue::Undefined);
             }
             let o = cx.to_object(v)?;
-            let keys = cx.for_in_keys(o);
+            let keys = cx.for_in_keys_trap(o)?;
             run_enumeration(cx, ec, target, &f.body, None, Some(keys))
         };
     }
@@ -803,8 +803,9 @@ fn eval_object_literal(cx: &mut Context, ec: &mut ExecCtx, props: &[ObjectProp])
                     continue; // `{ ...null }` contributes nothing
                 }
                 let so = cx.to_object(v)?;
-                // enumerable own props (incl. array indices), in ES order
-                let keys = cx.own_keys(so);
+                // enumerable own props (incl. array indices), in ES order;
+                // trap-aware so a Proxy ownKeys trap throws propagate
+                let keys = cx.own_keys_trap(so, true)?;
                 let sv = JSValue::Object(so);
                 for k in keys {
                     let val = cx.get(sv.clone(), k.clone())?;

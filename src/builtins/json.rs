@@ -542,8 +542,14 @@ fn emit_container(cx: &mut Context, st: &mut StrCtx, o: JSObject, indent: &str, 
     let sep = if st.gap.is_empty() { String::new() } else { format!("\n{indent1}") };
     let sep1 = if st.gap.is_empty() { "" } else { " " };
 
-    if matches!(cx.heap.get(o), Some(ObjectData::Array { .. })) {
-        let len = cx.array_len(o);
+    // a proxy over an array serializes as an array (IsArray sees through);
+    // member reads/enumeration still run the proxy's traps.
+    let (array_like, len_src) = match crate::builtins::proxy::parts(cx, o) {
+        Some((t, _)) => (matches!(cx.heap.get(t), Some(ObjectData::Array { .. })), t),
+        None => (matches!(cx.heap.get(o), Some(ObjectData::Array { .. })), o),
+    };
+    if array_like {
+        let len = cx.array_len(len_src);
         out.push('[');
         for i in 0..len {
             if i > 0 {
@@ -567,7 +573,7 @@ fn emit_container(cx: &mut Context, st: &mut StrCtx, o: JSObject, indent: &str, 
     let keys: Vec<Rc<str>> = match &st.prop_list {
         Some(l) => l.clone(),
         None => cx
-            .own_keys(o)
+            .own_keys_trap(o, true)?
             .into_iter()
             .filter_map(|k| match k {
                 JSValue::Str(s) => Some(s),

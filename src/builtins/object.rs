@@ -117,8 +117,29 @@ fn arg_obj(cx: &mut Context, v: JSValue) -> JsResult<JSObject> {
 /// Own *string* keys in ES order (integer indices ascending, then the rest in
 /// insertion order), as string values. `keys`/`values`/`entries`/
 /// `getOwnPropertyNames` all exclude symbols, which travel separately via
-/// `own_props`.
-fn own_key_values(cx: &mut Context, o: JSObject, enumerable_only: bool) -> Vec<JSValue> {
+/// `own_props`. Proxy-aware: trap results propagate errors (and the trap
+/// list itself); ordinary objects keep the spine's exact behavior.
+fn own_key_values(cx: &mut Context, o: JSObject, enumerable_only: bool) -> JsResult<Vec<JSValue>> {
+    if crate::builtins::proxy::is_proxy(cx, o) {
+        let raw = cx.own_keys_trap(o, enumerable_only)?;
+        let mut ints: Vec<(u32, JSValue)> = Vec::new();
+        let mut strs: Vec<JSValue> = Vec::new();
+        for k in raw {
+            match k {
+                JSValue::Str(s) => match canonical_index(&s) {
+                    Some(i) => ints.push((i, JSValue::Str(s))),
+                    None => strs.push(JSValue::Str(s)),
+                },
+                // symbols are excluded here (getOwnPropertySymbols covers them)
+                _ => {}
+            }
+        }
+        ints.sort_unstable_by_key(|(i, _)| *i);
+        let mut out = Vec::with_capacity(ints.len() + strs.len());
+        out.extend(ints.into_iter().map(|(_, v)| v));
+        out.extend(strs);
+        return Ok(out);
+    }
     let raw = if enumerable_only { cx.own_keys(o) } else { cx.own_property_names(o) };
     let mut ints: Vec<(u32, JSValue)> = Vec::new();
     let mut strs: Vec<JSValue> = Vec::new();
@@ -135,7 +156,7 @@ fn own_key_values(cx: &mut Context, o: JSObject, enumerable_only: bool) -> Vec<J
     let mut out = Vec::with_capacity(ints.len() + strs.len());
     out.extend(ints.into_iter().map(|(_, v)| v));
     out.extend(strs);
-    out
+    Ok(out)
 }
 
 /// Own-slot existence incl. exotic index spaces (dense arrays, string and
@@ -569,13 +590,13 @@ fn set_prototype_of(cx: &mut Context, _this: JSValue, args: &[JSValue], _f: JSOb
 
 fn keys(cx: &mut Context, _this: JSValue, args: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
     let o = arg_obj(cx, arg(args, 0))?;
-    let ks = own_key_values(cx, o, true);
+    let ks = own_key_values(cx, o, true)?;
     Ok(cx.new_array_of(ks))
 }
 
 fn values(cx: &mut Context, _this: JSValue, args: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
     let o = arg_obj(cx, arg(args, 0))?;
-    let ks = own_key_values(cx, o, true);
+    let ks = own_key_values(cx, o, true)?;
     let mut out = Vec::with_capacity(ks.len());
     for k in ks {
         out.push(own_value(cx, o, &k)?);
@@ -585,7 +606,7 @@ fn values(cx: &mut Context, _this: JSValue, args: &[JSValue], _f: JSObject) -> J
 
 fn entries(cx: &mut Context, _this: JSValue, args: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
     let o = arg_obj(cx, arg(args, 0))?;
-    let ks = own_key_values(cx, o, true);
+    let ks = own_key_values(cx, o, true)?;
     let mut out = Vec::with_capacity(ks.len());
     for k in ks {
         let v = own_value(cx, o, &k)?;
@@ -596,11 +617,13 @@ fn entries(cx: &mut Context, _this: JSValue, args: &[JSValue], _f: JSObject) -> 
 
 fn get_own_property_names(cx: &mut Context, _this: JSValue, args: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
     let o = arg_obj(cx, arg(args, 0))?;
-    let mut ks = own_key_values(cx, o, false);
+    let mut ks = own_key_values(cx, o, false)?;
     // exotic `length` lives outside `props`; expose it per ES ordering: after
-    // the integer indices, before the remaining string keys.
+    // the integer indices, before the remaining string keys. A proxy's exotic
+    // space lives behind the target.
+    let eo = crate::builtins::proxy::parts(cx, o).map_or(o, |(t, _)| t);
     let exotic_len = matches!(
-        cx.heap.get(o),
+        cx.heap.get(eo),
         Some(ObjectData::Array { .. })
             | Some(ObjectData::TypedArray { .. })
             | Some(ObjectData::Wrapper { prim: JSValue::Str(_), .. })
@@ -617,10 +640,15 @@ fn get_own_property_names(cx: &mut Context, _this: JSValue, args: &[JSValue], _f
 
 fn get_own_property_symbols(cx: &mut Context, _this: JSValue, args: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
     let o = arg_obj(cx, arg(args, 0))?;
-    let out = own_props(cx, o)
+    // Proxy: the ownKeys trap fires even for symbol queries (CLFAL strict).
+    // Symbol keys travel as either JSValue::Symbol or Object(SymbolObj)
+    // depending on the producing path; normalize to the Symbol variant.
+    let out = cx
+        .own_keys_trap(o, false)?
         .into_iter()
-        .filter_map(|(k, _)| match k {
-            PropKey::Symbol(s) => Some(JSValue::Symbol(s)),
+        .filter_map(|k| match k {
+            JSValue::Symbol(s) => Some(JSValue::Symbol(s)),
+            JSValue::Object(so) if matches!(cx.heap.get(so), Some(ObjectData::SymbolObj { .. })) => Some(JSValue::Symbol(so)),
             _ => None,
         })
         .collect();
@@ -663,7 +691,7 @@ fn define_properties(cx: &mut Context, _this: JSValue, args: &[JSValue], _f: JSO
         return Err(JsError::type_err("Object.defineProperties: properties argument must be an object"));
     }
     let dobj = desc.as_object().unwrap();
-    for k in own_key_values(cx, dobj, true) {
+    for k in own_key_values(cx, dobj, true)? {
         let d = cx.get(JSValue::Object(dobj), k.clone())?;
         let key = cx.to_property_key(k)?;
         define_from_descriptor(cx, o, key, d)?;
@@ -828,7 +856,7 @@ fn assign(cx: &mut Context, _this: JSValue, args: &[JSValue], _f: JSObject) -> J
         // spec: ToObject, so primitive sources contribute their own
         // enumerable keys ("ab" → indices 0/1)
         let so = cx.to_object(src.clone())?;
-        for k in own_key_values(cx, so, true) {
+        for k in own_key_values(cx, so, true)? {
             let v = own_value(cx, so, &k)?;
             cx.set(JSValue::Object(to), k, v, true)?;
         }

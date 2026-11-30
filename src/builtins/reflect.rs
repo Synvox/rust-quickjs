@@ -68,7 +68,7 @@ fn r_delete(cx: &mut Context, _t: JSValue, a: &[JSValue], _f: JSObject) -> JsRes
 
 fn r_own_keys(cx: &mut Context, _t: JSValue, a: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
     let o = obj(cx, a.first().unwrap_or(&JSValue::Undefined))?;
-    Ok(cx.own_keys_full(o))
+    cx.own_keys_full(o)
 }
 
 fn r_gopd(cx: &mut Context, _t: JSValue, a: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
