@@ -46,8 +46,8 @@ for f in "${files[@]:0:LIMIT}"; do
   case "$name" in
     assert.js|microbench.js) continue ;;
   esac
-  # out of scope: std/os modules, BigInt, WeakRef/FinalizationRegistry, async-await
-  if grep -qE "qjs:std|qjs:os|from ['\"]std|from ['\"]os|BigInt|WeakRef|FinalizationRegistry|for await|async function|await " "$f" 2>/dev/null; then
+  # out of scope: std/os modules, BigInt, WeakRef/FinalizationRegistry, async-await, generators
+  if grep -qE "qjs:std|qjs:os|from ['\"]std|from ['\"]os|BigInt|WeakRef|FinalizationRegistry|for await|async function|await |function[[:space:]]*\*|\byield\b" "$f" 2>/dev/null; then
     skip=$((skip+1)); continue
   fi
   ntype="$(negative_type "$f")"

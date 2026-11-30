@@ -33,6 +33,11 @@ pub fn install(cx: &mut Context, realm: &mut Realm) {
     def_acc(cx, proto, "unicodeSets", acc_flag_unicode_sets);
     def_acc(cx, proto, "dotAll", acc_flag_dot_all);
 
+    // RegExp.escape (ES2025 Annex B): escape every SyntaxCharacter and every
+    // ASCII digit. The map is stateless per codepoint, so a rope and its
+    // flattened equivalent escape identically.
+    crate::builtins::def_method(cx, ctor_o, "escape", 1, regexp_escape);
+
     crate::builtins::def_method(cx, proto, "exec", 1, regexp_exec);
     crate::builtins::def_method(cx, proto, "test", 1, regexp_test);
     crate::builtins::def_method(cx, proto, "toString", 0, regexp_to_string);
@@ -290,6 +295,26 @@ fn regexp_to_string(cx: &mut Context, this: JSValue, _args: &[JSValue], _f: JSOb
     };
     let full = format!("/{src_s}/{flags}");
     Ok(JSValue::Str(Rc::from(full.as_str())))
+}
+
+/// `RegExp.escape(S)` (ES2025): `ToString` the argument, then prefix a
+/// backslash to every RegExp SyntaxCharacter and every ASCII digit. Every
+/// other codepoint is copied verbatim. The decision depends only on the
+/// single codepoint, so identical character sequences always escape to
+/// identical output regardless of how the input string was assembled.
+fn regexp_escape(cx: &mut Context, _this: JSValue, args: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
+    let s = cx.to_string(args.first().cloned().unwrap_or(JSValue::Undefined))?;
+    let mut out = String::with_capacity(s.len() * 2);
+    for c in s.chars() {
+        if matches!(c,
+            '^' | '$' | '\\' | '.' | '*' | '+' | '?' | '(' | ')' | '[' | ']' | '{' | '}' | '|'
+            | '0'..='9')
+        {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    Ok(JSValue::Str(Rc::from(out.as_str())))
 }
 
 fn this_nothing(cx: &Context) -> JSObject {
