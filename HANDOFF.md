@@ -1,67 +1,60 @@
-# HANDOFF — rust-quickjs port
+# HANDOFF — rust-quickjs port (2026-11-29)
 
-Working dir: `/Users/ryanallred/Projects/quickjs-rust-port/rust-quickjs`
+Working dir: `/Users/ryanallred/Projects/quickjs-rust-port/rust-quickjs` (git root, remote origin=github.com:Synvox/rust-quickjs, branch main)
 Upstream C reference (READ ONLY, never copy code): `../quickjs/`
-Corpus: `../quickjs/tests/*.js`  Runner: `./run_corpus.sh` (portable, handles `negative:` front-matter + scoped skips)
-Push target: `git push -q origin main` (github.com:Synvox/rust-quickjs) — commit+push at every green gate.
+Corpus: `../quickjs/tests/*.js` via `./run_corpus.sh`.
 
 ## Mission
-Clean-room **pure-Rust** QuickJS port. std-only, **no crates**, rustc 1.93 macOS arm64. Tree-walking evaluator, no FFI. `rquickjs/` in parent dir is reference-only.
+Clean-room pure-Rust QuickJS port. std-only, no crates, no `unsafe` (except `setrlimit` extern in `bin/qjs.rs` — keep). Tree-walking evaluator, no FFI. rustc 1.93 macOS arm64. `rquickjs/` in parent dir is reference-only too.
 
-## Verification workflow (USE THESE)
+## Baseline RIGHT NOW (verified)
+- `cargo check --message-format=short 2>&1 | grep -cE "^src.*error"` → **0**
+- Corpus: **pass=19+3(neg) fail=60 skip=38**
+- HEAD `29f6466` pushed, working tree clean.
+- Recently green: `test_loop.js`, `atom-string-concat.js`, `bug567.js` (module live bindings), regexp whole-match protocol, direct-eval scoping.
+
+## Verification workflow
 ```
-cargo check --message-format=short 2>&1 | grep -E "^src.*error" | cut -d: -f1 | sort | uniq -c   # per-file error counts
 cargo build --release 2>&1 | tail -1
-./run_corpus.sh            # "== corpus: pass=N+M(neg) fail=F skip=S ==" then FAIL lines
-./target/release/qjs <file.js>      # single test, exit 0 = pass
-./target/release/qjs -e '<expr>'    # one-liner probe
+./target/release/qjs ../quickjs/tests/<t>.js        # exit 0 = pass
+./target/release/qjs -e '<expr>'                      # probe
+./run_corpus.sh > /tmp/c.txt 2>&1; tail -n +2 /tmp/c.txt   # NEVER pipe summary through head — SIGPIPE eats FAIL lines
 ```
+38 skips are INTENTIONAL (std/os imports, BigInt, WeakRef/FinalizationRegistry, async/await, generators, regexp lookbehind/v-mode — engine reports honest TypeErrors/SyntaxErrors for these). QuickJS libregexp also lacks lookbehind/possessive/v-mode — matches upstream, leave as is.
 
-## CURRENT STATE (tree compiles 0 errors, working tree clean, pushed)
-- HEAD `29f6466` (for-in spec order+shadowing, switch continue bubbles, sloppy var-init heads, live import bindings, module cycles). **test_loop.js + atom-string-concat.js + bug567.js exit 0.**
-- Corpus: **pass=19+3(neg) fail=60 skip=38**. **UNCOMMITTED (unverified) work in tree — commit it once verified:**
-  - `src/runtime/mod.rs` — live import bindings via namespace-forwarding (`Environment::fwd`, `define_forward`, `ns_getter`, `ns_star_getter`), module cycle support (`module_envs`), exported-function hoisting in `eval_module`. Fixes bug567 ✓.
-  - `src/parser.rs` — sloppy `for (var k = init in it)` rewritten to `{ var k=init; for(k in it) }` via `wrap_var_init_decl`. **STILL FAILS** `for(var j in {...})` and `for(a.x in ...)` — see Open bug #1.
-  - `src/context.rs` — `module_cache`, `module_stack`, `module_envs` fields; `fn_env`/`fn_home`/`new_native_fn_in_env`/`new_native_fn_with_home`; callable error ctors; `format_uncaught`.
-  - `src/builtins/collections.rs` — possibly-partial ES2025 Set methods (an agent was editing; VERIFY it compiles+tests before trusting, or revert).
-  - `src/builtins/atomics.rs` — `Atomics` namespace (agent-written, **NOT yet wired**: needs `pub mod atomics;` + `atomics::install(cx, &mut realm);` in `src/builtins/mod.rs`). VERIFY then wire.
-  - `run_corpus.sh` — negative-test + skip handling.
+## Architecture map
+- `context.rs` — hub. `cx.get(v:JSValue,key:JSValue)`, `cx.set(v,key,val,strict)`, `cx.define_value(o,k:PropKey,value,PropFlags)`, `cx.call/construct`, `cx.new_native_fn(name,len:f,NativeFn,data)`, `cx.realm()` (Realm: Clone), `cx.heap.get/get_mut/own_prop/proto_of`, `cx.to_property_key`, `cx.for_in_keys`, `cx.get_iterator`, `cx.iter_step`, `cx.new_promise`, `cx.module_cache/module_stack/module_envs`, `cx.fn_data/fn_env/fn_home`.
+  - `own_keys_partition(o) -> (enums, nonenums)` spec-ordered — used by `for_in_keys` (first-encounter-wins shadowing).
+- `object.rs` — `JSObject{idx,gen}`; `ObjectData::{Ordinary,Array,Function,Error,RegExp,Date,Map,Set,Wrapper,TypedArray,DataView,ArrayBuffer,Proxy,Promise,Dead}`. `BufferData{bytes:Vec<u8>,detached:bool}` (NO max_byte_len — resizable needs a spine edit). `TypedArray{view:View{buffer,byte_offset,length(elem-count),elem}}`. `Proxy` variant EXISTS — read it before implementing proxy.rs.
+- `error.rs` — `JsError::{Type,Range,Reference,Syntax(msg,Loc),StackOverflow,Throw(msg,value),Flow}`; `kind_message()`, `thrown_value()`. quickjs-style messages: `"cannot read property 'x' of null"` (lowercase, quoted key) — current engine says `"Cannot read properties of null"`; parity work pending at member-access sites.
+- `runtime/mod.rs` — `Environment{vars,fwd,parent,with_obj,is_var_scope}`; live import bindings = `define_forward(local, ns, exported)` reading through namespace accessor getters (`ns_getter`/`ns_star_getter`, fn_data/fn_home carry keys); `eval_module` hoists exported fns before body (cycle fix); `make_namespace`, `load_module`.
+- `runtime/eval.rs` — `run_enumeration` (for-in/of loop), `eval_switch` (absorbs unlabeled `break` ONLY; `continue` bubbles), `carry_head`/`loop_child` (per-iteration let scoping).
+- `parser.rs` — `wrap_var_init_decl` handles sloppy `for(var k=init in it)`; `DepthGuard` Drop-guarded recursion depth; `prologue_strict_here`.
+- `regexp/engine.rs` — CPS arena backtracker; `RegExpData::execute(&[u16],start)->Option<MatchInfo>`, `caps[0]`=whole match; loop protocol fixed. `builtins/regexp.rs`: @@match/@@replace/@@search/@@split/@@matchAll.
+- `builtins/mod.rs` — installer registry; `reflect::install`/`proxy::install`/`stdlib::install` ALREADY WIRED (151-153) but stubs. `atomics.rs` EXISTS untracked-unwired? (committed 5196927; check `grep atomics builtins/mod.rs` — not wired).
+- `NativeFn = fn(&mut Context, this:JSValue, args:&[JSValue], f:JSObject)->JsResult<JSValue>`; data via `cx.fn_data(f)`; env-capable native ctors via `new_native_fn_in_env`; DataView home views via `new_native_fn_with_home`.
+- CLI `bin/qjs.rs`: program runs on 512MB worker thread → deep recursion = `RangeError: Maximum call stack size exceeded` (upstream parity, no OS abort).
 
-## Corpus baseline
-Was **pass=17+3(neg) fail=62 skip=38**. Re-run `./run_corpus.sh` for the live number. 38 skips = std/os/BigInt/WeakRef/FinalizationRegistry/async-await/generators — **out of scope by design, leave skipped**.
+## Failure clusters (60 fail) — priority order, group by fix
+1. **`Iterator` ES2025 helper** (5+: bug1368 bug1552 bug1557 bug1916 iterator-tostringtag-setter iterator-filter-leak): `Iterator.from/close/consume` + `Iterator.prototype.{map,filter,take,drop,flatMap,reduce,forEach,toArray,find,some,every}`. Build on `cx.get_iterator`/`iter_step`; helper-iterator objects can be ordinary objects with `next`+`[Symbol.iterator]`+`return`. Put in stdlib.rs or new builtins/iterator.rs (wire installer).
+2. **`Reflect`** (bug1730 + prerequisite of Proxy tests): 11 static methods delegating to cx ops. Stub + install wiring exist — fill in only.
+3. **`Proxy`** (bug1305 bug1628): real trap dispatch; `ObjectData::Proxy` variant exists. Biggest single task; traps-first, spec invariants may degrade honestly. Reflect must route through it (`cx.get/set` must consult Proxy traps — CHECK how `ObjectData::Proxy` currently behaves in context.rs get/set — earlier note says it "transparently routes to target with zero trap hooks" → trap dispatch belongs IN cx.get/set_obj etc, spine-sensitive).
+4. **base64/hex ES2024** (test_base64 + bug492?): global `atob`/`btoa` (binary-string domain), `Uint8Array.{to,from}{Base64,Hex}`. Pure codec loops; no crates.
+5. **resizable ArrayBuffer** (bug1301 bug1302 bug1691 resize_array_buffer_index_valueOf): add `max_byte_len` to `BufferData`, `$views` bookkeeping exists, `resize/transfer/resizable/maxByteLength`; typedarray.rs has been broken twice by agents — verify compile immediately after touching, revert on breakage (`git checkout -- src/builtins/typedarray.rs`).
+6. **`new Function(src)`** (bug1732 eval-closure-var-limit wasi-stack-limit): ctor concatenates args → parse_script → closure. Tests USE it legitimately.
+7. **Function.prototype.toString source** (function_source test_closure callsite-*): thread byte offsets from lexer → `FunctionDef.src` → FnData → toString. Spine-wide; DO IT ALONE, nothing else in flight.
+8. **error parity** (null_or_undefined, parse-error-column, global-reference-column, bug1498 number-literal text): `"cannot read property 'x' of null"` at member-access sites; `.stack` lines `at <file>:<line>:<col>` (`<input>` for eval); SyntaxError cols are what parse-error-column asserts (got NaN → stack line missing col).
+9. **module fixtures** (fixture_cyclic_import `'a' not defined` — live bindings partly work, debug the value-export cycle path; fixture_failed_resolution_a/b error MESSAGE text; fixture_throwing_module thrown-value identity across import boundary).
+10. **misc one-offs**: bug1296 (redefine prototype), bug1430, bug1468 (Invalid array length), bug1498, bug1571/1572/988 (probe `typeof` first), bug1626, bug1693, bug1835 (weak-collection key msg), bug1865, bug1908, new-super (`new super()` derived ctor), json-parse-source-many-keys, regexp-delete-lastindex-recompile, test_for_of_line_numbers (`value is not iterable` — String iterator?), bug741 TIMEOUT (find quadratic loop), bug999/bug488/bug493 = generators → ADD generator/yield patterns to run_corpus.sh skip-grep so they're SKIPPED not failed.
 
-## Architecture (read these files first)
-- `src/context.rs` — `Context` (arena `heap`, realm, jobs, interner). `cx.get(v:JSValue,key:JSValue)`, `cx.set(v,key,val,strict)`, `cx.define_value(o:JSObject,k:PropKey,value,PropFlags)`, `cx.call/construct`, `cx.new_native_fn(name,len,NativeFn,data)`, `cx.realm()->Realm(Clone)`, `cx.heap.get/get_mut/own_prop/proto_of`.
-- `NativeFn = fn(&mut Context, JSValue, &[JSValue], JSObject) -> JsResult<JSValue>`; `cx.fn_data(f)`.
-- `src/object.rs` — `ObjectData::{Ordinary,Array,Function,Error,RegExp,Date,Map,Set,Wrapper,TypedArray,DataView,ArrayBuffer,Proxy,Dead}`. `ArrayBuffer{shape,proto,props,data:BufferData{bytes:Vec<u8>,detached:bool}}`. `TypedArray{view:View{buffer:JSObject,byte_offset,length:elem-count,elem:ElementType}}`.
-- `src/error.rs` — `JsError::{Type,Range,Reference,Syntax(msg,Loc),StackOverflow,Throw,Flow}`; `kind_message()`, `thrown_value()`.
-- `src/runtime/mod.rs` + `src/runtime/eval.rs` — evaluator. `Environment{vars:RefCell, fwd:RefCell, parent, with_obj, is_var_scope}`; `ExecCtx{env,this,new_target,...}`.
-- `src/regexp/engine.rs` — CPS backtracking matcher, node arena. `RegExpData::execute(input:&[u16],start)->Option<MatchInfo>`; `MatchInfo.caps[0]`=whole match. `builtins/regexp.rs` implements @@match/replace/search/split/matchAll.
-- Builtins install order in `builtins/mod.rs` (Object first, global LAST). Installers read `cx.realm()` or the `realm` param.
+## Working rules (user-enforced)
+- **One agent at a time**, sequential, for context isolation — NOT parallelism. Never two on overlapping files. Verify any delivered file compiles (`cargo check`) before accepting; revert to HEAD on breakage.
+- Commit ONLY via eval `commit` namespace: `d=await commit.draft(repo='/Users/ryanallred/Projects/quickjs-rust-port/rust-quickjs')`, `d.show(path)` to list hunk units, `d.take(path,[units])`, `await d.commit(subject,[bullets])`, then `git push -q origin main`. Commit at every green gate.
+- Tests are SCOPED-SKIPPED vs FAILING: keep unsupported features failing honestly but SKIPPED in the runner (generators/async/BigInt/lookbehind/std). Never fake a pass.
+- Fix root causes at member/loop/module level in the spine; no per-test hacks, no message-string special-casing beyond real quickjs-format parity.
+- After edits: ONE check (build + the specific test), not the world; corpus once per gate.
 
-## Ownership
-- **Spine (main agent owns, edit freely):** `value.rs object.rs context.rs error.rs parser.rs lexer.rs runtime/mod.rs runtime/eval.rs runtime/destructure.rs builtins/mod.rs regexp/engine.rs regexp/mod.rs builtins/regexp.rs`.
-- Family files (`builtins/array.rs string.rs number.rs collections.rs typedarray.rs date.rs json.rs promise.rs ...`) each have one owner — do NOT let two agents touch one file.
-
-## Constraints / gotchas
-- std-only, no external crates, no `unsafe` (except the `setrlimit` extern in `bin/qjs.rs` — keep).
-- Generators / `await` / `for await` / `yield` → honest `TypeError("generators/async unsupported")`. **Keep skipped, not failing.**
-- BigInt unsupported (parsed as `Str("12n")` marker) — documented gap.
-- Regexp: lookbehind `(?<=`/`(?<!`, possessive `?+ *+`, v-mode `v` set-ops / double-punctuators → `SyntaxError` (matches QuickJS libregexp — these are INTENDED failures; the tests that need them are scoped).
-- CLI runs on a 512MB worker thread (`bin/qjs.rs`) so deep recursion hits `RangeError: Maximum call stack size exceeded` (upstream parity) instead of OS abort.
-- `commit` via the eval `commit` namespace (`d=await commit.draft(); await d.commit("subject",["- body"])`), NOT raw `git add`.
-
-## Open bugs — priority order (fix + verify each, commit green gates)
-1. **`test_loop.js` — `invalid for-in/of head`** (parser.rs). Works: `for(x in o)`, `for(var j in o)`? — CONFIRM. Fails at line 136 `for(var j in {x:1,y:2})`. My `wrap_var_init_decl` path is wrong for the **no-init** var case (`head_target` on a declarator without init should be the plain target, no wrap). Root cause likely: the var/no-init case should set `enumerate` directly like the pre-existing code did, only wrapping when `d.init.is_some()`. Verify each form: `for(v in o)`, `for(var v in o)`, `for(a.x in o)`, `for(a[0] in o)`, `for(var k=2 in o)` — all must work (sloppy mode).
-2. **Function.prototype.toString** — needs original source. Currently `[native code]`. `function_source.js`, `test_closure.js` fail. Requires threading token byte-offset → `FunctionDef.src` → `FnData.src` across ast/parser/runtime/context/error (spine). Upstream reports source slices. Big task; do after small fixes.
-3. **Error message parity**: `null_or_undefined.js` wants `"cannot read property 'x' of null"` (quickjs style, lowercase + quoted key) not `"Cannot read properties of null"`. Change the member-access error sites in `context.rs`/`eval.rs` to include the property key; make `SyntaxError`/`TypeError` carry `filename:line:col` in `.stack` for `parse-error-column.js`/`global-reference-column.js` (stack format `at <file>:<line>:<col>`).
-4. **Wire `Atomics`** (`atomics.rs` exists) into `builtins/mod.rs` if it compiles+tests green → fixes bug1301/1302/1691 (resizable-adjacent). Atomics tests need `print` (done) + Atomics global.
-5. **Missing globals**: `Reflect` (`reflect.rs` stub), `Proxy` (`proxy.rs` stub — needs real trap dispatch, biggest), `Iterator`/`DOMException`/`DisposableStack`/`SuppressedError` (`stdlib.rs` stub). Blocks ~10 tests. `Reflect` is easy (delegate to cx ops); do Reflect before Proxy.
-6. **`fixture_cyclic_import.js` `f is not defined`** — re-check after parser fix; live-binding forwards may now resolve it (bug567 already passes).
-7. `function_source`/`bug1468`/`bug1735` (array/pad limits), `typedarray-*` — check which need only missing methods (`lastIndexOf`/`subarray` species) vs resizable buffers.
-
-## One-agent-at-a-time policy (user directive)
-Spawn agents **sequentially**, one task at a time, to isolate context — NOT to parallelize. Never two agents editing overlapping files. A broken agent edit reverts to git HEAD. Verify the agent's file compiles before accepting.
-
-## First action for new agent
-Run `./run_corpus.sh` + `cargo check` to confirm baseline, then fix Open bug #1 (test_loop for-in), verify with `./target/release/qjs ../quickjs/tests/test_loop.js` → exit 0, commit+push. Then proceed down the list.
+## Next 3 steps for new agent
+1. `cargo build --release && ./run_corpus.sh > /tmp/c.txt 2>&1; tail -n +2 /tmp/c.txt` — confirm baseline 19+3/60/38, error count 0.
+2. Implement `Reflect` in `builtins/reflect.rs` (installer already wired), green-check `../quickjs/tests/bug1730.js`, probe `qjs -e 'Reflect.ownKeys({a:1})'`; commit+push.
+3. Then cluster #1 (Iterator helper). One cluster per green gate.
