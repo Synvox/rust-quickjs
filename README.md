@@ -1,38 +1,53 @@
 # rust-quickjs
 
-A clean-room, pure-Rust JavaScript engine, semantically modeled on QuickJS.
+A clean-room, pure-Rust JavaScript engine, semantically modeled on QuickJS
+(quickjs-ng semantics as the behavioral reference).
 No C, no FFI, no external crates — `std` only.
 
 ## Status
 
 Development milestone: ES2020+ core through the tree-walking interpreter.
+Validated continuously against the upstream `quickjs/tests/*.js` corpus
+(`run_corpus.sh`).
 
 | Area | State |
 |---|---|
 | Lexer / parser (ES2022 grammar, ASI, classes, destructuring, optional chaining, modules parse) | ✅ |
-| Tree-walking evaluator (closures, labels, try/finally, destructuring, spread) | ✅ |
+| Source spans (token spans, `Function.prototype.toString` exact source slices, `Error.stack` with `file:line:col` rows, `Error.prepareStackTrace` + CallSites) | ✅ |
+| Tree-walking evaluator (closures, labels, try/finally, destructuring, spread, `new.target`/`super` in arrows/methods) | ✅ |
 | Object model (generational arena heap, property descriptors, shapes) | ✅ |
 | Object / Function / Array / String / Number / Boolean / Symbol / Error builtins | ✅ |
 | Map / Set / WeakMap / WeakSet | ✅ |
 | JSON / Date | ✅ |
-| TypedArrays / ArrayBuffer / DataView | ✅ |
+| TypedArrays / ArrayBuffer (resizable + growable) / DataView / `Atomics` | ✅ |
 | Promise + microtask queue (`then`/`catch`/`finally`/`all`/`allSettled`/`race`/`any`) | ✅ |
-| RegExp engine (backtracking VM, lre-style opcode plan) | 🚧 |
+| RegExp engine (backtracking VM, named groups, sticky/unicode; lookbehind + `v`-mode honest `SyntaxError`) | 🚧 |
+| Proxy (get/set/has/deleteProperty/ownKeys/getOwnPropertyDescriptor/isExtensible traps + `Reflect` dispatch + invariant checks; apply/construct traps simplified) | 🚧 |
+| `new Function` constructor (sloppy/strict body parse, `[[HasOwnProperty]]`-clean result) | ✅ |
+| `Function.prototype.bind` exotic semantics | ✅ |
 | Generators / async-await | ❌ parse-only; evaluator throws `TypeError` — see Gaps |
 | BigInt | ❌ (documented below) |
 
 ### Known gaps (honest list)
 - **Generators / `async` functions / `await` / `yield`**: parsed, but the
   evaluator throws `TypeError("generators/async unsupported")`. `for await`
-  loops likewise.
+  loops likewise. Corpus tests using them are reported as *skipped*, not
+  failed — the runner's skip patterns are explicit.
 - **BigInt**: no `BigInt` literal support at runtime (`12n` survives as a
   string marker in the AST); `BigInt64Array`/`BigUint64Array` ctors throw
   `TypeError`.
-- **RegExp `v`-mode set operators** (`&&`, `--`, `~~`, `\q{}`) and full
-  property-of-strings are limited; `\p{…}` covers general categories.
-- **Spec corner cases** such as `import.meta`, `export * as ns` aliasing,
-  proxy/Reflect, `WeakRef`/`FinalizationRegistry`, Intl, and `eval` scoping
-  subtleties are not implemented or simplified.
+- **RegExp**: `v`-mode (set notation `&&`/`--`/`\q{}`), lookbehind and
+  possessive quantifiers raise `SyntaxError` rather than mis-matching.
+  `\p{…}` covers general categories via generated unicode tables.
+- **Proxy `apply`/`construct` traps and revocable proxies** are not
+  implemented (property traps + invariants are).
+- **Not implemented**: `WeakRef` / `FinalizationRegistry` /
+  `DisposableStack` / `AsyncDisposableStack` / `SuppressedError` /
+  `Iterator.from` / `Array.fromAsync` / `structuredClone`;
+  `Error.stackTraceLimit`; `import.meta`.
+- **16-bit slot counts** (quickjs's compile-time variable-slot limit) do not
+  exist in a tree-walker by construction; tests asserting `SyntaxError` at
+  >65535 slots are honest failures / scope-skips, not silent passes.
 - Prototype-chain `arguments` exotic behavior is simplified (dense ordinary
   objects).
 
@@ -41,19 +56,21 @@ Development milestone: ES2020+ core through the tree-walking interpreter.
 ```
 src/
   lib.rs            public surface: Context, eval_source, re-exports
-  lexer.rs          tokenizer (ASI flags, regex/division, templates)
-  parser.rs         recursive-descent parser -> ast.rs (frozen contract)
-  ast.rs            AST
+  lexer.rs          tokenizer (ASI flags, regex/division, templates, spans)
+  token.rs          tokens with byte spans
+  parser.rs         recursive-descent parser -> ast.rs
+  ast.rs            AST (function/class spans included)
   runtime/
-    mod.rs          environments, hoisting, script entry, job plumbing
-    eval.rs         tree-walking evaluator
+    mod.rs          environments, hoisting, modules (linking, namespaces), jobs
+    eval.rs         tree-walking evaluator (stack frames, iterator close)
     destructure.rs  binding patterns
-  context.rs        Context/Realm: conversions, calls, promises, jobs
+  context.rs        Context/Realm: conversions, calls, promises, frames, stacks
   object.rs         generational arena heap, property machinery
   value.rs          JSValue/Atom
+  error.rs          engine-level JsError kinds + positions
   number.rs         ES number formatting/parsing
-  regexp/           backtracking regexp engine (in progress)
-  builtins/         one module per builtin family
+  regexp/           backtracking regexp engine + unicode tables
+  builtins/         one module per builtin family (incl. proxy, reflect, atomics)
 src/bin/qjs.rs    REPL / script CLI
 ```
 
@@ -66,7 +83,9 @@ cargo test --lib
 ./target/release/qjs path/to/script.js
 ```
 
-`run_corpus.sh` runs the upstream `quickjs/tests/*.js` suite against the CLI.
+`run_corpus.sh` runs the upstream `quickjs/tests/*.js` suite against the CLI
+and reports `pass / fail / skip` (skips = generator/async-dependent tests,
+listed explicitly in the script).
 
 ## Design notes
 
@@ -74,12 +93,20 @@ cargo test --lib
   so re-entrant getter calls never alias the borrow checker. Cycles leak by
   design (no GC yet).
 - **`JSValue`** is an enum with `Rc<str>` strings — cheap clones, no GC barrier.
+- **Spans, not re-lexing**: the lexer records byte spans; function definitions
+  store `(Rc<str> source, file, span)` at creation, sliced lazily by
+  `Function.prototype.toString`. Errors capture frame rows (`name`, `file`,
+  `line`, `col`) from the live frame stack; `Error.prepareStackTrace` receives
+  CallSite objects at construction (quickjs-ng parity), stack overflow
+  deliberately skips it (`add_backtrace = false`).
 - **Microtasks**: promises enqueue jobs on `Context.jobs`; the script boundary
   (`eval_script`/`eval_program`) drains them.
-- **No FFI**: everything, including the regexp engine, is native Rust.
+- **No FFI, no `unsafe`**: everything, including the regexp engine, is native
+  Rust; the tree contains zero `unsafe` blocks and zero `extern` declarations.
+  Stack-overflow detection is the evaluator's own recursion depth guard.
 
 ## License
 
 Clean-room implementation; semantics follow ECMAScript. Upstream QuickJS
-(`quickjs/` in this workspace) is used only as a **test corpus**, its code is
-not linked nor copied.
+(`quickjs/` in this workspace, quickjs-ng) is used only as a **behavioral
+reference and test corpus**; its code is not linked nor copied.
