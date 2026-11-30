@@ -95,7 +95,7 @@ fn to_thrown(cx: &mut Context, e: JsError) -> JSValue {
         JsError::Throw(t) => t.0,
         JsError::Type(m) => cx.new_error("TypeError", &m),
         JsError::Range(m) => cx.new_error("RangeError", &m),
-        JsError::Reference(m) => cx.new_error("ReferenceError", &m),
+        JsError::Reference(m, _) => cx.new_error("ReferenceError", &m),
         JsError::Syntax(m, _) => cx.new_error("SyntaxError", &m),
         JsError::StackOverflow => cx.new_error("InternalError", "stack overflow"),
         JsError::OutOfMemory => cx.new_error("InternalError", "out of memory"),

@@ -62,6 +62,10 @@ fn to_string(cx: &mut Context, this: JSValue, _args: &[JSValue], _f: JSObject) -
     if let Prop::Data { value: JSValue::Str(src), .. } = cx.heap.own_prop(o, &PropKey::Atom(Atom::from("$src"))).cloned().unwrap_or(Prop::data(JSValue::Undefined, PropFlags::READ_ONLY)) {
         return Ok(JSValue::Str(src));
     }
+    // parsed JS functions return the exact source slice of their definition
+    if let Some(src) = cx.fn_source(o) {
+        return Ok(JSValue::Str(src));
+    }
     native_to_string(cx, o)
 }
 
@@ -146,6 +150,8 @@ fn bind(cx: &mut Context, this: JSValue, args: &[JSValue], _f: JSObject) -> JsRe
             class_ctor: false,
             fields: Rc::new(Vec::new()),
             arrow_this: None,
+            arrow_nt: None,
+            src: None,
         },
     });
     cx.define_value(f, pk("name"), JSValue::from(name.as_str()), PropFlags { writable: false, enumerable: false, configurable: true });
@@ -212,6 +218,7 @@ fn function_ctor(cx: &mut Context, _this_obj: JSObject, args: &[JSValue], _f: JS
         is_async: false,
         is_generator: false,
         is_expr_body: false,
+        span: (0, 0),
     };
     let env = Environment::new(None, true);
     for p in &def.params {

@@ -15,7 +15,7 @@ use std::rc::Rc;
 
 /// Tokenize a full source into tokens (contract used by the parser).
 pub fn tokenize(src: &str) -> JsResult<Vec<Token>> {
-    Lexer { s: src.as_bytes(), i: 0, line: 1, col: 1, lf: false, toks: Vec::new(), start_line: 1, start_col: 1, tmpl_head: true, interp: 0, brace_depth: 0, brace_stack: Vec::new() }.run()
+    Lexer { s: src.as_bytes(), i: 0, line: 1, col: 1, lf: false, toks: Vec::new(), start_line: 1, start_col: 1, start_i: 0, tmpl_head: true, interp: 0, brace_depth: 0, brace_stack: Vec::new() }.run()
 }
 
 pub fn keyword_of(s: &str) -> Option<Keyword> {
@@ -52,6 +52,7 @@ struct Lexer<'a> {
     toks: Vec<Token>,
     start_line: u32,
     start_col: u32,
+    start_i: usize,
     /// next template chunk starts a literal (head:true)
     tmpl_head: bool,
     /// number of open `${ ... }` interpolations (nesting-aware)
@@ -106,6 +107,8 @@ impl<'a> Lexer<'a> {
             kind,
             loc: Loc { line: self.start_line, col: self.start_col },
             lf: self.lf,
+            start: self.start_i as u32,
+            end: self.i as u32,
         });
         self.lf = false;
     }
@@ -118,6 +121,7 @@ impl<'a> Lexer<'a> {
             self.skip_trivia()?;
             self.start_line = self.line;
             self.start_col = self.col;
+            self.start_i = self.i;
             let b = match self.ch() {
                 None => break,
                 Some(b) => b,
@@ -149,6 +153,7 @@ impl<'a> Lexer<'a> {
         }
         self.start_line = self.line;
         self.start_col = self.col;
+        self.start_i = self.i;
         self.mk(TokenKind::EOF);
         Ok(self.toks)
     }
@@ -254,6 +259,12 @@ impl<'a> Lexer<'a> {
             && !matches!(self.at(1), Some(c) if is_id_start(c));
         if bigint {
             self.bump();
+        } else {
+            // quickjs: an identifier glued to a number literal (`123bcd`) is
+            // an "invalid number literal" SyntaxError at the token's start.
+            if matches!(self.ch(), Some(c) if is_id_part(c) || c >= 0x80) {
+                return Err(self.err("invalid number literal"));
+            }
         }
         let text = std::str::from_utf8(&self.s[start..self.i]).map_err(|_| self.err("invalid utf-8 in number"))?;
         if bigint {
@@ -266,10 +277,12 @@ impl<'a> Lexer<'a> {
     }
 
     fn decimal_tail(&mut self) {
+        let mut seen_dot = false;
         while let Some(b) = self.ch() {
             if b.is_ascii_digit() || b == b'_' {
                 self.bump();
-            } else if b == b'.' {
+            } else if b == b'.' && !seen_dot {
+                seen_dot = true;
                 self.bump();
                 while let Some(b2) = self.ch() {
                     if b2.is_ascii_digit() || b2 == b'_' {

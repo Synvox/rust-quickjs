@@ -101,7 +101,7 @@ fn eval_fn(cx: &mut Context, _this: JSValue, args: &[JSValue], _f: JSObject) -> 
     match args.first() {
         Some(v @ JSValue::Str(_)) => {
             let src = v.as_str().unwrap().to_string();
-            crate::runtime::eval_script(cx, &src, "<eval>")
+            crate::runtime::eval_script(cx, &src, "<input>")
         }
         Some(v) => Ok(v.clone()),
         None => Ok(JSValue::Undefined),

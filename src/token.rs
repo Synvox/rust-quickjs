@@ -311,11 +311,15 @@ impl Keyword {
     }
 }
 
-/// A token with its source location.
+/// A token with its source location and byte span.
 #[derive(Clone, Debug)]
 pub struct Token {
     pub kind: TokenKind,
     pub loc: Loc,
     /// `on new line` flag for ASI.
     pub lf: bool,
+    /// first byte offset of the token in its source (inclusive).
+    pub start: u32,
+    /// one past the last byte of the token (exclusive).
+    pub end: u32,
 }

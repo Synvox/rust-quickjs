@@ -58,6 +58,7 @@ pub fn install(cx: &mut Context, realm: &mut Realm) {
     let error_ctor = make_ctor(cx, "Error", 1, base, fn_proto, fn_proto);
     realm.error_protos.insert("Error", base);
     attach_ctor(cx, realm, "Error", error_ctor.clone());
+    install_callsite(cx, realm, error_ctor.clone());
 
     // subclass ctors inherit the Error *constructor* (native engines:
     // Object.getPrototypeOf(TypeError) === Error), so `TypeError instanceof
@@ -100,6 +101,94 @@ fn make_ctor(cx: &mut Context, name: &'static str, length: usize, proto: JSObjec
     let ts = native(cx, "toString", 0, error_to_string, fn_proto);
     def(cx, proto, "toString", ts, INSTANCE);
     ctor_v
+}
+
+// ——— CallSite + Error.prepareStackTrace ———
+
+/// Install the CallSite prototype (the objects `Error.prepareStackTrace`
+/// receives) and the `prepareStackTrace` accessor on the `Error` ctor (the
+/// storage lives on the `Context`, mirroring quickjs-ng's ctx slot).
+pub fn install_callsite(cx: &mut Context, realm: &mut Realm, error_ctor: JSValue) {
+    let proto = cx.alloc_proto(ObjKind::Ordinary, "CallSite", Some(realm.object_proto));
+    let def = |cx: &mut Context, proto: JSObject, name: &str, f: crate::context::NativeFn| {
+        let g = cx.new_native_fn(name, 0, f, JSValue::Undefined);
+        let k = PropKey::Atom(cx.intern(name));
+        cx.define_value(proto, k, g, INSTANCE);
+    };
+    let proto_o = proto;
+    def(cx, proto_o, "getFileName", cs_get_file);
+    def(cx, proto_o, "getLineNumber", cs_get_line);
+    def(cx, proto_o, "getColumnNumber", cs_get_col);
+    def(cx, proto_o, "getFunctionName", cs_get_fname);
+    def(cx, proto_o, "isNative", cs_is_native);
+    def(cx, proto_o, "isConstructor", cs_is_ctor);
+    let tt = PropKey::Symbol(cx.realm().wks.to_string_tag.as_symbol().unwrap());
+    cx.define_value(proto, tt, JSValue::from("CallSite"), PropFlags { writable: false, enumerable: false, configurable: true });
+    cx.callsite_proto = Some(proto);
+
+    // Error.prepareStackTrace: get/set over the Context slot
+    let g = cx.new_native_fn("get prepareStackTrace", 0, cs_get_prepare, JSValue::Undefined);
+    let st = cx.new_native_fn("set prepareStackTrace", 1, cs_set_prepare, JSValue::Undefined);
+    let k = PropKey::Atom(cx.intern("prepareStackTrace"));
+    cx.define_accessor(error_ctor.as_object().unwrap(), k, g, st, PropFlags { writable: false, enumerable: false, configurable: true });
+}
+
+fn cs_slots(cx: &Context, this: JSValue) -> Option<(JSObject,)> {
+    let o = this.as_object()?;
+    match cx.heap.get(o) {
+        Some(ObjectData::Ordinary { .. }) => Some((o,)),
+        _ => None,
+    }
+}
+
+fn cs_slot(cx: &mut Context, o: JSObject, key: &str) -> JSValue {
+    let k = PropKey::Atom(cx.intern(key));
+    cx.heap.own_prop(o, &k).map(|p| match p {
+        Prop::Data { value, .. } => value.clone(),
+        _ => JSValue::Undefined,
+    }).unwrap_or(JSValue::Undefined)
+}
+
+fn cs_get_file(cx: &mut Context, this: JSValue, _a: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
+    let o = this.as_object().ok_or_else(|| JsError::type_err("not a CallSite"))?;
+    let v = cs_slot(cx, o, "$file");
+    Ok(if v.is_undefined() { JSValue::Null } else { v })
+}
+fn cs_get_line(cx: &mut Context, this: JSValue, _a: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
+    let o = this.as_object().ok_or_else(|| JsError::type_err("not a CallSite"))?;
+    let v = cs_slot(cx, o, "$line");
+    Ok(if v.is_undefined() { JSValue::Null } else { v })
+}
+fn cs_get_col(cx: &mut Context, this: JSValue, _a: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
+    let o = this.as_object().ok_or_else(|| JsError::type_err("not a CallSite"))?;
+    let v = cs_slot(cx, o, "$col");
+    Ok(if v.is_undefined() { JSValue::Null } else { v })
+}
+fn cs_get_fname(cx: &mut Context, this: JSValue, _a: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
+    let o = this.as_object().ok_or_else(|| JsError::type_err("not a CallSite"))?;
+    Ok(cs_slot(cx, o, "$fname"))
+}
+fn cs_is_native(cx: &mut Context, this: JSValue, _a: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
+    let o = this.as_object().ok_or_else(|| JsError::type_err("not a CallSite"))?;
+    Ok(bool_slot(cx, o, "$native"))
+}
+fn cs_is_ctor(cx: &mut Context, this: JSValue, _a: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
+    let o = this.as_object().ok_or_else(|| JsError::type_err("not a CallSite"))?;
+    Ok(bool_slot(cx, o, "$ctor"))
+}
+/// Boolean hidden slot of a CallSite (absent ⇒ false).
+fn bool_slot(cx: &mut Context, o: JSObject, key: &str) -> JSValue {
+    match cs_slot(cx, o, key) {
+        JSValue::Bool(b) => JSValue::Bool(b),
+        _ => JSValue::Bool(false),
+    }
+}
+fn cs_get_prepare(cx: &mut Context, _this: JSValue, _a: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
+    Ok(cx.error_prepare_stack.clone())
+}
+fn cs_set_prepare(cx: &mut Context, _this: JSValue, args: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
+    cx.error_prepare_stack = args.first().cloned().unwrap_or(JSValue::Undefined);
+    Ok(JSValue::Undefined)
 }
 
 fn native(cx: &mut Context, name: &str, length: usize, call: crate::context::NativeFn, fn_proto: JSObject) -> JSValue {
@@ -148,12 +237,9 @@ fn init_instance(cx: &mut Context, o: JSObject, kind: &'static str, msg: Option<
         def(cx, o, "message", v, INSTANCE);
     }
     def(cx, o, "name", JSValue::from(kind), INSTANCE);
-    let stack = match msg {
-        Some(m) if !m.is_empty() => format!("{kind}: {m}"),
-        _ => kind.to_string(),
-    };
-    let sv = JSValue::from(Rc::<str>::from(stack.as_str()));
-    def(cx, o, "stack", sv, INSTANCE);
+    // header + `    at …` rows of the live JS frames (header alone when no
+    // frames are live); honors Error.prepareStackTrace like quickjs-ng.
+    cx.apply_stack(JSValue::Object(o), kind, msg.unwrap_or(""), None);
 }
 
 /// Dense-array fast path, then the generic iterator protocol.

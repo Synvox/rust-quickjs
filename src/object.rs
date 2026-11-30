@@ -240,6 +240,9 @@ pub struct FnBody {
     pub is_async: bool,
     pub is_generator: bool,
     pub is_expr_body: bool,
+    /// byte span of this function's definition in its source; `(0, 0)` for
+    /// synthesized bodies (class constructors, `Function()` ctor wrappers).
+    pub span: (u32, u32),
 }
 
 /// Function payload flavors.
@@ -271,7 +274,7 @@ impl std::fmt::Debug for FnFlavor {
     }
 }
 
-/// A JS function object payload.
+/// A JS function payload.
 #[derive(Clone, Debug)]
 pub struct FnData {
     pub flavor: FnFlavor,
@@ -284,6 +287,21 @@ pub struct FnData {
     pub fields: Rc<Vec<crate::ast::ClassField>>,
     /// captured `this` at creation for arrow functions
     pub arrow_this: Option<JSValue>,
+    /// `new.target` captured at creation for arrow functions (inherited)
+    pub arrow_nt: Option<JSValue>,
+    /// exact source text span, captured at creation from the defining script
+    /// (`None` for native and synthesized functions).
+    pub src: Option<Rc<FnSpan>>,
+}
+
+/// A function's definition site inside its source text: `src` owns (or
+/// shares) the full text of the script; `span` is the byte range of the
+/// whole function definition. `file` is the script's name for stack rows.
+#[derive(Clone, Debug)]
+pub struct FnSpan {
+    pub src: Rc<str>,
+    pub file: Rc<str>,
+    pub span: (u32, u32),
 }
 
 /// Array payload. `elems` is the dense buffer of materialized slots;

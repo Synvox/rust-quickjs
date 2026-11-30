@@ -19,7 +19,7 @@ pub enum JsError {
     /// raised as `new TypeError(msg)` at the boundary
     Type(String),
     Range(String),
-    Reference(String),
+    Reference(String, crate::ast::Loc),
     Syntax(String, crate::ast::Loc),
     /// stack-overflow guard
     StackOverflow,
@@ -41,7 +41,14 @@ impl JsError {
 
     #[inline]
     pub fn reference_err(msg: impl Into<String>) -> JsError {
-        JsError::Reference(msg.into())
+        JsError::Reference(msg.into(), crate::ast::Loc::UNKNOWN)
+    }
+
+    /// `ReferenceError` pinned to the referencing token's position (the stack
+    /// row for an undefined-global must carry that column).
+    #[inline]
+    pub fn reference_err_at(msg: impl Into<String>, loc: crate::ast::Loc) -> JsError {
+        JsError::Reference(msg.into(), loc)
     }
 
     #[inline]
@@ -54,6 +61,17 @@ impl JsError {
         JsError::Throw(Thrown(v))
     }
 
+    /// Pin the referencing token's position onto a `ReferenceError` (typed
+    /// engine errors raised deep in scope lookup gain their stack row from
+    /// this at promotion time). Other kinds keep their own position.
+    #[inline]
+    pub fn with_loc(self, loc: crate::ast::Loc) -> JsError {
+        match self {
+            JsError::Reference(m, _) => JsError::Reference(m, loc),
+            other => other,
+        }
+    }
+
     /// The value an uncaught error surfaces (typed kinds become strings here;
     /// `Context`-aware upgrade to error objects happens at `eval_program`).
     pub fn thrown_value(&self) -> JSValue {
@@ -61,11 +79,22 @@ impl JsError {
             JsError::Throw(t) => t.0.clone(),
             JsError::Type(m)
             | JsError::Range(m)
-            | JsError::Reference(m)
+            | JsError::Reference(m, _)
             | JsError::Syntax(m, _) => JSValue::Str(std::rc::Rc::from(m.as_str())),
             JsError::StackOverflow => JSValue::Str(std::rc::Rc::from("Maximum call stack size exceeded")),
             JsError::OutOfMemory => JSValue::Str(std::rc::Rc::from("out of memory")),
             JsError::Flow(_) => JSValue::Undefined,
+        }
+    }
+
+    /// The position pinned to a typed engine error: the offending token of a
+    /// `SyntaxError`, the referencing site of a `ReferenceError`. `None` when
+    /// the site is unknown (`Loc::UNKNOWN`).
+    #[inline]
+    pub fn loc(&self) -> Option<crate::ast::Loc> {
+        match self {
+            JsError::Syntax(_, l) | JsError::Reference(_, l) if l.line != 0 || l.col != 0 => Some(*l),
+            _ => None,
         }
     }
 
@@ -74,7 +103,7 @@ impl JsError {
         match self {
             JsError::Type(m) => Some(("TypeError", m.clone())),
             JsError::Range(m) => Some(("RangeError", m.clone())),
-            JsError::Reference(m) => Some(("ReferenceError", m.clone())),
+            JsError::Reference(m, _) => Some(("ReferenceError", m.clone())),
             JsError::Syntax(m, _) => Some(("SyntaxError", m.clone())),
             JsError::StackOverflow => Some(("RangeError", "Maximum call stack size exceeded".to_string())),
             JsError::OutOfMemory => Some(("InternalError", "out of memory".to_string())),
@@ -89,7 +118,7 @@ impl fmt::Display for JsError {
             JsError::Syntax(m, loc) => write!(f, "SyntaxError: {m} ({}:{})", loc.line, loc.col),
             JsError::Type(m) => write!(f, "TypeError: {m}"),
             JsError::Range(m) => write!(f, "RangeError: {m}"),
-            JsError::Reference(m) => write!(f, "ReferenceError: {m}"),
+            JsError::Reference(m, _) => write!(f, "ReferenceError: {m}"),
             JsError::StackOverflow => write!(f, "RangeError: Maximum call stack size exceeded"),
             JsError::OutOfMemory => write!(f, "InternalError: out of memory"),
             JsError::Throw(t) => match &t.0 {

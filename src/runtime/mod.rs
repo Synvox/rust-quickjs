@@ -116,7 +116,7 @@ impl Environment {
         }
         if let Some((_, slot)) = self.vars.borrow().iter().find(|(n, _)| n == name) {
             if !slot.initialized {
-                return Err(JsError::Reference(format!("Cannot access '{}' before initialization", name.as_str())));
+                return Err(JsError::reference_err(format!("Cannot access '{}' before initialization", name.as_str())));
             }
             return Ok(slot.value.clone());
         }
@@ -134,7 +134,7 @@ impl Environment {
                 if cx.has(JSValue::Object(g), k.clone())? {
                     cx.get(JSValue::Object(g), k)
                 } else {
-                    Err(JsError::Reference(format!("'{}' is not defined", name.as_str())))
+                    Err(JsError::reference_err(format!("'{}' is not defined", name.as_str())))
                 }
             }
         }
@@ -165,10 +165,10 @@ impl Environment {
         let _ = &v;
         if let Some((_, slot)) = self.vars.borrow_mut().iter_mut().find(|(n, _)| n == name) {
             if !slot.initialized {
-                return Err(JsError::Reference(format!("Cannot access '{}' before initialization", name.as_str())));
+                return Err(JsError::reference_err(format!("Cannot access '{}' before initialization", name.as_str())));
             }
             if slot.kind == SlotKind::Const {
-                return Err(JsError::Reference("Assignment to constant variable.".to_string()));
+                return Err(JsError::type_err("Assignment to constant variable."));
             }
             slot.value = v;
             return Ok(());
@@ -182,7 +182,7 @@ impl Environment {
             Some(p) => p.set(cx, name, v, strict),
             None => {
                 if strict {
-                    Err(JsError::Reference(format!("'{}' is not defined", name.as_str())))
+                    Err(JsError::reference_err(format!("'{}' is not defined", name.as_str())))
                 } else {
                     let g = cx.realm().global;
                     cx.set(JSValue::Object(g), JSValue::from(name.as_str()), v, false)
@@ -227,9 +227,23 @@ impl ExecCtx {
     }
 }
 
-/// Evaluate a script: parse, hoist, run top-level statements.
+/// Evaluate a script: parse, hoist, run top-level statements. The script's
+/// text becomes the active span source; stack rows report against `filename`
+/// (`<input>` for eval, the path for CLI files). Syntax/Reference failures
+/// upgrade while `<input>` is still current so their row names the eval text.
 pub fn eval_script(cx: &mut Context, src: &str, filename: &str) -> JsResult<JSValue> {
-    cx.filename = Rc::from(filename);
+    let rc_src: Rc<str> = Rc::from(src);
+    cx.begin_src(rc_src.clone(), Rc::from(filename));
+    let r = match eval_script_inner(cx, &rc_src, filename) {
+        Ok(v) => Ok(v),
+        Err(e @ (JsError::Syntax(..) | JsError::Reference(..))) => Err(cx.upgraded(e)),
+        Err(e) => Err(e),
+    };
+    cx.end_src();
+    r
+}
+
+fn eval_script_inner(cx: &mut Context, src: &str, filename: &str) -> JsResult<JSValue> {
     let program = crate::parser::parse_script(cx, src)?;
     if !program.imports.is_empty() || !program.exports.is_empty() {
         eval_module(cx, &program, filename)?;
@@ -472,9 +486,17 @@ pub fn load_module(cx: &mut Context, path: &str) -> JsResult<JSValue> {
     let src = std::fs::read_to_string(path)
         .map_err(|e| JsError::type_err(format!("cannot open module {}: {}", path, e)))?;
     let prog = crate::parser::parse_script(cx, &src)?;
-    eval_module(cx, &prog, path)
+    cx.begin_src(Rc::from(""), Rc::from(path));
+    let r = eval_module(cx, &prog, path);
+    cx.end_src();
+    r
 }
 
+
+/// Location carried by a statement, for frame ticks / stack rows.
+fn st_loc(st: &crate::ast::Stmt) -> crate::ast::Loc {
+    crate::runtime::eval::st_loc(st)
+}
 
 /// Run an already-parsed program in the global environment.
 pub fn eval_program(cx: &mut Context, program: &Program) -> JsResult<JSValue> {
@@ -484,6 +506,7 @@ pub fn eval_program(cx: &mut Context, program: &Program) -> JsResult<JSValue> {
     ec.in_strict = program.strict || cx.strict;
     let mut result = JSValue::Undefined;
     for st in &program.stmts {
+        cx.tick_frame(st_loc(st));
         match eval_stmt(cx, &mut ec, st) {
             Ok(v) => result = v,
             Err(JsError::Flow(f)) => match f {
@@ -639,6 +662,7 @@ pub fn make_function(cx: &mut Context, def: &crate::ast::FunctionDef, env: Rc<En
         is_async: def.is_async,
         is_generator: def.is_generator,
         is_expr_body: def.is_expr_body,
+        span: def.span,
     };
 
     let arrow_this = if def.is_arrow { Some(env_this_placeholder()) } else { None };

@@ -102,7 +102,7 @@ struct Parser<'a> {
 impl<'a> Parser<'a> {
     fn new(cx: &'a mut Context, mut t: Vec<Token>) -> Parser<'a> {
         if t.is_empty() {
-            t.push(Token { kind: TokenKind::EOF, loc: Loc::UNKNOWN, lf: false });
+            t.push(Token { kind: TokenKind::EOF, loc: Loc::UNKNOWN, lf: false, start: 0, end: 0 });
         }
         Parser { cx, t, p: 0, strict: false, depth: Rc::new(std::cell::Cell::new(0)), no_in: false, has_with: false }
     }
@@ -192,6 +192,19 @@ impl<'a> Parser<'a> {
     }
     fn loc(&self) -> Loc {
         self.cur().loc
+    }
+    /// byte offset just past the last consumed token (`self.p - 1`'s `end`):
+    /// the `end` half of a span for a construct that just finished parsing.
+    fn end_of_prev(&self) -> u32 {
+        if self.p == 0 {
+            self.t.first().map(|t| t.start).unwrap_or(0)
+        } else {
+            self.t[self.p.min(self.t.len() - 1) - 1].end
+        }
+    }
+    /// start offset of the token at index `q` (clamped).
+    fn start_at(&self, q: usize) -> u32 {
+        self.t[q.min(self.t.len() - 1)].start
     }
     fn syn(&self, m: &str) -> JsError {
         JsError::syntax(m, self.loc())
@@ -309,15 +322,16 @@ impl<'a> Parser<'a> {
                 Keyword::Break => self.jump_stmt(false),
                 Keyword::Continue => self.jump_stmt(true),
                 Keyword::Function => {
-                    let mut f = self.function(Some(false), false)?;
+                    let mut f = self.function(Some(false), false, self.start_at(self.p))?;
                     if f.name.is_none() {
                         return Err(self.syn_at("function declaration requires a name", loc));
                     }
                     Ok(Stmt::FunctionDef(Rc::new(f)))
                 }
                 Keyword::Async if self.ahead(1).kind == TokenKind::Keyword(Keyword::Function) && !self.ahead(1).lf => {
+                    let start_off = self.start_at(self.p);
                     self.p += 1;
-                    let mut f = self.function(Some(true), false)?;
+                    let mut f = self.function(Some(true), false, start_off)?;
                     if f.name.is_none() {
                         return Err(self.syn_at("function declaration requires a name", loc));
                     }
@@ -857,10 +871,11 @@ impl<'a> Parser<'a> {
         let decl;
         if self.eat_kw(Keyword::Default) {
             decl = if self.at_kw(Keyword::Function) {
-                ExportDecl::DefaultFunc(Rc::new(self.function(Some(false), false)?))
+                ExportDecl::DefaultFunc(Rc::new(self.function(Some(false), false, self.start_at(self.p))?))
             } else if self.at_kw(Keyword::Async) && self.ahead(1).kind == TokenKind::Keyword(Keyword::Function) && !self.ahead(1).lf {
+                let start_off = self.start_at(self.p);
                 self.p += 1;
-                ExportDecl::DefaultFunc(Rc::new(self.function(Some(true), false)?))
+                ExportDecl::DefaultFunc(Rc::new(self.function(Some(true), false, start_off)?))
             } else if self.at_kw(Keyword::Class) {
                 ExportDecl::DefaultClass(Rc::new(self.class()?))
             } else {
@@ -901,10 +916,11 @@ impl<'a> Parser<'a> {
             self.semi()?;
             decl = ExportDecl::Var { decls, kind };
         } else if self.at_kw(Keyword::Function) {
-            decl = ExportDecl::Func(Rc::new(self.function(Some(false), false)?));
+            decl = ExportDecl::Func(Rc::new(self.function(Some(false), false, self.start_at(self.p))?));
         } else if self.at_kw(Keyword::Async) && self.ahead(1).kind == TokenKind::Keyword(Keyword::Function) && !self.ahead(1).lf {
+            let start_off = self.start_at(self.p);
             self.p += 1;
-            decl = ExportDecl::Func(Rc::new(self.function(Some(true), false)?));
+            decl = ExportDecl::Func(Rc::new(self.function(Some(true), false, start_off)?));
         } else if self.at_kw(Keyword::Class) {
             decl = ExportDecl::Class(Rc::new(self.class()?));
         } else {
@@ -980,10 +996,11 @@ impl<'a> Parser<'a> {
             let nxt = &self.t[(j + 1).min(self.t.len() - 1)];
             if nxt.kind == TokenKind::Arrow && !nxt.lf {
                 let name = ident_text(&at.kind).unwrap_or_default();
+                let start_off = self.t[if is_async { self.p } else { j }].start;
                 self.p = j + 2;
                 let a = self.intern(&name);
                 let params = vec![FormalParam { pattern: ParamPattern::Ident(a), default: None, rest: false }];
-                return self.finish_arrow(params, is_async, loc).map(Some);
+                return self.finish_arrow(params, is_async, loc, start_off).map(Some);
             }
             return Ok(None);
         }
@@ -1015,11 +1032,12 @@ impl<'a> Parser<'a> {
             return Ok(None);
         }
         // commit
+        let start_off = self.t[if is_async { self.p } else { j }].start;
         self.p = j + 1;
         let params = self.arrow_params()?;
         self.expect(TokenKind::RParen)?;
         self.expect(TokenKind::Arrow)?;
-        self.finish_arrow(params, is_async, loc).map(Some)
+        self.finish_arrow(params, is_async, loc, start_off).map(Some)
     }
 
     fn arrow_params(&mut self) -> JsResult<Vec<FormalParam>> {
@@ -1043,7 +1061,7 @@ impl<'a> Parser<'a> {
         Ok(params)
     }
 
-    fn finish_arrow(&mut self, params: Vec<FormalParam>, is_async: bool, loc: Loc) -> JsResult<Expr> {
+    fn finish_arrow(&mut self, params: Vec<FormalParam>, is_async: bool, loc: Loc, start_off: u32) -> JsResult<Expr> {
         let saved_no_in = std::mem::replace(&mut self.no_in, false);
         let saved_depth = self.depth.replace(1);
         let saved_strict = self.strict;
@@ -1073,6 +1091,7 @@ impl<'a> Parser<'a> {
                 is_strict: strict,
                 scope,
                 loc,
+                span: (start_off, self.end_of_prev()),
             }),
             loc,
         ))
@@ -1484,6 +1503,11 @@ impl<'a> Parser<'a> {
                 _ => break,
             }
         }
+        // `new super` is not valid: `super(...)` is a call, not something
+        // `new` applies to. `new super.K(...)` (member above) is fine.
+        if matches!(callee, Expr::Super(_)) {
+            return Err(self.syn_at("invalid use of 'super'", loc));
+        }
         let args = if self.at(TokenKind::LParen) { self.call_args()? } else { Vec::new() };
         Ok(Expr::New { callee: Box::new(callee), args, loc })
     }
@@ -1551,10 +1575,10 @@ impl<'a> Parser<'a> {
                 Ok(Expr::Array { items, loc: tk.loc })
             }
             TokenKind::LBrace => self.object_literal(),
-            TokenKind::Keyword(Keyword::Function) => Ok(Expr::Function(Rc::new(self.function(None, false)?), tk.loc)),
+            TokenKind::Keyword(Keyword::Function) => Ok(Expr::Function(Rc::new(self.function(None, false, tk.start)?), tk.loc)),
             TokenKind::Keyword(Keyword::Async) if self.ahead(1).kind == TokenKind::Keyword(Keyword::Function) && !self.ahead(1).lf => {
                 self.p += 1;
-                Ok(Expr::Function(Rc::new(self.function(Some(true), false)?), tk.loc))
+                Ok(Expr::Function(Rc::new(self.function(Some(true), false, tk.start)?), tk.loc))
             }
             TokenKind::Keyword(Keyword::Class) => Ok(Expr::Class(Rc::new(self.class()?), tk.loc)),
             TokenKind::Keyword(Keyword::This) => {
@@ -1602,6 +1626,7 @@ impl<'a> Parser<'a> {
                 self.p += 1;
                 is_gen = true;
             } else if self.at_kw(Keyword::Get) && self.name_follows(1) {
+
                 self.p += 1;
                 getset = Some(true);
             } else if self.at_kw(Keyword::Set) && self.name_follows(1) {
@@ -1616,7 +1641,7 @@ impl<'a> Parser<'a> {
                 if is_gen && getset.is_some() {
                     return Err(self.syn_at("accessor cannot be a generator", tk.loc));
                 }
-                let mut f = self.method_body(is_async, is_gen)?;
+                let mut f = self.method_body(is_async, is_gen, tk.start)?;
                 f.name = None;
                 let kind = match getset {
                     Some(true) => {
@@ -1738,7 +1763,7 @@ impl<'a> Parser<'a> {
     /// `function` decl/expr. `async` preset by caller; generator from `*`.
     /// `name_ctx`: Some(true)=declaration (name required), Some(false)=export
     /// default (name optional), None=expression.
-    fn function(&mut self, is_async: Option<bool>, _force: bool) -> JsResult<FunctionDef> {
+    fn function(&mut self, is_async: Option<bool>, _force: bool, start_off: u32) -> JsResult<FunctionDef> {
         let _d = self.enter()?;
         let is_async = is_async.unwrap_or(false);
         let loc = self.expect_kw(Keyword::Function)?;
@@ -1767,11 +1792,11 @@ impl<'a> Parser<'a> {
             check_params_strict(&params, loc)?;
         }
         let scope = scope_of(&params, &body.stmts, strict, false);
-        Ok(FunctionDef { name, params, body, is_arrow: false, is_async, is_generator: is_gen, is_expr_body: false, is_strict: strict, scope, loc })
+        Ok(FunctionDef { name, params, body, is_arrow: false, is_async, is_generator: is_gen, is_expr_body: false, is_strict: strict, scope, loc, span: (start_off, self.end_of_prev()) })
     }
 
     /// body of an object/class method: `(params) { ... }`
-    fn method_body(&mut self, is_async: bool, is_gen: bool) -> JsResult<FunctionDef> {
+    fn method_body(&mut self, is_async: bool, is_gen: bool, start_off: u32) -> JsResult<FunctionDef> {
         let _d = self.enter()?;
         let loc = self.loc();
         let params = self.formals()?;
@@ -1781,7 +1806,7 @@ impl<'a> Parser<'a> {
             check_params_strict(&params, loc)?;
         }
         let scope = scope_of(&params, &body.stmts, strict, false);
-        Ok(FunctionDef { name: None, params, body, is_arrow: false, is_async, is_generator: is_gen, is_expr_body: false, is_strict: strict, scope, loc })
+        Ok(FunctionDef { name: None, params, body, is_arrow: false, is_async, is_generator: is_gen, is_expr_body: false, is_strict: strict, scope, loc, span: (start_off, self.end_of_prev()) })
     }
 
     fn formals(&mut self) -> JsResult<Vec<FormalParam>> {
@@ -1810,6 +1835,7 @@ impl<'a> Parser<'a> {
     fn class(&mut self) -> JsResult<ClassDecl> {
         let _d = self.enter()?;
         let loc = self.expect_kw(Keyword::Class)?;
+        let start_off = self.start_at(self.p.wrapping_sub(1));
         let name = match self.ident() {
             Some((a, _)) => {
                 self.p += 1;
@@ -1834,7 +1860,7 @@ impl<'a> Parser<'a> {
             }
         }
         let scope = scope_of(&[], &mdefs, self.strict, false);
-        Ok(ClassDecl { name, super_class, elements, scope, loc })
+        Ok(ClassDecl { name, super_class, elements, scope, loc, span: (start_off, self.end_of_prev()) })
     }
 
     /// extends expression: no class-body / argument lookahead traps.
@@ -1881,6 +1907,7 @@ impl<'a> Parser<'a> {
     fn class_element(&mut self) -> JsResult<ClassElement> {
         let _d = self.enter()?;
         let loc = self.loc();
+        let head_start = self.start_at(self.p);
         let mut is_static = false;
         let mut is_gen = false;
         let mut is_async = false;
@@ -1915,7 +1942,7 @@ impl<'a> Parser<'a> {
         }
         let key = self.prop_key()?;
         if self.at(TokenKind::LParen) {
-            let mut f = self.method_body(is_async, is_gen)?;
+            let mut f = self.method_body(is_async, is_gen, head_start)?;
             if let Some(is_get) = getset {
                 if is_get && !f.params.is_empty() {
                     return Err(self.syn_at("getter cannot have parameters", loc));

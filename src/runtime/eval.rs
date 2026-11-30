@@ -112,6 +112,7 @@ fn unstage_new_target(func: JSObject) {
 
 /// Evaluate one statement; its completion value.
 pub fn eval_stmt(cx: &mut Context, ec: &mut ExecCtx, st: &Stmt) -> JsResult<JSValue> {
+    cx.tick_frame(st_loc(st));
     match st {
         Stmt::Expr { expr, .. } => eval_expr(cx, ec, expr),
         Stmt::Block(b) => eval_block(cx, ec, b),
@@ -331,7 +332,11 @@ fn eval_for(cx: &mut Context, ec: &mut ExecCtx, f: &ForStmt) -> JsResult<JSValue
         return if f.is_of {
             let src = eval_expr(cx, ec, iter_expr)?;
             let it = cx.get_iterator(src)?;
-            run_enumeration(cx, ec, target, &f.body, Some(it), None)
+            // quickjs destructures a non-array head value inline: the
+            // pattern opens iterators while binding, then OP_iterator_close
+            // (behind OP_source_loc at the loop position) closes them
+            let destructure = matches!(target, AssignTarget::Pattern(Pattern::Array { .. }, _));
+            run_enumeration(cx, ec, target, &f.body, Some(it), None, f.loc, destructure)
         } else {
             let v = eval_expr(cx, ec, iter_expr)?;
             if v.is_undefined() || v.is_null() {
@@ -339,7 +344,7 @@ fn eval_for(cx: &mut Context, ec: &mut ExecCtx, f: &ForStmt) -> JsResult<JSValue
             }
             let o = cx.to_object(v)?;
             let keys = cx.for_in_keys_trap(o)?;
-            run_enumeration(cx, ec, target, &f.body, None, Some(keys))
+            run_enumeration(cx, ec, target, &f.body, None, Some(keys), f.loc, false)
         };
     }
     let lexical = match &f.init {
@@ -423,7 +428,7 @@ fn carry_head(cx: &mut Context, base: &Rc<Environment>, prev: &Rc<Environment>, 
 /// Shared for-in / for-of driver. The AST carries no `VarKind` on
 /// enumeration heads, so an unbound head name is treated as a fresh `let`
 /// (per-iteration copies); otherwise the head assigns to what exists.
-fn run_enumeration(cx: &mut Context, ec: &mut ExecCtx, target: &AssignTarget, body: &Stmt, it: Option<JSObject>, keys: Option<Vec<JSValue>>) -> JsResult<JSValue> {
+fn run_enumeration(cx: &mut Context, ec: &mut ExecCtx, target: &AssignTarget, body: &Stmt, it: Option<JSObject>, keys: Option<Vec<JSValue>>, loop_loc: crate::ast::Loc, destructure: bool) -> JsResult<JSValue> {
     let names = crate::runtime::bind_names(target);
     let lexical = !matches!(target, AssignTarget::Member { .. }) && names.iter().any(|n| !ec.env.has(cx, n));
     // the spine installs `__proto__` enumerable on Object.prototype; the spec
@@ -432,6 +437,12 @@ fn run_enumeration(cx: &mut Context, ec: &mut ExecCtx, target: &AssignTarget, bo
     let base = if lexical { Environment::new(Some(ec.env.clone()), false) } else { ec.env.clone() };
     let mut prev = base.clone();
     let mut i: usize = 0;
+    let mut bubbled: Option<Flow> = None;
+    // quickjs nulls the iterator once `done` is seen (also when `next()`
+    // throws), so the loop's trailing close — OP_iterator_close behind
+    // OP_source_loc at the loop's own position — only fires when a
+    // break/throw abandons a live iterator.
+    let mut iter_done = false;
     loop {
         let v = if let Some(k) = &keys {
             match k.get(i) {
@@ -443,27 +454,66 @@ fn run_enumeration(cx: &mut Context, ec: &mut ExecCtx, target: &AssignTarget, bo
             }
         } else {
             match it {
-                Some(o) => match cx.iter_step(o) {
+                Some(o) if !iter_done => match cx.iter_step(o) {
                     Ok(Some(v)) => v,
-                    Ok(None) => break,
-                    Err(e) => return Err(e),
+                    Ok(None) => {
+                        iter_done = true;
+                        break;
+                    }
+                    Err(e) => {
+                        iter_done = true;
+                        return Err(e);
+                    }
                 },
-                None => break,
+                _ => break,
             }
         };
         let (mut child, mine) = loop_child(ec);
         child.env = if lexical { carry_head(cx, &base, &prev, &names) } else { prev.clone() };
-        bind_head_value(cx, &mut child, target, v, lexical)?;
+        if destructure {
+            // open the log window: iterators `bind_pattern` pulls from while
+            // destructuring the head value get closed at `loop_loc` below
+            cx.iter_log = Some(Vec::new());
+        }
+        let bind_r = bind_head_value(cx, &mut child, target, v, lexical);
+        if destructure {
+            let logged = cx.iter_log.take().unwrap_or_default();
+            for inner in logged {
+                if let Err(e) = cx.iterator_close(inner, bind_r.is_err(), loop_loc) {
+                    bind_r?;
+                    return Err(e);
+                }
+            }
+        }
+        bind_r?;
         match eval_stmt(cx, &mut child, body) {
             Ok(_) => {}
             Err(JsError::Flow(fl)) => match absorb_loop(mine.as_ref(), fl) {
                 LoopFlow::Break => break,
                 LoopFlow::Continue => {}
-                LoopFlow::Bubble(fl) => return Err(JsError::Flow(fl)),
+                LoopFlow::Bubble(fl2) => {
+                    bubbled = Some(fl2);
+                    break;
+                }
             },
             Err(e) => return Err(e),
         }
         prev = child.env.clone();
+    }
+    if !iter_done {
+        if let Some(o) = it {
+            // spec IteratorClose at the loop's position: the caller frame
+            // ticks to `loop_loc` before `return()` runs, so an error made
+            // inside `return()` reports the loop line as its caller row;
+            // after a bubbled throw the close is abrupt (`return()`'s own
+            // completion is discarded, the original error keeps unwinding)
+            cx.tick_frame(loop_loc);
+            let abrupt = matches!(bubbled, Some(Flow::Throw(_)));
+            cx.iterator_close(o, abrupt, loop_loc)?;
+        }
+    }
+    if let Some(fl) = bubbled {
+        return Err(JsError::Flow(fl));
     }
     Ok(JSValue::Undefined)
 }
@@ -551,11 +601,12 @@ fn completion_of(r: JsResult<JSValue>, cx: &mut Context) -> Completion {
     }
 }
 
-/// Upgrade a typed engine error into a real Error object for JS observers.
+/// Upgrade a typed engine error into a real Error object for JS observers,
+/// with `stack` rows from the live frames (and its pinned position, if any).
 fn upgraded(e: JsError, cx: &mut Context) -> JSValue {
-    match e.kind_message() {
-        Some((kind, msg)) => cx.new_error(kind, &msg),
-        None => e.thrown_value(),
+    match cx.upgraded(e) {
+        JsError::Throw(t) => t.0,
+        other => other.thrown_value(),
     }
 }
 
@@ -620,7 +671,7 @@ pub fn eval_expr_link(cx: &mut Context, ec: &mut ExecCtx, e: &Expr) -> JsResult<
         Expr::Number(n, _) => Ok(JSValue::Number(*n)),
         Expr::Str(s, _) => Ok(JSValue::Str(s.clone())),
         Expr::Null(_) => Ok(JSValue::Null),
-        Expr::Ident(a, _) => ec.env.get(cx, a),
+        Expr::Ident(a, l) => ec.env.get(cx, a).map_err(|e| e.with_loc(*l)),
         Expr::This(_) => Ok(ec.this.clone()),
         // bare `super`: the base constructor bound in derived-class ctor envs
         Expr::Super(_) => ec.env.get(cx, &Atom::from("super")),
@@ -679,8 +730,8 @@ pub fn eval_expr_link(cx: &mut Context, ec: &mut ExecCtx, e: &Expr) -> JsResult<
                 eval_expr(cx, ec, alt)
             }
         }
-        Expr::Call { callee, args, optional, .. } => eval_call(cx, ec, callee, args, *optional),
-        Expr::New { callee, args, .. } => {
+        Expr::Call { callee, args, optional, loc } => eval_call(cx, ec, callee, args, *optional, *loc),
+        Expr::New { callee, args, loc } => {
             let ctor = eval_expr_link(cx, ec, callee)?;
             if take_bail() {
                 return Ok(JSValue::Undefined);
@@ -691,7 +742,14 @@ pub fn eval_expr_link(cx: &mut Context, ec: &mut ExecCtx, e: &Expr) -> JsResult<
             }
             let argv = eval_args(cx, ec, args)?;
             stage_new_target(co, ctor.clone());
+            let js_ctor = cx.is_js_fn(co);
+            // quickjs sf->is_constructor: a JS ctor entered via `new` gets
+            // its frame inside the dispatch (call_obj), at this loc
+            if js_ctor {
+                cx.pending_frame = Some((*loc, true));
+            }
             let r = cx.construct(ctor.clone(), &argv, Some(ctor.clone()));
+            cx.pending_frame = None;
             unstage_new_target(co);
             r
         }
@@ -747,8 +805,22 @@ fn new_arrow(cx: &mut Context, ec: &ExecCtx, def: &crate::ast::FunctionDef) -> J
         is_async: def.is_async,
         is_generator: def.is_generator,
         is_expr_body: def.is_expr_body,
+        span: def.span,
     };
-    cx.new_function_js(body, Some(ec.env.clone()), def.name.clone(), Some(ec.this.clone()))
+    let f = cx.new_function_js(body, Some(ec.env.clone()), def.name.clone(), Some(ec.this.clone()));
+    if let Some(fo) = f.as_object() {
+        // arrows inherit [[HomeObject]] and `new.target` from the defining frame
+        let home = ec.cur_func.and_then(|cf| match cx.heap.get(cf) {
+            Some(ObjectData::Function { func, .. }) => func.home,
+            _ => None,
+        });
+        let nt = ec.new_target.clone();
+        if let Some(ObjectData::Function { func: fd, .. }) = cx.heap.get_mut(fo) {
+            fd.arrow_nt = Some(nt);
+            fd.home = home;
+        }
+    }
+    f
 }
 
 // ——— literals ———
@@ -1201,9 +1273,9 @@ fn eval_args(cx: &mut Context, ec: &mut ExecCtx, args: &[CallArg]) -> JsResult<V
     Ok(out)
 }
 
-fn eval_call(cx: &mut Context, ec: &mut ExecCtx, callee: &Expr, args: &[CallArg], optional: bool) -> JsResult<JSValue> {
+fn eval_call(cx: &mut Context, ec: &mut ExecCtx, callee: &Expr, args: &[CallArg], optional: bool, call_loc: crate::ast::Loc) -> JsResult<JSValue> {
     if let Expr::Super(_) = callee {
-        return eval_super_call(cx, ec, args);
+        return eval_super_call(cx, ec, args, call_loc);
     }
     // method call → receiver is the base; plain `f()` → this = undefined
     let mut this = JSValue::Undefined;
@@ -1253,6 +1325,15 @@ fn eval_call(cx: &mut Context, ec: &mut ExecCtx, callee: &Expr, args: &[CallArg]
             return Ok(src);
         }
     }
+    if let JSValue::Object(fo) = f {
+        if cx.is_js_fn(fo) {
+            // the callee's frame goes in call_obj at this call-site loc
+            cx.pending_frame = Some((call_loc, false));
+            let r = cx.call(f, this, &argv);
+            cx.pending_frame = None;
+            return r;
+        }
+    }
     cx.call(f, this, &argv)
 }
 
@@ -1268,6 +1349,19 @@ fn is_realm_eval(cx: &mut Context, f: &JSValue) -> bool {
 /// `var`/function declarations leak into the caller's var scope (sloppy),
 /// lexical bindings live in a fresh eval scope. Completion value semantics.
 fn direct_eval(cx: &mut Context, ec: &mut ExecCtx, src: &str) -> JsResult<JSValue> {
+    let rc_src: Rc<str> = Rc::from(src);
+    cx.begin_src(rc_src, Rc::from("<input>"));
+    let r = match direct_eval_inner(cx, ec, src) {
+        // a SyntaxError raised while parsing the eval text, or a ReferenceError
+        // pinned inside it, reports against `<input>` (still current here)
+        Err(e @ (JsError::Syntax(..) | JsError::Reference(..))) => Err(cx.upgraded(e)),
+        other => other,
+    };
+    cx.end_src();
+    r
+}
+
+fn direct_eval_inner(cx: &mut Context, ec: &mut ExecCtx, src: &str) -> JsResult<JSValue> {
     let program = crate::parser::parse_script(cx, src)?;
     let strict = program.strict || ec.in_strict;
     // sloppy: child of caller, non-var-scope so `var` finds the caller scope;
@@ -1283,6 +1377,9 @@ fn direct_eval(cx: &mut Context, ec: &mut ExecCtx, src: &str) -> JsResult<JSValu
     let mut ec2 = ExecCtx::new(eval_env, ec.this.clone());
     ec2.in_strict = strict;
     ec2.new_target = ec.new_target.clone();
+    // eval'd code runs in the *caller's* function frame (quickjs): `home`
+    // (`super`), strictness and the frame-name for stack rows carry over.
+    ec2.cur_func = ec.cur_func.clone();
     let mut result = JSValue::Undefined;
     for st in &program.stmts {
         match eval_stmt(cx, &mut ec2, st) {
@@ -1310,7 +1407,7 @@ fn super_member_get(cx: &mut Context, ec: &ExecCtx, prop: &MemberProp) -> JsResu
 }
 
 /// `super(...)`: invoke the base constructor on our allocated `this`.
-fn eval_super_call(cx: &mut Context, ec: &mut ExecCtx, args: &[CallArg]) -> JsResult<JSValue> {
+fn eval_super_call(cx: &mut Context, ec: &mut ExecCtx, args: &[CallArg], call_loc: crate::ast::Loc) -> JsResult<JSValue> {
     let argv = eval_args(cx, ec, args)?;
     let base = ec.env.get(cx, &Atom::from("super"))?;
     let bo = base.as_object().ok_or_else(|| JsError::type_err("Class has no base constructor"))?;
@@ -1321,7 +1418,9 @@ fn eval_super_call(cx: &mut Context, ec: &mut ExecCtx, args: &[CallArg]) -> JsRe
     if base_is_js {
         // plain call: `this` stays ours, `new.target` stays visible
         stage_new_target(bo, ec.new_target.clone());
+        cx.pending_frame = Some((call_loc, false));
         let r = cx.call(base, ec.this.clone(), &argv);
+        cx.pending_frame = None;
         unstage_new_target(bo);
         r?;
         return Ok(JSValue::Undefined);
@@ -1584,9 +1683,15 @@ fn eval_class(cx: &mut Context, ec: &mut ExecCtx, c: &ClassDecl) -> JsResult<JSV
         is_async: false,
         is_generator: false,
         is_expr_body: false,
+        span: c.span,
     });
     let ctor = cx.new_function_js((*body).clone(), Some(ctor_env.clone()), c.name.clone(), None);
     let ctor_o = ctor.as_object().unwrap();
+    // the constructor's [[HomeObject]] is the class prototype: `super.X` in
+    // its body (incl. `new super.K(...)`) resolves through it
+    if let Some(po) = cx.get(ctor.clone(), JSValue::from("prototype"))?.as_object() {
+        set_home(cx, &ctor, po);
+    }
     if let Some(n) = &c.name {
         ctor_env.define(n, VarSlot { value: ctor.clone(), kind: SlotKind::Const, initialized: true });
     }
@@ -1813,15 +1918,17 @@ pub fn eval_function(
     ec.in_strict = strict;
     ec.cur_func = Some(func);
     ec.new_target = take_new_target(func);
+    if ec.new_target.is_undefined() && body.is_arrow {
+        ec.new_target = cx.fn_arrow_nt(func).unwrap_or(JSValue::Undefined);
+    }
     if body.is_expr_body {
         if let Some(Stmt::Expr { expr, .. }) = body.body.stmts.first() {
             return eval_expr(cx, &mut ec, expr);
         }
     }
-    let mut result = JSValue::Undefined;
     for st in &body.body.stmts {
         match eval_stmt(cx, &mut ec, st) {
-            Ok(v) => result = v,
+            Ok(_) => {}
             Err(JsError::Flow(Flow::Return(v))) => return Ok(v),
             Err(JsError::Flow(Flow::Break(_))) | Err(JsError::Flow(Flow::Continue(_))) => {
                 return Err(JsError::type_err("Illegal break/continue in function body"))
@@ -1829,11 +1936,14 @@ pub fn eval_function(
             Err(e) => return Err(e),
         }
     }
-    Ok(result)
+    // quickjs JS_Call semantics: a normal completion yields `undefined` —
+    // only an explicit `return` produces a value (constructors returning the
+    // last statement's value would hijack `new` results otherwise).
+    Ok(JSValue::Undefined)
 }
 
 /// Location carried by a statement, for error reporting sites.
-fn st_loc(st: &Stmt) -> crate::ast::Loc {
+pub fn st_loc(st: &Stmt) -> crate::ast::Loc {
     match st {
         Stmt::Expr { loc, .. }
         | Stmt::Empty(loc)
@@ -2082,6 +2192,7 @@ mod tests {
             is_strict: false,
             scope: scope(),
             loc: L,
+            span: (0, 0),
         })
     }
     fn fun(name: Option<&str>, params: Vec<FormalParam>, body: Vec<Stmt>) -> Expr {
@@ -2112,7 +2223,7 @@ mod tests {
         ClassElement { key: PropKey::Ident(Atom::from(name)), kind: ClassElementKind::Field(ClassField { init: Some(init) }), is_static: true }
     }
     fn cls_stmt(name: &str, super_class: Option<Expr>, elements: Vec<ClassElement>) -> Stmt {
-        Stmt::ClassDef(Rc::new(ClassDecl { name: Some(Atom::from(name)), super_class, elements, scope: scope(), loc: L }))
+        Stmt::ClassDef(Rc::new(ClassDecl { name: Some(Atom::from(name)), super_class, elements, scope: scope(), loc: L, span: (0, 0) }))
     }
 
     // ——— harness ———
@@ -2361,7 +2472,7 @@ mod tests {
         // short-circuit: rhs never evaluated (`ghost` is undeclared)
         assert_eq!(n(ev0(&mut cx, log(LogicalOp::Or, num(1.0), id("ghost")))), 1.0);
         assert_eq!(n(ev0(&mut cx, log(LogicalOp::And, num(0.0), id("ghost")))), 0.0);
-        assert!(matches!(eval_expr(&mut cx, &mut root(), &log(LogicalOp::And, num(1.0), id("ghost"))), Err(JsError::Reference(_))));
+        assert!(matches!(eval_expr(&mut cx, &mut root(), &log(LogicalOp::And, num(1.0), id("ghost"))), Err(JsError::Reference(..))));
     }
 
     #[test]
@@ -2748,12 +2859,12 @@ mod tests {
         let mut ec = root();
         let use_then_decl = blk(vec![ex(id("x")), decl(VarKind::Let, "x", Some(num(1.0)))]);
         let r = eval_stmt(&mut cx, &mut ec, &use_then_decl);
-        assert!(matches!(r, Err(JsError::Reference(_))), "expected ReferenceError, got {r:?}");
+        assert!(matches!(r, Err(JsError::Reference(..))), "expected ReferenceError, got {r:?}");
         // typeof on a declared-but-TDZ name still throws
         let mut ec2 = root();
         declare_let(&[decl(VarKind::Let, "x", Some(num(1.0)))], &ec2.env);
         let r2 = eval_expr(&mut cx, &mut ec2, &un(UnaryOp::TypeOf, id("x")));
-        assert!(matches!(r2, Err(JsError::Reference(_))), "expected ReferenceError, got {r2:?}");
+        assert!(matches!(r2, Err(JsError::Reference(..))), "expected ReferenceError, got {r2:?}");
         // after initialization the binding is live
         let (_, mut ec3) = run(&mut cx, &[decl(VarKind::Let, "y", Some(num(2.0)))]);
         assert_eq!(n(ev(&mut cx, &mut ec3, id("y"))), 2.0);

@@ -32,8 +32,8 @@ fn real_main() -> i32 {
                 had_eval = true;
                 i += 1;
                 let src = args.get(i).cloned().unwrap_or_default();
-                if let Err(e) = run(&mut cx, &src, "<cmd>") {
-                    eprintln!("{}", report(&mut cx, e, "<cmd>"));
+                if let Err(e) = run(&mut cx, &src, "<input>") {
+                    eprintln!("{}", report(&mut cx, e, "<input>"));
                     return 1;
                 }
             }

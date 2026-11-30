@@ -111,12 +111,55 @@ pub struct Context {
     pub strict: bool,
     /// filename of the running script (for error stacks).
     pub filename: Rc<str>,
+    /// eval'd sources with live functions/frames (innermost last); JS
+    /// function spans resolve against the top at creation time.
+    pub(crate) src_stack: Vec<Rc<str>>,
+    /// filenames superseded by `src_stack` entries (restored on pop).
+    pub(crate) prev_files: Vec<Rc<str>>,
+    /// live JS call frames (innermost last); promotion of a typed engine
+    /// error reports against the innermost row.
+    pub(crate) frames: Vec<FrameRow>,
+    /// Loc/ctor recorded by the evaluator's dispatch nodes (`Call`, `New`,
+    /// `super()`) for the frame `call_obj` pushes for their callee (quickjs
+    /// frames every invocation once, inside JS_Call); builtin-dispatched
+    /// callbacks and iterator closes carry no loc and frame at `UNKNOWN`,
+    /// ticking to their first statement.
+    pub(crate) pending_frame: Option<(crate::ast::Loc, bool)>,
+    /// A script/module body frame was materialized by `tick_frame` and is
+    /// live until `end_src` pops it (quickjs JS_Eval runs the body in its
+    /// own frame).
+    pub(crate) body_frame: bool,
+    /// `Error.prepareStackTrace` (quickjs-ng `ctx->error_prepare_stack`).
+    pub(crate) error_prepare_stack: JSValue,
+    /// iterators opened while a destructuring for-of head binds: quickjs
+    /// closes the pattern's iterators at the loop's source_loc
+    /// (`OP_iterator_close` behind `OP_source_loc`); the driver opens this
+    /// window so iterators `bind_pattern` fetches inside it can be closed
+    /// there.
+    pub(crate) iter_log: Option<Vec<JSObject>>,
+    /// CallSite prototype (installed by `error::install_callsite`).
+    pub(crate) callsite_proto: Option<JSObject>,
     /// instantiated modules by resolved path (namespace objects).
     pub module_cache: std::collections::HashMap<Rc<str>, JSValue>,
     /// stack of modules currently being instantiated (cycle detection).
     pub module_stack: Vec<Rc<str>>,
     /// live envs of modules currently being instantiated (cycles share it).
     pub(crate) module_envs: std::collections::HashMap<Rc<str>, Rc<crate::runtime::Environment>>,
+}
+
+/// One live call frame: name of the callee (`None` when anonymous),
+/// source file, and the position of the call (or, for the innermost frame of
+/// a promoted typed error, the position of the failing operation). A
+/// `native` frame has no source position (file/line/col are sentinel 0 and
+/// render `at fn (native)`); `ctor` marks a frame entered via `new`.
+#[derive(Clone, Debug)]
+pub struct FrameRow {
+    pub name: Option<Rc<str>>,
+    pub file: Rc<str>,
+    pub line: u32,
+    pub col: u32,
+    pub native: bool,
+    pub ctor: bool,
 }
 
 /// Enqueued microtask (Promise reaction, etc.).
@@ -141,7 +184,15 @@ impl Context {
             call_depth: 0,
             stack_limit: 8192,
             strict: false,
-            filename: Rc::from("<eval>"),
+            filename: Rc::from("<input>"),
+            src_stack: Vec::new(),
+            prev_files: Vec::new(),
+            frames: Vec::new(),
+            pending_frame: None,
+            body_frame: false,
+            error_prepare_stack: JSValue::Undefined,
+            iter_log: None,
+            callsite_proto: None,
             module_cache: std::collections::HashMap::new(),
             module_stack: Vec::new(),
             module_envs: std::collections::HashMap::new(),
@@ -212,7 +263,296 @@ impl Context {
         }
     }
 
-    // ——— construction sugar ———
+    // ——— source spans & stack frames ———
+
+    /// Push an eval'd source as the active one; JS functions created while it
+    /// is active capture their definition spans from it (function_source.js).
+    pub(crate) fn begin_src(&mut self, src: Rc<str>, file: Rc<str>) {
+        self.src_stack.push(src);
+        self.prev_files.push(std::mem::replace(&mut self.filename, file));
+    }
+
+    pub(crate) fn end_src(&mut self) {
+        self.src_stack.pop();
+        if let Some(f) = self.prev_files.pop() {
+            self.filename = f;
+        }
+        // pop the script/module body frame materialized by tick_frame
+        if std::mem::take(&mut self.body_frame) {
+            if let Some(f) = self.frames.last() {
+                if !f.native && f.name.is_none() {
+                    self.frames.pop();
+                }
+            }
+        }
+    }
+
+    /// Push a JS call frame at `loc` (the call site); its position ticks
+    /// forward with each statement executed in the callee (`tick_frame`).
+    /// An unnamed row renders `    at file:line:col`; `ctor` marks frames
+    /// entered via `new` (quickjs `sf->is_constructor`).
+    pub(crate) fn push_frame(&mut self, callee: JSObject, loc: crate::ast::Loc, ctor: bool) {
+        let name = match self.heap.get(callee) {
+            Some(ObjectData::Function { func: fd, .. }) => fd.name.as_ref().map(|a| a.0.clone()),
+            _ => None,
+        };
+        self.frames.push(FrameRow { name, file: self.filename.clone(), line: loc.line, col: loc.col, native: false, ctor });
+    }
+
+    /// Push a native frame (`at fn (native)`): a builtin running over live
+    /// JS frames gets a positionless row instead of invisibility, and its
+    /// CallSite reports `null` file/line/col with `isNative()` true.
+    pub(crate) fn push_native_frame(&mut self, callee: JSObject, ctor: bool) {
+        let name = match self.heap.get(callee) {
+            Some(ObjectData::Function { func: fd, .. }) => fd.name.clone().map(|a| a.0),
+            _ => None,
+        };
+        self.frames.push(FrameRow { name, file: Rc::from(""), line: 0, col: 0, native: true, ctor });
+    }
+
+    pub(crate) fn pop_frame(&mut self) {
+        self.frames.pop();
+    }
+
+    /// True when the object is a JS (non-native) function: it needs a JS
+    /// stack frame while running.
+    pub fn is_js_fn(&self, o: JSObject) -> bool {
+        matches!(self.heap.get(o), Some(ObjectData::Function { func, .. }) if matches!(func.flavor, FnFlavor::Js(_)))
+    }
+
+    /// True when the object is a native function/constructor (no source
+    /// spans; renders `(native)`).
+    pub fn is_native_fn(&self, o: JSObject) -> bool {
+        matches!(self.heap.get(o), Some(ObjectData::Function { func, .. }) if matches!(func.flavor, FnFlavor::Native { .. } | FnFlavor::NativeCtor { .. }))
+    }
+
+    /// The exact source text slice of a JS function (`toString`), resolved
+    /// from its captured span; `None` for native/synthesized functions.
+    pub(crate) fn fn_source(&self, o: JSObject) -> Option<Rc<str>> {
+        let fd = match self.heap.get(o) {
+            Some(ObjectData::Function { func, .. }) => func,
+            _ => return None,
+        };
+        let sp = fd.src.as_ref()?;
+        let (a, b) = (sp.span.0 as usize, (sp.span.1 as usize).min(sp.src.len()));
+        if a >= b || !sp.src.is_char_boundary(a) || !sp.src.is_char_boundary(b) {
+            return None;
+        }
+        Some(Rc::from(&sp.src[a..b]))
+    }
+
+    /// Tick the innermost scripted frame's position to the running
+    /// statement's loc (native frames carry no position). Inside an active
+    /// eval/script window (`src_stack`) the script/module body runs in its
+    /// own frame (quickjs `JS_Eval`): unnamed, materialized on the first
+    /// statement, so natives and iterator closes invoked from top-level code
+    /// have the body's row as their caller; `end_src` pops it.
+    #[inline]
+    pub(crate) fn tick_frame(&mut self, loc: crate::ast::Loc) {
+        match self.frames.iter_mut().rev().find(|f| !f.native) {
+            Some(f) => {
+                f.line = loc.line;
+                f.col = loc.col;
+            }
+            None if !self.src_stack.is_empty() => {
+                self.frames.push(FrameRow { name: None, file: self.filename.clone(), line: loc.line, col: loc.col, native: false, ctor: false });
+                self.body_frame = true;
+            }
+            None => {}
+        }
+    }
+
+    /// Rewrite the innermost scripted frame's position (call-site fixes,
+    /// pinned error rows reuse the same slot).
+    #[inline]
+    pub(crate) fn set_innermost(&mut self, loc: crate::ast::Loc) {
+        if let Some(f) = self.frames.iter_mut().rev().find(|f| !f.native) {
+            f.line = loc.line;
+            f.col = loc.col;
+        }
+    }
+
+    /// Render rows for a captured frame list (newest first).
+    pub(crate) fn stack_rows_of(&self, rows: &[FrameRow]) -> String {
+        let mut out = String::new();
+        for f in rows.iter() {
+            if f.native {
+                match &f.name {
+                    Some(n) if !n.is_empty() => out.push_str(&format!("    at {} (native)\n", n)),
+                    _ => out.push_str("    at native\n"),
+                }
+            } else {
+                match &f.name {
+                    Some(n) if !n.is_empty() => out.push_str(&format!("    at {} ({}:{}:{})\n", n, f.file, f.line, f.col)),
+                    _ => out.push_str(&format!("    at {}:{}:{}\n", f.file, f.line, f.col)),
+                }
+            }
+        }
+        out
+    }
+
+    /// Render `    at name (file:line:col)` rows for the live frames, newest
+    /// first (`    at file:line:col` for anonymous ones,
+    /// `    at name (native)` for natives).
+    pub(crate) fn stack_rows(&self) -> String {
+        let mut out = String::new();
+        for f in self.frames.iter().rev() {
+            if f.native {
+                match &f.name {
+                    Some(n) if !n.is_empty() => out.push_str(&format!("    at {} (native)\n", n)),
+                    _ => out.push_str("    at native\n"),
+                }
+            } else {
+                match &f.name {
+                    Some(n) if !n.is_empty() => out.push_str(&format!("    at {} ({}:{}:{})\n", n, f.file, f.line, f.col)),
+                    _ => out.push_str(&format!("    at {}:{}:{}\n", f.file, f.line, f.col)),
+                }
+            }
+        }
+        out
+    }
+
+    /// Snapshot the live frames as CallSite objects, newest first.
+    pub(crate) fn callsites(&mut self) -> Vec<JSValue> {
+        let rows: Vec<FrameRow> = self.frames.iter().rev().cloned().collect();
+        rows.into_iter().map(|r| self.make_callsite(r)).collect()
+    }
+
+    /// Capture the definition span of a freshly created JS function from the
+    /// active source (the text is shared by Rc; sliced only by `toString`).
+    /// `(0, 0)` spans (synthesized functions) carry no span.
+    /// `new.target` captured on an arrow function at creation (arrows
+    /// inherit the enclosing function's).
+    pub(crate) fn fn_arrow_nt(&self, func: JSObject) -> Option<JSValue> {
+        match self.heap.get(func) {
+            Some(ObjectData::Function { func: fd, .. }) => fd.arrow_nt.clone(),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn fn_span(&self, span: (u32, u32)) -> Option<Rc<FnSpan>> {
+        if span == (0, 0) {
+            return None;
+        }
+        let top = self.src_stack.last()?;
+        Some(Rc::new(FnSpan { src: top.clone(), file: self.filename.clone(), span }))
+    }
+
+    pub(crate) fn make_callsite(&mut self, row: FrameRow) -> JSValue {
+        let FrameRow { name, file, line, col, native, ctor } = row;
+        let o = self.heap.alloc(ObjectData::Ordinary {
+            shape: Shape::new(ObjKind::Ordinary, Atom::from("CallSite")),
+            proto: self.callsite_proto,
+            props: PropMap::new(),
+        });
+        let hidden = PropFlags::HIDDEN;
+        // native frames have no source position: null, not the sentinel 0
+        if native {
+            self.define_value(o, PropKey::Atom(Atom::from("$file")), JSValue::Null, hidden);
+            self.define_value(o, PropKey::Atom(Atom::from("$line")), JSValue::Null, hidden);
+            self.define_value(o, PropKey::Atom(Atom::from("$col")), JSValue::Null, hidden);
+        } else {
+            self.define_value(o, PropKey::Atom(Atom::from("$file")), JSValue::Str(file), hidden);
+            self.define_value(o, PropKey::Atom(Atom::from("$line")), JSValue::number(line as f64), hidden);
+            self.define_value(o, PropKey::Atom(Atom::from("$col")), JSValue::number(col as f64), hidden);
+        }
+        self.define_value(o, PropKey::Atom(Atom::from("$fname")), name.map(JSValue::Str).unwrap_or(JSValue::Null), hidden);
+        self.define_value(o, PropKey::Atom(Atom::from("$native")), JSValue::Bool(native), hidden);
+        self.define_value(o, PropKey::Atom(Atom::from("$ctor")), JSValue::Bool(ctor), hidden);
+        JSValue::Object(o)
+    }
+
+    /// Give an error object its `stack`: `"Kind: msg"` + `    at …` rows
+    /// (newest first), honoring `Error.prepareStackTrace` (which receives
+    /// CallSite objects; a non-string return becomes the stack verbatim).
+    /// `pinned` (a parse/reference failure position inside the current eval)
+    /// becomes the innermost row.
+    pub(crate) fn apply_stack(&mut self, e: JSValue, kind: &str, msg: &str, pinned: Option<crate::ast::Loc>) {
+        self.apply_stack_prepare(e, kind, msg, pinned, true);
+    }
+
+    /// The live frames newest first.
+    fn snapshot_frames(&self) -> Vec<FrameRow> {
+        self.frames.iter().rev().cloned().collect()
+    }
+
+    /// `allow_prepare=false` is the stack-overflow path: quickjs-ng raises
+    /// `JS_ThrowStackOverflow` with `add_backtrace=false`, so an unwinding
+    /// overflow never reaches `Error.prepareStackTrace` — its `stack` is the
+    /// plain header + rows.
+    pub(crate) fn apply_stack_prepare(&mut self, e: JSValue, kind: &str, msg: &str, pinned: Option<crate::ast::Loc>, allow_prepare: bool) {
+        let Some(o) = e.as_object() else { return };
+        let header = if msg.is_empty() { kind.to_string() } else { format!("{kind}: {msg}") };
+        let prepare = self.error_prepare_stack.clone();
+        let callable = allow_prepare && matches!(&prepare, JSValue::Object(po) if self.is_callable(*po));
+        let rows = self.snapshot_frames();
+        let render_plain = |cx: &mut Self, s: String| -> String {
+            let mut out = s;
+            if let Some(l) = pinned {
+                out.push('\n');
+                out.push_str(&format!("    at {}:{}:{}\n", cx.filename, l.line, l.col));
+            }
+            let body = cx.stack_rows_of(&rows);
+            if !body.is_empty() {
+                if pinned.is_none() {
+                    out.push('\n');
+                }
+                out.push_str(&body);
+            }
+            out
+        };
+        if !callable {
+            let v = JSValue::from(Rc::<str>::from(render_plain(self, header.clone()).as_str()));
+            self.define_value(o, PropKey::Atom(Atom::from("stack")), v, PropFlags::HIDDEN);
+            return;
+        }
+        let mut sites: Vec<JSValue> = Vec::with_capacity(rows.len() + 1);
+        if let Some(l) = pinned {
+            sites.push(self.make_callsite(FrameRow { name: None, file: self.filename.clone(), line: l.line, col: l.col, native: false, ctor: false }));
+        }
+        for r in rows.iter() {
+            sites.push(self.make_callsite(r.clone()));
+        }
+        let arr = self.new_array_of(sites);
+        let err = JSValue::Object(o);
+        let msg_v = JSValue::from(Rc::<str>::from(header.as_str()));
+        let v = match self.call(prepare, err, &[msg_v, arr]) {
+            Ok(JSValue::Str(s)) => JSValue::from(Rc::<str>::from(s.as_ref())),
+            Ok(v) => v,
+            Err(_) => JSValue::from(Rc::<str>::from(render_plain(self, header).as_str())),
+        };
+        self.define_value(o, PropKey::Atom(Atom::from("stack")), v, PropFlags::HIDDEN);
+    }
+
+
+    /// Upgrade a typed engine error into a real Error object carrying the live
+    /// stack rows. A pinned position (parse/reference failure inside eval)
+    /// rewrites the innermost row when the failure has no JS frame of its
+    /// own yet (the eval'd script runs without entering a function).
+    pub(crate) fn upgraded(&mut self, e: JsError) -> JsError {
+        match e.kind_message() {
+            Some((kind, msg)) => {
+                let mut pinned = e.loc();
+                // A runtime error inside the innermost frame's own file
+                // rewrites that frame's position (quickjs reports the failing
+                // pc of the current frame); anything else prepends its row.
+                if let Some(l) = pinned {
+                    let same_file = self.frames.last().map(|f| &*f.file == &*self.filename).unwrap_or(false);
+                    if same_file {
+                        self.set_innermost(l);
+                        pinned = None;
+                    }
+                }
+                let obj = self.new_error(kind, &msg);
+                // stack overflow: quickjs raises it with add_backtrace=false,
+                // so prepare never runs (bug904)
+                let allow_prepare = !matches!(e, JsError::StackOverflow);
+                self.apply_stack_prepare(obj.clone(), kind, &msg, pinned, allow_prepare);
+                JsError::Throw(crate::error::Thrown(obj))
+            }
+            None => e,
+        }
+    }
 
     pub fn new_object(&mut self, proto: Option<JSObject>) -> JSValue {
         JSValue::Object(self.heap.alloc(ObjectData::Ordinary {
@@ -280,6 +620,7 @@ impl Context {
         let length = body.params.iter().filter(|p| !p.rest && p.default.is_none()).count();
         let is_arrow = body.is_arrow;
         let is_gen = body.is_generator;
+        let body_span = body.span;
         let proto_obj = self.new_plain();
         let po = proto_obj.as_object().unwrap();
         let fproto = self.realm.function_proto;
@@ -297,6 +638,8 @@ impl Context {
                 class_ctor: false,
                 fields: Rc::new(Vec::new()),
                 arrow_this,
+                arrow_nt: None,
+                src: self.fn_span(body_span),
             },
         });
         if !is_arrow && !is_gen {
@@ -330,6 +673,8 @@ impl Context {
                 class_ctor: false,
                 fields: Rc::new(Vec::new()),
                 arrow_this: None,
+                arrow_nt: None,
+                src: None,
             },
         });
         let nk = PropKey::Atom(self.intern("name"));
@@ -362,6 +707,8 @@ impl Context {
                 class_ctor: false,
                 fields: Rc::new(Vec::new()),
                 arrow_this: None,
+                arrow_nt: None,
+                src: None,
             },
         });
         let po = self.alloc_proto(pk, pc, Some(self.realm.object_proto));
@@ -1433,12 +1780,33 @@ impl Context {
             _ => return Err(JsError::type_err("not a function")),
         };
         match d {
-            D::Native(f) => f(self, this, args, func),
+            D::Native(f) => {
+                // quickjs `js_call_c_function` pushes a (positionless) stack
+                // frame whenever script is live: builtins become `(native)`
+                // rows and `isNative()` CallSites instead of vanishing.
+                let framed = !self.frames.is_empty();
+                if framed {
+                    self.push_native_frame(func, false);
+                }
+                let r = f(self, this, args, func);
+                if framed {
+                    self.pop_frame();
+                }
+                r
+            }
             D::Js(body, env, arrow_this) => {
                 let this = if body.is_arrow { arrow_this.unwrap_or(this) } else { this };
+                // quickjs JS_CallInternal frames every JS invocation: the
+                // evaluator's dispatch nodes record the call-site loc in
+                // `pending_frame`; builtin-dispatched callbacks (map's
+                // callback, iterator return()) carry none and frame at
+                // UNKNOWN, ticking to their first executed statement.
+                let (loc, ctor) = self.pending_frame.take().unwrap_or((crate::ast::Loc::UNKNOWN, false));
+                self.push_frame(func, loc, ctor);
                 self.call_depth += 1;
                 let r = crate::runtime::eval_function(self, func, this, args, env, &body);
                 self.call_depth -= 1;
+                self.pop_frame();
                 r
             }
             D::Recurse(t, bt, full) => self.call_obj(t, bt, &full),
@@ -1536,7 +1904,40 @@ impl Context {
             return Err(JsError::type_err("value is not iterable"));
         }
         let it = self.call(m, v, &[])?;
-        self.to_object(it)
+        let it = self.to_object(it)?;
+        // log for the destructuring-close window the for-of driver opens
+        if let Some(l) = &mut self.iter_log {
+            l.push(it);
+        }
+        Ok(it)
+    }
+
+    /// quickjs-ng `JS_IteratorClose` (upstream bcac5c2): call `it.return()`
+    /// when present; `OP_iterator_close` is preceded by `OP_source_loc` at
+    /// the loop position, so the frame that resumes here ticks to
+    /// `close_loc` before `return()` runs — an error made inside `return()`
+    /// reports the loop's line as its caller row. `abrupt` (unwinding an
+    /// existing exception) swallows this close's own completion; a normal
+    /// close propagates a throw or a non-object result.
+    pub(crate) fn iterator_close(&mut self, it: JSObject, abrupt: bool, close_loc: crate::ast::Loc) -> JsResult<()> {
+        let m = match self.get(JSValue::Object(it), JSValue::from("return")) {
+            Ok(m) => m,
+            Err(e) => return if abrupt { Ok(()) } else { Err(e) },
+        };
+        if m.is_nullish() {
+            return Ok(());
+        }
+        self.tick_frame(close_loc);
+        let r = self.call(m, JSValue::Object(it), &[]);
+        match r {
+            Ok(v) if abrupt => {
+                let _ = v;
+                Ok(())
+            }
+            Ok(v) if v.is_object() => Ok(()),
+            Ok(_) => Err(JsError::type_err("iterator return() must return an object")),
+            Err(e) => return if abrupt { Ok(()) } else { Err(e) },
+        }
     }
 
     pub fn iter_step(&mut self, it: JSObject) -> JsResult<Option<JSValue>> {

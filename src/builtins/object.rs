@@ -73,6 +73,8 @@ fn make_ctor(cx: &mut Context, realm: &Realm) -> JSValue {
             class_ctor: false,
             fields: Rc::new(Vec::new()),
             arrow_this: None,
+            arrow_nt: None,
+            src: None,
         },
     });
     cx.define_value(f, pk("prototype"), JSValue::Object(realm.object_proto), PropFlags { writable: true, enumerable: false, configurable: false });

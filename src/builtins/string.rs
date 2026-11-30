@@ -815,11 +815,19 @@ fn starts_with(cx: &mut Context, this: JSValue, a: &[JSValue], front: bool) -> J
         let pos = clamp_pos(cx, a.get(1), su.len())?;
         Ok(JSValue::Bool(pos + nu.len() <= su.len() && su[pos..pos + nu.len()] == nu[..]))
     } else {
-        let raw = arg_int(cx, a.get(1))?;
-        let end = if raw.is_nan() || raw <= 0.0 {
-            0
-        } else {
-            (raw as usize).min(su.len())
+        // spec `endsWith(searchString[, endPosition = len])`: the position
+        // defaults to the string's length (absent or `undefined`), clamped
+        // into `0..=len`; NaN or negative collapses to 0
+        let end = match a.get(1) {
+            None | Some(JSValue::Undefined) => su.len(),
+            Some(v) => {
+                let raw = cx.to_number(v.clone()).map(to_integer)?;
+                if raw.is_nan() || raw <= 0.0 {
+                    0
+                } else {
+                    (raw as usize).min(su.len())
+                }
+            }
         };
         Ok(JSValue::Bool(nu.len() <= end && su[end - nu.len()..end] == nu[..]))
     }

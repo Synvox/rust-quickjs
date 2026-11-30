@@ -224,6 +224,10 @@ pub struct FunctionDef {
     pub is_strict: bool,
     pub scope: Rc<FunctionScope>,
     pub loc: Loc,
+    /// byte span of the whole definition in its source (start of `function`/
+    /// first param token .. end of the closing `}` or body expression).
+    /// `(0, 0)` means no source span (synthesized functions).
+    pub span: (u32, u32),
 }
 
 #[derive(Clone, Debug)]
@@ -247,6 +251,8 @@ pub struct ClassDecl {
     pub elements: Vec<ClassElement>,
     pub scope: Rc<FunctionScope>,
     pub loc: Loc,
+    /// byte span of the whole class definition; `(0, 0)` when synthesized.
+    pub span: (u32, u32),
 }
 
 #[derive(Clone, Debug)]
