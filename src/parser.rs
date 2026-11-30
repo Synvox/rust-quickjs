@@ -596,21 +596,28 @@ impl<'a> Parser<'a> {
             self.p += 1;
             let decls = self.for_declarators()?;
             if self.eat_kw(Keyword::In) {
-                let target = head_target(&decls)?;
-                let iter = self.expression()?;
-                self.no_in = saved_no_in;
-                self.expect(TokenKind::RParen)?;
-                let body = self.parse_statement()?;
-                return self.wrap_var_init_decl(decls, kind, target, iter, body, false, is_await, loc);
+                // sloppy `for (var k = init in it)`: bind init first, iterate k
+                if decls.len() == 1 && decls[0].init.is_some() {
+                    let target = AssignTarget::Ident(atom_of_target(&decls[0].target)?, loc);
+                    let iter = self.expression()?;
+                    self.no_in = saved_no_in;
+                    self.expect(TokenKind::RParen)?;
+                    let body = self.parse_statement()?;
+                    return self.wrap_var_init_decl(decls, kind, target, iter, body, false, is_await, loc);
+                }
+                enumerate = Some((head_target(&decls)?, self.expression()?));
             } else if self.at_word("of") {
                 self.p += 1;
                 is_of = true;
-                let target = head_target(&decls)?;
-                let iter = self.expression()?;
-                self.no_in = saved_no_in;
-                self.expect(TokenKind::RParen)?;
-                let body = self.parse_statement()?;
-                return self.wrap_var_init_decl(decls, kind, target, iter, body, true, is_await, loc);
+                if decls.len() == 1 && decls[0].init.is_some() {
+                    let target = AssignTarget::Ident(atom_of_target(&decls[0].target)?, loc);
+                    let iter = self.expression()?;
+                    self.no_in = saved_no_in;
+                    self.expect(TokenKind::RParen)?;
+                    let body = self.parse_statement()?;
+                    return self.wrap_var_init_decl(decls, kind, target, iter, body, true, is_await, loc);
+                }
+                enumerate = Some((head_target(&decls)?, self.expression()?));
             } else {
                 self.require_initializers(&decls, kind)?;
                 init = Some(ForInit::Var { decls, kind });
@@ -2114,6 +2121,14 @@ fn param_pattern(t: AssignTarget) -> ParamPattern {
         AssignTarget::Ident(a, _) => ParamPattern::Ident(a),
         AssignTarget::Pattern(p, _) => ParamPattern::Destruct(p),
         AssignTarget::Member { loc, .. } => ParamPattern::Destruct(Pattern::Ident(Atom::from(format!("<member {}:{}>", loc.line, loc.col).as_str()))),
+    }
+}
+
+/// Identifier atom of a simple loop-head declarator target.
+fn atom_of_target(t: &AssignTarget) -> JsResult<Atom> {
+    match t {
+        AssignTarget::Ident(a, _) => Ok(a.clone()),
+        _ => Err(JsError::syntax("invalid for-in/of head", Loc::UNKNOWN)),
     }
 }
 

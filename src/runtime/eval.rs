@@ -517,14 +517,12 @@ fn eval_switch(cx: &mut Context, ec: &mut ExecCtx, disc: &Expr, cases: &[SwitchC
     child.env = env;
     let mut idx = first;
     while idx < cases.len() {
-        // `switch` absorbs unlabeled break; labeled flow belongs to owners above
+        // `switch` absorbs unlabeled `break` ONLY — `continue` belongs to the
+        // enclosing loop and bubbles; so does labeled flow for outer owners.
         match run_seq(cx, &mut child, &cases[idx].body) {
             Ok(_) => {}
-            Err(JsError::Flow(f)) => match absorb_loop(None, f) {
-                LoopFlow::Break => break,
-                LoopFlow::Continue => {}
-                LoopFlow::Bubble(f) => return Err(JsError::Flow(f)),
-            },
+            Err(JsError::Flow(Flow::Break(None))) => break,
+            Err(JsError::Flow(f)) => return Err(JsError::Flow(f)),
             Err(e) => return Err(e),
         }
         idx += 1;

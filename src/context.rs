@@ -1168,16 +1168,27 @@ impl Context {
                     | ObjectData::Promise { props, .. } => props,
                     _ => return out,
                 };
+                let mut strs: Vec<JSValue> = Vec::new();
+                let mut syms: Vec<JSValue> = Vec::new();
+                let mut idx_keys: Vec<u32> = Vec::new();
                 for (k, p) in props.iter() {
                     if !p.flags().enumerable {
                         continue;
                     }
                     match k {
-                        PropKey::Atom(a) => out.push(JSValue::Str(a.0.clone())),
-                        PropKey::Index(i) => out.push(JSValue::from(std::rc::Rc::<str>::from(i.to_string().as_str()))),
-                        PropKey::Symbol(s) => out.push(JSValue::Object(s)),
+                        PropKey::Atom(a) => strs.push(JSValue::Str(a.0.clone())),
+                        PropKey::Index(i) => idx_keys.push(i),
+                        PropKey::Symbol(s) => syms.push(JSValue::Object(s)),
                     }
                 }
+                // spec OrdinaryOwnPropertyKeys: integer keys ascending, then
+                // string keys in insertion order, then symbols.
+                idx_keys.sort_unstable();
+                for i in idx_keys {
+                    out.push(JSValue::from(std::rc::Rc::<str>::from(i.to_string().as_str())));
+                }
+                out.extend(strs);
+                out.extend(syms);
                 // string wrapper char indices
                 if let ObjectData::Wrapper { prim: JSValue::Str(s), .. } = od {
                     for i in 0..utf16_len(s) {
@@ -1238,23 +1249,109 @@ impl Context {
 
     /// for-in key set: enumerable own keys up the prototype chain.
     pub fn for_in_keys(&mut self, o: JSObject) -> Vec<JSValue> {
-        let mut out = Vec::new();
+        let mut out: Vec<JSValue> = Vec::new();
         let mut seen: Vec<String> = Vec::new();
         let mut cur = Some(o);
         while let Some(c) = cur {
-            for k in self.own_keys(c) {
-                if let JSValue::Str(s) = &k {
-                    let key: String = s.as_ref().into();
-                    if seen.contains(&key) {
-                        continue;
-                    }
+            let (enums, nonenums) = self.own_keys_partition(c);
+            // spec EnumerateObjectProperties: first encounter of a key wins —
+            // it is marked seen whatever its enumerability, but only yielded
+            // when enumerable at that level (own non-enumerables hide proto's).
+            for k in enums.iter() {
+                let key = Self::for_in_key_id(k);
+                if !seen.contains(&key) {
+                    seen.push(key);
+                    out.push(k.clone());
+                }
+            }
+            for k in nonenums.iter() {
+                let key = Self::for_in_key_id(k);
+                if !seen.contains(&key) {
                     seen.push(key);
                 }
-                out.push(k);
             }
             cur = self.heap.proto_of(c).flatten();
         }
         out
+    }
+
+    fn for_in_key_id(v: &JSValue) -> String {
+        match v {
+            JSValue::Str(s) => s.as_ref().into(),
+            JSValue::Object(o) => format!("@sym{}", o.idx),
+            JSValue::Number(n) => n.to_string(),
+            _ => String::new(),
+        }
+    }
+
+    /// (enumerable, non-enumerable) own keys in spec order.
+    fn own_keys_partition(&mut self, o: JSObject) -> (Vec<JSValue>, Vec<JSValue>) {
+        let mut enums = Vec::new();
+        let mut nonenums = Vec::new();
+        match self.heap.get(o) {
+            Some(ObjectData::Array { data, props, .. }) => {
+                for i in 0..data.length as usize {
+                    enums.push(JSValue::from(std::rc::Rc::<str>::from(i.to_string().as_str())));
+                }
+                for (k, p) in props.iter() {
+                    let is_len = matches!(&k, PropKey::Atom(a) if a.as_str() == "length");
+                    if is_len {
+                        continue;
+                    }
+                    let id = match k {
+                        PropKey::Atom(a) => JSValue::Str(a.0.clone()),
+                        PropKey::Index(i) => JSValue::from(std::rc::Rc::<str>::from(i.to_string().as_str())),
+                        PropKey::Symbol(s) => JSValue::Object(s),
+                    };
+                    if p.flags().enumerable {
+                        enums.push(id);
+                    } else {
+                        nonenums.push(id);
+                    }
+                }
+            }
+            Some(od) => {
+                let props = match od {
+                    ObjectData::Ordinary { props, .. }
+                    | ObjectData::Function { props, .. }
+                    | ObjectData::Error { props, .. }
+                    | ObjectData::Wrapper { props, .. }
+                    | ObjectData::Date { props, .. }
+                    | ObjectData::RegExp { props, .. }
+                    | ObjectData::Map { props, .. }
+                    | ObjectData::Set { props, .. }
+                    | ObjectData::Weak { props, .. }
+                    | ObjectData::ArrayBuffer { props, .. }
+                    | ObjectData::TypedArray { props, .. }
+                    | ObjectData::DataView { props, .. }
+                    | ObjectData::Promise { props, .. } => props,
+                    _ => return (enums, nonenums),
+                };
+                let mut strs: Vec<(JSValue, bool)> = Vec::new();
+                let mut idx_keys: Vec<(u32, bool)> = Vec::new();
+                let mut syms: Vec<(JSValue, bool)> = Vec::new();
+                for (k, p) in props.iter() {
+                    match k {
+                        PropKey::Atom(a) => strs.push((JSValue::Str(a.0.clone()), p.flags().enumerable)),
+                        PropKey::Index(i) => idx_keys.push((i, p.flags().enumerable)),
+                        PropKey::Symbol(s) => syms.push((JSValue::Object(s), p.flags().enumerable)),
+                    }
+                }
+                idx_keys.sort_unstable();
+                for (i, en) in idx_keys {
+                    let id = JSValue::from(std::rc::Rc::<str>::from(i.to_string().as_str()));
+                    if en { enums.push(id) } else { nonenums.push(id) }
+                }
+                for (id, en) in strs {
+                    if en { enums.push(id) } else { nonenums.push(id) }
+                }
+                for (id, en) in syms {
+                    if en { enums.push(id) } else { nonenums.push(id) }
+                }
+            }
+            None => {}
+        }
+        (enums, nonenums)
     }
 
     /// Resolve a global `eval`-style realm ref (helper for builtins).
