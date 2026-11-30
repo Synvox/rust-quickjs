@@ -28,6 +28,7 @@ pub mod proxy;
 pub mod stdlib;
 pub mod typedarray;
 pub mod iterator;
+pub mod atomics;
 
 /// Build the realm intrinsics. Called exactly once by `Context::new`.
 pub fn create_realm(cx: &mut Context) -> Realm {
@@ -147,6 +148,7 @@ pub fn create_realm(cx: &mut Context) -> Realm {
     date::install(cx, &mut realm);
     promise::install(cx, &mut realm);
     typedarray::install(cx, &mut realm);
+    atomics::install(cx, &mut realm);
     iterator::install(cx, &mut realm);
     reflect::install(cx, &mut realm);
     proxy::install(cx, &mut realm);
