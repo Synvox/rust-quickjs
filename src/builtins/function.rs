@@ -16,6 +16,15 @@ use std::rc::Rc;
 pub fn install(cx: &mut Context, realm: &mut Realm) {
     let proto = realm.function_proto;
     let ctor = cx.new_native_ctor("Function", 1, function_ctor, JSValue::Undefined, None);
+    // A non-undefined `$data` is what makes a `FnFlavor::NativeCtor` callable
+    // without `new` (`Context::call_obj`): `Function("return 1")()` must
+    // construct just like `new Function("return 1")()`. Attached directly so
+    // the marker stays non-enumerable (`Object.keys(Function)` stays empty).
+    cx.define_value(ctor.as_object().unwrap(), pk("$data"), JSValue::from("function-ctor"), PropFlags::HIDDEN);
+    // Point the ctor's `prototype` at the realm's shared `%Function.prototype%`
+    // (not `new_native_ctor`'s fresh object) so `f instanceof Function` and the
+    // `%Function.prototype%` methods resolve through one canonical proto.
+    cx.define_value(ctor.as_object().unwrap(), pk("prototype"), JSValue::Object(proto), PropFlags { writable: true, enumerable: false, configurable: false });
 
     cx.define_value(proto, pk("constructor"), ctor.clone(), PropFlags::HIDDEN_CONSTRUCTOR_FOR_PROTO);
     def_method(cx, proto, "toString", 0, to_string);
@@ -171,13 +180,30 @@ fn function_ctor(cx: &mut Context, _this_obj: JSObject, args: &[JSValue], _f: JS
         None => String::new(),
     };
     let src = format!("function anonymous({}) {{\n{}\n}}", params.join(", "), body);
-    let program = crate::parser::parse_script(cx, &src).map_err(|e| JsError::type_err(format!("Function ctor unsupported: {e}")))?;
+    // Anything the parser rejects is the *body's* fault: surface it as a real
+    // SyntaxError at the boundary, not a TypeError.
+    // `Function` bodies are always sloppy-mode scripts, whatever the caller's
+    // mode is (a strict-mode caller may still build `Function("a,a", …)`);
+    // `"use strict"` in the body itself still opts in.
+    let caller_strict = cx.strict;
+    cx.strict = false;
+    let parsed = crate::parser::parse_script(cx, &src);
+    cx.strict = caller_strict;
+    let program = parsed.map_err(|e| match e {
+        // recursion/OOM guards keep their own identity; everything else is a body syntax error
+        JsError::StackOverflow | JsError::OutOfMemory => e,
+        JsError::Syntax(msg, loc) => JsError::syntax(msg, loc),
+        other => match other.kind_message() {
+            Some((_, msg)) => JsError::syntax(msg, crate::ast::Loc::UNKNOWN),
+            None => JsError::syntax(format!("invalid function body: {other}"), crate::ast::Loc::UNKNOWN),
+        },
+    })?;
     let def = match program.stmts.as_slice() {
         [crate::ast::Stmt::FunctionDef(def)] => def.clone(),
-        _ => return Err(JsError::type_err("Function ctor unsupported: body did not parse to a single function")),
+        _ => return Err(JsError::syntax("Function ctor: body did not parse to a single function", crate::ast::Loc::UNKNOWN)),
     };
     if def.is_async || def.is_generator || def.is_arrow {
-        return Err(JsError::type_err("Function ctor unsupported: async/generator/arrow"));
+        return Err(JsError::syntax("Function ctor: async/generator/arrow", crate::ast::Loc::UNKNOWN));
     }
     let body_ast = FnBody {
         params: def.params.clone(),
@@ -345,8 +371,16 @@ mod tests {
         let mut cx = cx();
         let ctor = cx.get(cx.global_value(), JSValue::from("Function")).unwrap();
         assert!(same(&cx.get(ctor.clone(), JSValue::from("name")).unwrap(), &JSValue::from("Function")));
-        // calling Function() as a plain function throws (native ctor)
-        assert!(matches!(cx.call(ctor.clone(), ctor.clone(), &[JSValue::from("return 1;")]), Err(JsError::Type(_))));
+        // spec: `Function` is callable without `new` — it constructs like `new Function`
+        let f = cx.call(ctor.clone(), ctor.clone(), &[JSValue::from("return 1;")]).unwrap();
+        assert!(cx.is_callable(f.as_object().unwrap()));
+        assert!(same(&cx.call(f.clone(), JSValue::Undefined, &[]).unwrap(), &JSValue::from(1.0)));
+        // no arguments at all → a callable zero-param function returning undefined
+        let none = cx.call(ctor.clone(), ctor.clone(), &[]).unwrap();
+        assert!(cx.is_callable(none.as_object().unwrap()));
+        assert!(same(&cx.call(none.clone(), JSValue::Undefined, &[]).unwrap(), &JSValue::Undefined));
+        // a bad body is a SyntaxError, not a TypeError
+        assert!(matches!(cx.call(ctor.clone(), ctor, &[JSValue::from("}")]), Err(JsError::Syntax(_, _))));
     }
 
     #[test]
