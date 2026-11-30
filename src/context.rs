@@ -88,6 +88,8 @@ pub struct Context {
     pub module_cache: std::collections::HashMap<Rc<str>, JSValue>,
     /// stack of modules currently being instantiated (cycle detection).
     pub module_stack: Vec<Rc<str>>,
+    /// live envs of modules currently being instantiated (cycles share it).
+    pub(crate) module_envs: std::collections::HashMap<Rc<str>, Rc<crate::runtime::Environment>>,
 }
 
 /// Enqueued microtask (Promise reaction, etc.).
@@ -115,6 +117,7 @@ impl Context {
             filename: Rc::from("<eval>"),
             module_cache: std::collections::HashMap::new(),
             module_stack: Vec::new(),
+            module_envs: std::collections::HashMap::new(),
         };
         cx.realm = crate::builtins::create_realm(&mut cx);
         cx

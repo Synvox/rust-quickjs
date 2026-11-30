@@ -596,11 +596,21 @@ impl<'a> Parser<'a> {
             self.p += 1;
             let decls = self.for_declarators()?;
             if self.eat_kw(Keyword::In) {
-                enumerate = Some((head_target(&decls)?, self.expression()?));
+                let target = head_target(&decls)?;
+                let iter = self.expression()?;
+                self.no_in = saved_no_in;
+                self.expect(TokenKind::RParen)?;
+                let body = self.parse_statement()?;
+                return self.wrap_var_init_decl(decls, kind, target, iter, body, false, is_await, loc);
             } else if self.at_word("of") {
                 self.p += 1;
                 is_of = true;
-                enumerate = Some((head_target(&decls)?, self.expression()?));
+                let target = head_target(&decls)?;
+                let iter = self.expression()?;
+                self.no_in = saved_no_in;
+                self.expect(TokenKind::RParen)?;
+                let body = self.parse_statement()?;
+                return self.wrap_var_init_decl(decls, kind, target, iter, body, true, is_await, loc);
             } else {
                 self.require_initializers(&decls, kind)?;
                 init = Some(ForInit::Var { decls, kind });
@@ -633,6 +643,42 @@ impl<'a> Parser<'a> {
         }
         let body = self.parse_statement()?;
         Ok(Stmt::For(Box::new(ForStmt { init, test, update, body: Box::new(body), enumerate, is_of, is_await, loc })))
+    }
+
+    /// `for (var k = init in it)` (sloppy): evaluate `init`, then iterate.
+    fn wrap_var_init_decl(
+        &mut self,
+        decls: Vec<VarDeclarator>,
+        kind: VarKind,
+        target: AssignTarget,
+        iter: Expr,
+        body: Stmt,
+        is_of: bool,
+        is_await: bool,
+        loc: Loc,
+    ) -> JsResult<Stmt> {
+        if decls.len() == 1 && decls[0].init.is_some() {
+            let d = &decls[0];
+            let init_expr = d.init.clone().unwrap();
+            let bind = Stmt::Var {
+                decls: vec![VarDeclarator { target: d.target.clone(), init: Some(init_expr) }],
+                kind,
+                loc,
+            };
+            let inner = Stmt::For(Box::new(ForStmt {
+                init: None,
+                test: None,
+                update: None,
+                body: Box::new(body),
+                enumerate: Some((target, iter)),
+                is_of,
+                is_await,
+                loc,
+            }));
+            Ok(Stmt::Block(Block { stmts: vec![bind, inner], loc }))
+        } else {
+            Err(JsError::syntax("invalid for-in/of head", loc))
+        }
     }
 
     fn switch_stmt(&mut self) -> JsResult<Stmt> {

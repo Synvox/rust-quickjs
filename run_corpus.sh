@@ -31,8 +31,13 @@ run10() {
   return $?
 }
 
-pass=0; fail=0; skip=0
+pass=0; fail=0; skip=0; neg=0
 declare -a failures=()
+
+# negative tests (front-matter): pass iff engine throws the declared type
+negative_type() {
+  head -12 "$1" | awk '/^negative:/{n=1} n && /type:/{gsub(/^[ \t]*type:[ \t]*/,""); gsub(/[ \t\r]+$/,""); print; exit}'
+}
 
 shopt -s nullglob
 files=("$CORPUS"/*.js)
@@ -45,6 +50,19 @@ for f in "${files[@]:0:LIMIT}"; do
   if grep -qE "qjs:std|qjs:os|from ['\"]std|from ['\"]os|BigInt|WeakRef|FinalizationRegistry|for await|async function|await " "$f" 2>/dev/null; then
     skip=$((skip+1)); continue
   fi
+  ntype="$(negative_type "$f")"
+  if [ -n "$ntype" ]; then
+    if run10 "$BIN" "$f" >/dev/null 2>/tmp/qjs_err; then
+      fail=$((fail+1)); failures+=("$name :: NEGATIVE($ntype) but completed")
+    elif grep -q "$ntype" /tmp/qjs_err; then
+      neg=$((neg+1))
+    else
+      fail=$((fail+1))
+      msg="$(head -c 160 /tmp/qjs_err | tr '\n' ' ')"
+      failures+=("$name :: NEGATIVE expected $ntype: $msg")
+    fi
+    continue
+  fi
   if run10 "$BIN" "$f" >/dev/null 2>/tmp/qjs_err; then
     pass=$((pass+1))
   else
@@ -54,6 +72,6 @@ for f in "${files[@]:0:LIMIT}"; do
   fi
 done
 
-echo "== corpus: pass=$pass fail=$fail skip=$skip =="
+echo "== corpus: pass=$pass+$neg(neg) fail=$fail skip=$skip =="
 for x in "${failures[@]}"; do echo "FAIL $x"; done
 [ "$fail" -eq 0 ]

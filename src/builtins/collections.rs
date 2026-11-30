@@ -11,6 +11,22 @@
 //! stores `[key, true]`). Keys must be objects (primitives throw TypeError).
 //! Without a real GC there are no weak semantics to model — entries are held
 //! strongly — but the store stays invisible to ordinary property enumeration.
+//!
+//! ES2025 set methods (`union`, `intersection`, `difference`,
+//! `symmetricDifference`, `isSubsetOf`, `isSupersetOf`, `isDisjointFrom`)
+//! treat their argument as a *setlike*: read structurally — `.size` (finite
+//! non-negative number; absent → TypeError, negative → RangeError, `NaN` →
+//! TypeError, `±Infinity`/oversized → saturating probe size), `.has` and
+//! `.keys` (must be callable). When the receiver is itself a `Set` its size
+//! and membership come straight from the payload — `.has` on the argument is
+//! never called for it and `.keys` never for the receiver. Which side is
+//! iterated follows the spec/upstream size comparison: the smaller side
+//! drives `intersection` / `difference` / `isSupersetOf` (argument when
+//! `|this| > other`, `|this|` otherwise; equal sizes iterate `|this|`),
+//! `isSubsetOf` short-circuits (`true` only on the tie path) without ever
+//! touching the argument's iterator, and `symmetricDifference` always
+//! iterates `.keys()`. Fresh results clone `|this|`'s members directly —
+//! never through `add` — then extend.
 
 use crate::context::{Context, NativeFn, Realm};
 use crate::error::{JsError, JsResult};
@@ -461,6 +477,309 @@ fn set_entries_m(cx: &mut Context, this: JSValue, _args: &[JSValue], _f: JSObjec
     Ok(make_coll_iter(cx, o, "entries"))
 }
 
+// ——————————————————————————————————————————— ES2025 Set methods ———
+
+/// `MAX_SAFE_INTEGER`; `.size` past it saturates (upstream `UINT64_MAX`).
+const MAX_SAFE_SIZE: f64 = 9007199254740991.0;
+
+/// TypeError carried as a real `RangeError` object.
+#[inline]
+fn range_err(cx: &mut Context, msg: &str) -> JsError {
+    cx.throw_err("RangeError", msg)
+}
+
+/// The argument read as a *setlike*, mirroring upstream
+/// `js_setlike_get_props`: `size` (finite, non-negative; `±Infinity` or
+/// oversized saturates to `u64::MAX`), plus `.has` / `.keys` — all three
+/// read and validated up front even on paths that never invoke `.has`. A
+/// real `Set` argument takes its count and membership from the payload, so
+/// its `.size` is never read and its `.has` never called (both are still
+/// required to be present and callable).
+struct SetLike {
+    obj: JSObject,
+    size: u64,
+    has: JSValue,
+    keys: JSValue,
+}
+
+fn setlike(cx: &mut Context, arg: JSValue) -> JsResult<SetLike> {
+    let obj = arg.as_object().ok_or_else(|| type_err(cx, "Set method argument must be an object"))?;
+    let size = match cx.heap.get(obj) {
+        Some(ObjectData::Set { entries, .. }) => entries.len() as u64,
+        _ => {
+            let v = cx.get(JSValue::Object(obj), JSValue::from("size"))?;
+            if v.is_undefined() {
+                return Err(type_err(cx, ".size is undefined"));
+            }
+            let d = cx.to_number(v)?;
+            if d.is_nan() {
+                return Err(type_err(cx, ".size is not a legal size"));
+            }
+            if d < 0.0 {
+                return Err(range_err(cx, ".size is not a legal size"));
+            }
+            if !d.is_finite() || d > MAX_SAFE_SIZE {
+                u64::MAX
+            } else {
+                d as u64
+            }
+        }
+    };
+    let has = cx.get(JSValue::Object(obj), JSValue::from("has"))?;
+    let has_ok = matches!(has.as_object(), Some(o) if cx.is_callable(o));
+    if !has_ok {
+        return Err(type_err(cx, ".has is not a function"));
+    }
+    let keys = cx.get(JSValue::Object(obj), JSValue::from("keys"))?;
+    let keys_ok = matches!(keys.as_object(), Some(o) if cx.is_callable(o));
+    if !keys_ok {
+        return Err(type_err(cx, ".keys is not a function"));
+    }
+    Ok(SetLike { obj, size, has, keys })
+}
+
+impl SetLike {
+    /// `GetIterator(Call(keys, setLike))`.
+    fn iter(&self, cx: &mut Context) -> JsResult<JSObject> {
+        let kv = cx.call(self.keys.clone(), JSValue::Object(self.obj), &[])?;
+        cx.get_iterator(kv)
+    }
+
+    /// Membership probe against a non-`Set` setlike: `Call(has, v)` then
+    /// `ToBoolean`.
+    fn probe(&self, cx: &mut Context, v: &JSValue) -> JsResult<bool> {
+        let r = cx.call(self.has.clone(), JSValue::Object(self.obj), &[v.clone()])?;
+        Ok(Context::to_boolean(r))
+    }
+}
+
+/// `IteratorClose`: invoke `it.return` when callable; a throw propagates.
+fn iter_close(cx: &mut Context, it: JSObject) -> JsResult<()> {
+    let r = cx.get(JSValue::Object(it), JSValue::from("return"))?;
+    if let Some(ro) = r.as_object() {
+        if cx.is_callable(ro) {
+            cx.call(r, JSValue::Object(it), &[])?;
+        }
+    }
+    Ok(())
+}
+
+/// Walk `this`' members with a live index cursor, matching the engine
+/// record-list walk: the payload is re-read at every step, so a member
+/// deleted ahead of the cursor is skipped, a member appended during the
+/// walk is visited, and a delete under the cursor shifts the next member
+/// down into it (JS-visible `has` callbacks may mutate the receiver).
+/// `f` returning `false` stops the walk (the spec's early-return paths —
+/// no `IteratorClose` needed, there is no JS iterator here).
+fn walk_set(cx: &mut Context, o: JSObject, mut f: impl FnMut(&mut Context, JSValue) -> JsResult<bool>) -> JsResult<()> {
+    let mut i = 0usize;
+    loop {
+        let cur = set_vals(cx, o);
+        if i >= cur.len() {
+            break;
+        }
+        let v = cur[i].clone();
+        i += 1;
+        if !f(cx, v)? {
+            break;
+        }
+    }
+    Ok(())
+}
+
+/// A fresh `Set` on the realm's `Set.prototype` — the exact payload
+/// `install()`'s constructor allocates — seeded with `entries` in order.
+/// Members are written straight into the payload, never through `add`, so a
+/// subclass receiver's overridden `add` stays uninvoked.
+fn set_fresh(cx: &mut Context, entries: Vec<JSValue>) -> JSValue {
+    let proto = cx.realm().set_proto;
+    let cls = cx.intern("Set");
+    JSValue::Object(cx.heap.alloc(ObjectData::Set {
+        shape: Shape::new(ObjKind::Set, cls),
+        proto: Some(proto),
+        props: PropMap::new(),
+        entries,
+    }))
+}
+
+/// `Set#union(other)` — a copy of `|this|` extended with every `.keys()`
+/// member missing from it, in that order.
+fn set_union(cx: &mut Context, this: JSValue, args: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
+    let o = set_recv(cx, &this)?;
+    let sl = setlike(cx, args.first().cloned().unwrap_or(JSValue::Undefined))?;
+    let mut out = set_vals(cx, o);
+    let it = sl.iter(cx)?;
+    while let Some(v) = cx.iter_step(it)? {
+        if set_find(&out, &v).is_none() {
+            out.push(v);
+        }
+    }
+    Ok(set_fresh(cx, out))
+}
+
+/// `Set#intersection(other)` — the *smaller* side drives: above `other`'s
+/// size, iterate `.keys()` and keep the hits in `|this|`; otherwise walk
+/// `|this|` and probe `other.has`. Duplicates out of a setlike iterator
+/// collapse to their first occurrence.
+fn set_intersection(cx: &mut Context, this: JSValue, args: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
+    let o = set_recv(cx, &this)?;
+    let sl = setlike(cx, args.first().cloned().unwrap_or(JSValue::Undefined))?;
+    let mut out: Vec<JSValue> = Vec::new();
+    if (set_vals(cx, o).len() as u64) > sl.size {
+        let it = sl.iter(cx)?;
+        while let Some(v) = cx.iter_step(it)? {
+            if set_find(&set_vals(cx, o), &v).is_some() && set_find(&out, &v).is_none() {
+                out.push(v);
+            }
+        }
+    } else {
+        let slo = &sl;
+        walk_set(cx, o, |cx, v| {
+            if slo.probe(cx, &v)? && set_find(&out, &v).is_none() {
+                out.push(v);
+            }
+            Ok(true)
+        })?;
+    }
+    Ok(set_fresh(cx, out))
+}
+
+/// `Set#difference(other)` — above `other`'s size, clone `|this|` and delete
+/// every `.keys()` member it still holds; otherwise walk `|this|` and keep
+/// the `other.has` misses.
+fn set_difference(cx: &mut Context, this: JSValue, args: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
+    let o = set_recv(cx, &this)?;
+    let sl = setlike(cx, args.first().cloned().unwrap_or(JSValue::Undefined))?;
+    if (set_vals(cx, o).len() as u64) > sl.size {
+        let mut out = set_vals(cx, o);
+        let it = sl.iter(cx)?;
+        while let Some(v) = cx.iter_step(it)? {
+            if let Some(i) = set_find(&out, &v) {
+                out.remove(i);
+            }
+        }
+        Ok(set_fresh(cx, out))
+    } else {
+        let mut out: Vec<JSValue> = Vec::new();
+        let slo = &sl;
+        walk_set(cx, o, |cx, v| {
+            if !slo.probe(cx, &v)? && set_find(&out, &v).is_none() {
+                out.push(v);
+            }
+            Ok(true)
+        })?;
+        Ok(set_fresh(cx, out))
+    }
+}
+
+/// `Set#symmetricDifference(other)` — clone `|this|`, then fold in every
+/// `.keys()` member: present in `|this|` → remove from the copy; absent from
+/// both → add; present only in the copy → leave alone (a mutating iterator
+/// erased it from `|this|`, and the copy already models the symmetric
+/// difference).
+fn set_symmetric_difference(cx: &mut Context, this: JSValue, args: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
+    let o = set_recv(cx, &this)?;
+    let sl = setlike(cx, args.first().cloned().unwrap_or(JSValue::Undefined))?;
+    let mut out = set_vals(cx, o);
+    let it = sl.iter(cx)?;
+    while let Some(v) = cx.iter_step(it)? {
+        let present = set_find(&set_vals(cx, o), &v).is_some();
+        let idx = set_find(&out, &v);
+        if present {
+            if let Some(i) = idx {
+                out.remove(i);
+            }
+        } else if idx.is_none() {
+            out.push(v);
+        }
+    }
+    Ok(set_fresh(cx, out))
+}
+
+/// `Set#isSubsetOf(other)` — an over-sized receiver answers `false` without
+/// touching the argument's iterator at all; otherwise every member must pass
+/// `other.has`, and the walk stops at the first miss.
+fn set_is_subset_of(cx: &mut Context, this: JSValue, args: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
+    let o = set_recv(cx, &this)?;
+    let sl = setlike(cx, args.first().cloned().unwrap_or(JSValue::Undefined))?;
+    if (set_vals(cx, o).len() as u64) > sl.size {
+        return Ok(JSValue::FALSE);
+    }
+    let mut subset = true;
+    let slo = &sl;
+    walk_set(cx, o, |cx, v| {
+        if slo.probe(cx, &v)? {
+            Ok(true)
+        } else {
+            subset = false;
+            Ok(false)
+        }
+    })?;
+    Ok(JSValue::Bool(subset))
+}
+
+/// `Set#isSupersetOf(other)` — an under-sized receiver answers `false`
+/// without iterating; otherwise every `.keys()` member must already be in
+/// `|this|`, closing the iterator at the first miss.
+fn set_is_superset_of(cx: &mut Context, this: JSValue, args: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
+    let o = set_recv(cx, &this)?;
+    let sl = setlike(cx, args.first().cloned().unwrap_or(JSValue::Undefined))?;
+    if (set_vals(cx, o).len() as u64) < sl.size {
+        return Ok(JSValue::FALSE);
+    }
+    let mut superset = true;
+    let it = sl.iter(cx)?;
+    loop {
+        match cx.iter_step(it)? {
+            None => break,
+            Some(v) => {
+                if set_find(&set_vals(cx, o), &v).is_some() {
+                    continue;
+                }
+                iter_close(cx, it)?;
+                superset = false;
+                break;
+            }
+        }
+    }
+    Ok(JSValue::Bool(superset))
+}
+
+/// `Set#isDisjointFrom(other)` — the smaller side walks, the larger side is
+/// probed; the first hit closes the iterator and answers `false`.
+fn set_is_disjoint_from(cx: &mut Context, this: JSValue, args: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
+    let o = set_recv(cx, &this)?;
+    let sl = setlike(cx, args.first().cloned().unwrap_or(JSValue::Undefined))?;
+    if (set_vals(cx, o).len() as u64) > sl.size {
+        let mut disjoint = true;
+        let it = sl.iter(cx)?;
+        loop {
+            match cx.iter_step(it)? {
+                None => break,
+                Some(v) => {
+                    if set_find(&set_vals(cx, o), &v).is_some() {
+                        iter_close(cx, it)?;
+                        disjoint = false;
+                        break;
+                    }
+                }
+            }
+        }
+        return Ok(JSValue::Bool(disjoint));
+    }
+    let mut disjoint = true;
+    let slo = &sl;
+    walk_set(cx, o, |cx, v| {
+        if slo.probe(cx, &v)? {
+            disjoint = false;
+            Ok(false)
+        } else {
+            Ok(true)
+        }
+    })?;
+    Ok(JSValue::Bool(disjoint))
+}
+
 // ——————————————————————————————————————————————————————————— Weak* ———
 
 /// Receiver check + flavor (`"map"|"set"`). `$weak` is written by each weak
@@ -740,18 +1059,31 @@ pub fn install(cx: &mut Context, realm: &mut Realm) {
         ("clear", 0, set_clear),
         ("has", 1, set_has),
         ("forEach", 1, set_for_each),
+        ("isDisjointFrom", 1, set_is_disjoint_from),
+        ("isSubsetOf", 1, set_is_subset_of),
+        ("isSupersetOf", 1, set_is_superset_of),
+        ("intersection", 1, set_intersection),
+        ("difference", 1, set_difference),
+        ("symmetricDifference", 1, set_symmetric_difference),
+        ("union", 1, set_union),
         ("values", 0, set_values_m),
         ("entries", 0, set_entries_m),
     ] {
         def_hidden(cx, set_proto, name, len, f);
     }
     def_size(cx, set_proto);
+    // `keys` is an alias of `values` (same function object), and so is
+    // `@@iterator`. The ES2025 set methods rely on `keys` being present:
+    // the setlike protocol reads `.keys()` off the *argument*, including
+    // when that argument is itself a Set.
     let vk = atom_key(cx, "values");
     let values_fn = match cx.heap.own_prop(set_proto, &vk) {
         Some(Prop::Data { value, .. }) => value.clone(),
         _ => JSValue::Undefined,
     };
-    cx.define_value(set_proto, iterator_wk, values_fn, HIDDEN);
+    cx.define_value(set_proto, iterator_wk, values_fn.clone(), HIDDEN);
+    let kk = atom_key(cx, "keys");
+    cx.define_value(set_proto, kk, values_fn, HIDDEN);
 
     // ——— WeakMap ———
     let weak_map_ctor = cx.new_native_ctor("WeakMap", 0, weak_map_ctor, JSValue::Undefined, Some((ObjKind::WeakMap, "WeakMap.prototype")));
