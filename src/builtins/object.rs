@@ -166,7 +166,10 @@ fn has_own_key(cx: &Context, o: JSObject, k: &PropKey) -> bool {
         return true;
     }
     match (cx.heap.get(o), k) {
-        (Some(ObjectData::Array { data, .. }), PropKey::Index(i)) => (*i as usize) < data.elems.len(),
+        (Some(ObjectData::Array { data, .. }), PropKey::Index(i)) => {
+            let i = *i as usize;
+            i < data.length as usize && !data.is_hole(i)
+        }
         (Some(ObjectData::Array { data, .. }), PropKey::Atom(a)) if a.as_str() == "length" => true,
         (Some(ObjectData::TypedArray { view, .. }), PropKey::Index(i)) => (*i as usize) < view.length,
         (Some(ObjectData::TypedArray { view, .. }), PropKey::Atom(a)) if a.as_str() == "length" => true,
@@ -476,7 +479,10 @@ fn property_is_enumerable(cx: &mut Context, this: JSValue, args: &[JSValue], _f:
     }
     // exotic index/length spaces
     match (cx.heap.get(o), &k) {
-        (Some(ObjectData::Array { data, .. }), PropKey::Index(i)) => Ok(bool_v((*i as usize) < data.elems.len())),
+        (Some(ObjectData::Array { data, .. }), PropKey::Index(i)) => {
+            let i = *i as usize;
+            Ok(bool_v(i < data.length as usize && !data.is_hole(i)))
+        }
         (Some(ObjectData::Array { data, .. }), PropKey::Atom(a)) if a.as_str() == "length" => Ok(bool_v(false)),
         (Some(ObjectData::TypedArray { view, .. }), PropKey::Index(i)) => Ok(bool_v((*i as usize) < view.length)),
         (Some(ObjectData::TypedArray { .. }), PropKey::Atom(a)) if a.as_str() == "length" => Ok(bool_v(false)),
@@ -738,7 +744,10 @@ fn freeze(cx: &mut Context, _this: JSValue, args: &[JSValue], _f: JSObject) -> J
         }
     }
     if let Some(ObjectData::Array { data, .. }) = cx.heap.get_mut(o) {
+        // freeze only acts on own properties: holes are absent, so the
+        // buffer is trimmed to `length` and hole marks are kept
         data.elems.truncate(data.length as usize);
+        data.holes.retain(|h| (*h as usize) < data.length as usize);
     }
     seal_shape(cx, o, true);
     Ok(JSValue::Object(o))

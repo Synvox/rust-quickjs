@@ -103,6 +103,7 @@ fn arr_push(cx: &mut Context, a: JSObject, v: JSValue) {
         let i = data.elems.len();
         data.elems.push(v);
         data.length = i as u32 + 1;
+        data.holes.retain(|h| (*h as usize) < i);
     }
 }
 
@@ -798,9 +799,22 @@ fn weak_recv(cx: &mut Context, this: &JSValue) -> JsResult<(JSObject, &'static s
     Ok((o, kind))
 }
 
-/// Object-or-TypeError: primitive keys are rejected.
-fn weak_key(cx: &mut Context, k: &JSValue) -> JsResult<JSObject> {
-    k.as_object().ok_or_else(|| type_err(cx, "Invalid value used as weak collection key"))
+/// Object-or-symbol-or-TypeError: primitives other than symbols are rejected
+/// (symbols are valid WeakMap/WeakSet keys per spec).
+fn weak_key(cx: &mut Context, k: &JSValue) -> JsResult<()> {
+    match k {
+        JSValue::Object(_) | JSValue::Symbol(_) => Ok(()),
+        _ => Err(type_err(cx, "invalid value used as weak collection key")),
+    }
+}
+
+/// Identity for weak keys: objects and symbols compare by reference.
+fn same_weak_key(a: &JSValue, b: &JSValue) -> bool {
+    match (a, b) {
+        (JSValue::Object(x), JSValue::Object(y)) => x == y,
+        (JSValue::Symbol(x), JSValue::Symbol(y)) => x == y,
+        _ => false,
+    }
 }
 
 /// The hidden `$entries` array-object, created on demand.
@@ -815,12 +829,12 @@ fn weak_store(cx: &mut Context, o: JSObject) -> JsResult<JSObject> {
     Ok(a)
 }
 
-/// Index of the pair whose key is `k` (object identity).
-fn weak_index_of(cx: &mut Context, arr: JSObject, k: JSObject) -> Option<usize> {
+/// Index of the pair whose key matches `k` (object/symbol identity).
+fn weak_index_of(cx: &mut Context, arr: JSObject, k: &JSValue) -> Option<usize> {
     for (i, p) in cx.array_elems(arr).iter().enumerate() {
         if let Some(po) = p.as_object() {
             if let Some(pair_key) = cx.array_elems(po).first() {
-                if pair_key.as_object() == Some(k) {
+                if same_weak_key(pair_key, k) {
                     return Some(i);
                 }
             }
@@ -863,10 +877,10 @@ fn weak_ctor_impl(cx: &mut Context, kind: &'static str, new_target_obj: JSObject
                 let io = item.as_object().ok_or_else(|| type_err(cx, "expected an entry as [key, value]"))?;
                 let k = cx.get(JSValue::Object(io), JSValue::from("0"))?;
                 let v = cx.get(JSValue::Object(io), JSValue::from("1"))?;
-                let ko = weak_key(cx, &k)?;
+                weak_key(cx, &k)?;
                 let arr = weak_store(cx, o)?;
-                let pair = new_arr(cx, vec![k, v]);
-                match weak_index_of(cx, arr, ko) {
+                let pair = new_arr(cx, vec![k.clone(), v]);
+                match weak_index_of(cx, arr, &k) {
                     Some(i) => {
                         if let Some(ObjectData::Array { data, .. }) = cx.heap.get_mut(arr) {
                             data.elems[i] = pair;
@@ -875,10 +889,10 @@ fn weak_ctor_impl(cx: &mut Context, kind: &'static str, new_target_obj: JSObject
                     None => arr_push(cx, arr, pair),
                 }
             } else {
-                let ko = weak_key(cx, &item)?;
+                weak_key(cx, &item)?;
                 let arr = weak_store(cx, o)?;
-                if weak_index_of(cx, arr, ko).is_none() {
-                    let pair = new_arr(cx, vec![JSValue::Object(ko), JSValue::TRUE]);
+                if weak_index_of(cx, arr, &item).is_none() {
+                    let pair = new_arr(cx, vec![item.clone(), JSValue::TRUE]);
                     arr_push(cx, arr, pair);
                 }
             }
@@ -901,12 +915,11 @@ fn weak_get(cx: &mut Context, this: JSValue, args: &[JSValue], _f: JSObject) -> 
         return Err(type_err(cx, "WeakSet has no get"));
     }
     let k = args.first().cloned().unwrap_or(JSValue::Undefined);
-    let ko = match k.as_object() {
-        Some(o) => o,
-        None => return Ok(JSValue::Undefined),
-    };
+    if !matches!(k, JSValue::Object(_) | JSValue::Symbol(_)) {
+        return Ok(JSValue::Undefined);
+    }
     let arr = weak_store(cx, o)?;
-    Ok(match weak_index_of(cx, arr, ko) {
+    Ok(match weak_index_of(cx, arr, &k) {
         Some(i) => cx.array_elems(arr)[i]
             .as_object()
             .map(|po| cx.array_elems(po))
@@ -923,10 +936,10 @@ fn weak_set_m(cx: &mut Context, this: JSValue, args: &[JSValue], _f: JSObject) -
     }
     let k = args.first().cloned().unwrap_or(JSValue::Undefined);
     let v = args.get(1).cloned().unwrap_or(JSValue::Undefined);
-    let ko = weak_key(cx, &k)?;
+    weak_key(cx, &k)?;
     let arr = weak_store(cx, o)?;
-    let pair = new_arr(cx, vec![k, v]);
-    match weak_index_of(cx, arr, ko) {
+    let pair = new_arr(cx, vec![k.clone(), v]);
+    match weak_index_of(cx, arr, &k) {
         Some(i) => {
             if let Some(ObjectData::Array { data, .. }) = cx.heap.get_mut(arr) {
                 data.elems[i] = pair;
@@ -943,10 +956,10 @@ fn weak_add(cx: &mut Context, this: JSValue, args: &[JSValue], _f: JSObject) -> 
         return Err(type_err(cx, "WeakSet method called on incompatible receiver"));
     }
     let k = args.first().cloned().unwrap_or(JSValue::Undefined);
-    let ko = weak_key(cx, &k)?;
+    weak_key(cx, &k)?;
     let arr = weak_store(cx, o)?;
-    if weak_index_of(cx, arr, ko).is_none() {
-        let pair = new_arr(cx, vec![JSValue::Object(ko), JSValue::TRUE]);
+    if weak_index_of(cx, arr, &k).is_none() {
+        let pair = new_arr(cx, vec![k.clone(), JSValue::TRUE]);
         arr_push(cx, arr, pair);
     }
     Ok(this)
@@ -955,12 +968,11 @@ fn weak_add(cx: &mut Context, this: JSValue, args: &[JSValue], _f: JSObject) -> 
 fn weak_delete(cx: &mut Context, this: JSValue, args: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
     let (o, _kind) = weak_recv(cx, &this)?;
     let k = args.first().cloned().unwrap_or(JSValue::Undefined);
-    let ko = match k.as_object() {
-        Some(o) => o,
-        None => return Ok(JSValue::FALSE),
-    };
+    if !matches!(k, JSValue::Object(_) | JSValue::Symbol(_)) {
+        return Ok(JSValue::FALSE);
+    }
     let arr = weak_store(cx, o)?;
-    match weak_index_of(cx, arr, ko) {
+    match weak_index_of(cx, arr, &k) {
         Some(i) => {
             arr_remove(cx, arr, i);
             Ok(JSValue::TRUE)
@@ -972,12 +984,11 @@ fn weak_delete(cx: &mut Context, this: JSValue, args: &[JSValue], _f: JSObject) 
 fn weak_has(cx: &mut Context, this: JSValue, args: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
     let (o, _kind) = weak_recv(cx, &this)?;
     let k = args.first().cloned().unwrap_or(JSValue::Undefined);
-    let ko = match k.as_object() {
-        Some(o) => o,
-        None => return Ok(JSValue::FALSE),
-    };
+    if !matches!(k, JSValue::Object(_) | JSValue::Symbol(_)) {
+        return Ok(JSValue::FALSE);
+    }
     let arr = weak_store(cx, o)?;
-    Ok(JSValue::Bool(weak_index_of(cx, arr, ko).is_some()))
+    Ok(JSValue::Bool(weak_index_of(cx, arr, &k).is_some()))
 }
 
 // ——————————————————————————————————————————————————————————— install ———

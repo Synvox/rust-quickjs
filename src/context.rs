@@ -13,6 +13,33 @@ pub type NativeFn = fn(&mut Context, JSValue, &[JSValue], JSObject) -> JsResult<
 /// native constructor: (this-new-object, args, the-function-object).
 pub type NativeCtor = fn(&mut Context, JSObject, &[JSValue], JSObject) -> JsResult<JSValue>;
 
+/// Side-effect-free rendering of a property key for nullish-access messages
+/// (mirrors quickjs-ng `JS_TO_STRING_NO_SIDE_EFFECTS`: objects stringify to
+/// `{}` without invoking hooks, symbols render as `Symbol(desc)`).
+pub(crate) fn key_hint(cx: &Context, v: &JSValue) -> String {
+    match v {
+        JSValue::Str(s) => s.to_string(),
+        JSValue::Number(n) => crate::number::to_js_string(*n),
+        JSValue::Bool(b) => b.to_string(),
+        JSValue::Null => "null".into(),
+        JSValue::Undefined => "undefined".into(),
+        JSValue::Symbol(s) => match cx.symbol_desc(JSValue::Symbol(*s)) {
+            Some(d) => format!("Symbol({d})"),
+            None => "Symbol()".into(),
+        },
+        JSValue::Object(_) => "{}".into(),
+    }
+}
+
+/// `cannot read property '<key>' of <null|undefined>` (quickjs-ng wording).
+pub(crate) fn nullish_read_msg(cx: &Context, base: &JSValue, key: &JSValue) -> String {
+    format!(
+        "cannot read property '{}' of {}",
+        key_hint(cx, key),
+        if base.is_null() { "null" } else { "undefined" }
+    )
+}
+
 /// Well-known symbols, pre-created one per realm.
 #[derive(Clone, Debug)]
 pub struct WellKnown {
@@ -211,7 +238,7 @@ impl Context {
             shape: Shape::new(ObjKind::Array, Atom::from("Array")),
             proto: Some(proto),
             props: PropMap::new(),
-            data: ArrayData { elems, length: len },
+            data: ArrayData { elems, length: len, holes: Vec::new() },
         }))
     }
 
@@ -427,8 +454,8 @@ impl Context {
     /// `v[key]` — OrdinaryGet incl. dense arrays, typed arrays, string exotics, getters.
     pub fn get(&mut self, v: JSValue, key: JSValue) -> JsResult<JSValue> {
         match v {
-            JSValue::Undefined => Err(JsError::type_err("Cannot read properties of undefined")),
-            JSValue::Null => Err(JsError::type_err("Cannot read properties of null")),
+            JSValue::Undefined => Err(JsError::type_err(format!("cannot read property '{}' of undefined", key_hint(self, &key)))),
+            JSValue::Null => Err(JsError::type_err(format!("cannot read property '{}' of null", key_hint(self, &key)))),
             JSValue::Object(o) => self.get_obj(o, key),
             prim => {
                 let proto = match prim {
@@ -541,7 +568,7 @@ impl Context {
         if let Some(ObjectData::Array { data, .. }) = self.heap.get(o) {
             if let PropKey::Index(i) = &k {
                 let i = *i as usize;
-                return Ok(i < data.elems.len());
+                return Ok(i < data.length as usize && !data.is_hole(i));
             }
         }
         Ok(self.find_own(o, &k).is_some())
@@ -550,8 +577,8 @@ impl Context {
     /// OrdinarySet incl. dense arrays, length, strict rules.
     pub fn set(&mut self, v: JSValue, key: JSValue, value: JSValue, strict: bool) -> JsResult<()> {
         match v {
-            JSValue::Undefined => Err(JsError::type_err("Cannot set properties of undefined")),
-            JSValue::Null => Err(JsError::type_err("Cannot set properties of null")),
+            JSValue::Undefined => Err(JsError::type_err(format!("cannot set property '{}' of undefined", key_hint(self, &key)))),
+            JSValue::Null => Err(JsError::type_err(format!("cannot set property '{}' of null", key_hint(self, &key)))),
             JSValue::Object(o) => self.set_obj(o, key, value, strict),
             _ => Ok(()), // primitive receiver: no-op (strict on primitives is a syntax error)
         }
@@ -591,11 +618,11 @@ impl Context {
                         let i = *i as usize;
                         if i < data.elems.len() {
                             data.elems[i] = value;
+                            data.clear_hole(i);
                             return Ok(());
                         }
-                        while data.elems.len() < i {
-                            data.elems.push(JSValue::Undefined);
-                        }
+                        // beyond the buffer: materialize the gap, then store.
+                        data.elems.resize(i, JSValue::Undefined);
                         data.elems.push(value);
                         if (i as u32) >= data.length {
                             data.length = i as u32 + 1;
@@ -655,8 +682,12 @@ impl Context {
         let target = t as u32;
         if let Some(ObjectData::Array { data, .. }) = self.heap.get_mut(o) {
             if target < data.length {
+                // shrinking truncates the buffer and the hole marks with it
                 data.elems.truncate(target as usize);
+                data.holes.retain(|h| *h < target);
             }
+            // growing past the buffer stays virtual: [elems.len(), length)
+            // reads undefined, reports absent, and materializes on write.
             data.length = target;
             let _ = strict;
             Ok(())
@@ -729,7 +760,20 @@ impl Context {
                 return if strict { Err(JsError::type_err("Cannot delete property")) } else { Ok(false) };
             }
         }
-        Ok(props.remove(&k).is_some())
+        if props.has(&k) {
+            return Ok(props.remove(&k).is_some());
+        }
+        // Array index delete: punch a hole (the slot keeps an `undefined`
+        // placeholder, length is untouched, `in` reports absence).
+        if let (Some(ObjectData::Array { data, .. }), PropKey::Index(i)) = (self.heap.get_mut(o), &k) {
+            let i = *i as usize;
+            if i < data.elems.len() {
+                data.elems[i] = JSValue::Undefined;
+                data.mark_hole(i);
+            }
+            return Ok(true);
+        }
+        Ok(false)
     }
 
     // ——— conversions ———
@@ -1041,7 +1085,12 @@ impl Context {
         let mut out: Vec<JSValue> = Vec::new();
         match self.heap.get(o) {
             Some(ObjectData::Array { data, props, .. }) => {
-                for i in 0..data.length as usize {
+                // recorded (deleted) holes drop out; a normal Array(n) tail
+                // still enumerates, a degenerate virtual tail stops at the cap
+                for i in 0..data.enum_limit() {
+                    if data.recorded_hole(i) {
+                        continue;
+                    }
                     out.push(JSValue::from(std::rc::Rc::<str>::from(i.to_string().as_str())));
                 }
                 let mut strs: Vec<JSValue> = Vec::new();
@@ -1654,7 +1703,12 @@ impl Context {
         let mut out = Vec::new();
         match self.heap.get(o) {
             Some(ObjectData::Array { data, props, .. }) => {
-                for i in 0..data.length as usize {
+                // recorded (deleted) holes drop out; a normal Array(n) tail
+                // still enumerates, a degenerate virtual tail stops at the cap
+                for i in 0..data.enum_limit() {
+                    if data.recorded_hole(i) {
+                        continue;
+                    }
                     out.push(JSValue::from(std::rc::Rc::<str>::from(i.to_string().as_str())));
                 }
                 for (k, p) in props.iter() {
@@ -1724,7 +1778,12 @@ impl Context {
         let mut out = Vec::new();
         match self.heap.get(o) {
             Some(ObjectData::Array { data, props, .. }) => {
-                for i in 0..data.length as usize {
+                // recorded (deleted) holes drop out; a normal Array(n) tail
+                // still enumerates, a degenerate virtual tail stops at the cap
+                for i in 0..data.enum_limit() {
+                    if data.recorded_hole(i) {
+                        continue;
+                    }
                     out.push(JSValue::from(std::rc::Rc::<str>::from(i.to_string().as_str())));
                 }
                 for (k, _) in props.iter() {
@@ -1808,7 +1867,12 @@ impl Context {
         let mut nonenums = Vec::new();
         match self.heap.get(o) {
             Some(ObjectData::Array { data, props, .. }) => {
-                for i in 0..data.length as usize {
+                // recorded (deleted) holes drop out; a normal Array(n) tail
+                // still enumerates, a degenerate virtual tail stops at the cap
+                for i in 0..data.enum_limit() {
+                    if data.recorded_hole(i) {
+                        continue;
+                    }
                     enums.push(JSValue::from(std::rc::Rc::<str>::from(i.to_string().as_str())));
                 }
                 for (k, p) in props.iter() {

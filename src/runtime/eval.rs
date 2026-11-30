@@ -709,7 +709,8 @@ pub fn eval_expr_link(cx: &mut Context, ec: &mut ExecCtx, e: &Expr) -> JsResult<
                     bail();
                     return Ok(JSValue::Undefined);
                 }
-                return Err(JsError::type_err(if base.is_null() { "Cannot read properties of null" } else { "Cannot read properties of undefined" }));
+                let key = member_key(cx, ec, prop)?;
+                return Err(JsError::type_err(crate::context::nullish_read_msg(cx, &base, &key)));
             }
             match prop {
                 MemberProp::Private(a) => private_get(cx, base, a),
@@ -1144,7 +1145,8 @@ fn load_target(cx: &mut Context, ec: &mut ExecCtx, target: &AssignTarget) -> JsR
                 if *optional {
                     return Ok(JSValue::Undefined);
                 }
-                return Err(JsError::type_err("Cannot read properties of nullish base"));
+                let key = member_key(cx, ec, prop)?;
+                return Err(JsError::type_err(crate::context::nullish_read_msg(cx, &base, &key)));
             }
             let key = member_key(cx, ec, prop)?;
             cx.get(base, key)
@@ -1163,7 +1165,12 @@ fn store_target(cx: &mut Context, ec: &mut ExecCtx, target: &AssignTarget, v: JS
                 if *optional {
                     return Ok(());
                 }
-                return Err(JsError::type_err("Cannot set properties of nullish base"));
+                let key = member_key(cx, ec, prop)?;
+                return Err(JsError::type_err(format!(
+                    "cannot set property '{}' of {}",
+                    crate::context::key_hint(cx, &key),
+                    if base.is_null() { "null" } else { "undefined" }
+                )));
             }
             let key = member_key(cx, ec, prop)?;
             // `#name` writes stay hidden engine properties
@@ -1212,7 +1219,8 @@ fn eval_call(cx: &mut Context, ec: &mut ExecCtx, callee: &Expr, args: &[CallArg]
                         bail();
                         return Ok(JSValue::Undefined);
                     }
-                    return Err(JsError::type_err(if base.is_null() { "Cannot read properties of null" } else { "Cannot read properties of undefined" }));
+                    let key = member_key(cx, ec, prop)?;
+                    return Err(JsError::type_err(crate::context::nullish_read_msg(cx, &base, &key)));
                 }
                 this = base.clone();
                 match prop {

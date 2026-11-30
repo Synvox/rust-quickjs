@@ -286,11 +286,106 @@ pub struct FnData {
     pub arrow_this: Option<JSValue>,
 }
 
-/// Array payload: dense fast path.
+/// Array payload. `elems` is the dense buffer of materialized slots;
+/// `length` is the logical length and may exceed `elems.len()` (indices in
+/// `[elems.len(), length)` are holes). `holes` is a sorted list of deleted
+/// indices inside the buffer — those slots hold an `undefined` placeholder
+/// but are *absent* (`in` is false, no own descriptor, spread skips them).
 #[derive(Clone, Debug)]
 pub struct ArrayData {
     pub elems: Vec<JSValue>,
     pub length: u32,
+    /// sorted ascending; every entry is `< elems.len()`
+    pub holes: Vec<u32>,
+}
+
+/// Cap on how many virtual holes a single operation may materialize into
+/// `elems` before it refuses (RangeError) instead of thrashing memory.
+pub const MAX_SPARSE_PAD: usize = 1 << 20;
+
+impl ArrayData {
+    /// Index `i` is a hole: past the materialized buffer, or a deleted slot.
+    #[inline]
+    pub fn is_hole(&self, i: usize) -> bool {
+        i >= self.elems.len() || self.holes.binary_search(&(i as u32)).is_ok()
+    }
+
+    /// Enumerated key range: `0..length` normally (a grown `Array(n)` tail
+    /// still enumerates as materialized indices), but when `length` was
+    /// bumped far past the buffer (virtual tail) enumeration stops at the
+    /// buffer so key lists never iterate billions of holes.
+    #[inline]
+    pub fn enum_limit(&self) -> usize {
+        let len = self.length as usize;
+        if len.saturating_sub(self.elems.len()) > MAX_SPARSE_PAD {
+            self.elems.len()
+        } else {
+            len
+        }
+    }
+
+    /// Only a recorded (deleted) hole; the virtual tail of a length bump is
+    /// not skipped by key enumeration.
+    #[inline]
+    pub fn recorded_hole(&self, i: usize) -> bool {
+        self.holes.binary_search(&(i as u32)).is_ok()
+    }
+
+    /// Mark an in-buffer slot as a hole (placeholder stays `undefined`).
+    pub fn mark_hole(&mut self, i: usize) {
+        if i < self.elems.len() {
+            match self.holes.binary_search(&(i as u32)) {
+                Ok(_) => {}
+                Err(p) => self.holes.insert(p, i as u32),
+            }
+        }
+    }
+
+    #[inline]
+    pub fn clear_hole(&mut self, i: usize) {
+        if let Ok(p) = self.holes.binary_search(&(i as u32)) {
+            self.holes.remove(p);
+        }
+    }
+
+    /// Drop hole marks in `[a, b)` (writes there make the slots real).
+    pub fn clear_holes_between(&mut self, a: usize, b: usize) {
+        if self.holes.is_empty() || a >= b {
+            return;
+        }
+        self.holes.retain(|h| !((a as u32..b as u32).contains(h)));
+    }
+
+    /// Pad `elems` to `n` with `undefined`, marking the new slots as holes.
+    /// `false` when the gap exceeds `MAX_SPARSE_PAD` (caller RangeErrors).
+    pub fn pad_marked(&mut self, n: usize) -> bool {
+        if n <= self.elems.len() {
+            return true;
+        }
+        if n - self.elems.len() > MAX_SPARSE_PAD {
+            return false;
+        }
+        let start = self.elems.len();
+        self.elems.resize(n, JSValue::Undefined);
+        self.holes.reserve(n - start);
+        for i in start..n {
+            self.holes.push(i as u32);
+        }
+        true
+    }
+
+    /// Pad `elems` to `n` with materialized `undefined` values (not holes).
+    /// `false` when the gap exceeds `MAX_SPARSE_PAD`.
+    pub fn pad_dense(&mut self, n: usize) -> bool {
+        if n <= self.elems.len() {
+            return true;
+        }
+        if n - self.elems.len() > MAX_SPARSE_PAD {
+            return false;
+        }
+        self.elems.resize(n, JSValue::Undefined);
+        true
+    }
 }
 
 /// ArrayBuffer payload. `resizable` buffers keep a `max_byte_len` ceiling and

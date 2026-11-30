@@ -111,7 +111,7 @@ fn new_arr(cx: &mut Context, elems: Vec<JSValue>) -> JSValue {
         shape: Shape::new(ObjKind::Array, Atom::from("Array")),
         proto: Some(proto),
         props: PropMap::new(),
-        data: ArrayData { elems, length: len },
+        data: ArrayData { elems, length: len, holes: Vec::new() },
     }))
 }
 
@@ -172,7 +172,7 @@ fn array_ctor(cx: &mut Context, this: JSValue, args: &[JSValue], _f: JSObject) -
                 shape: Shape::new(ObjKind::Array, Atom::from("Array")),
                 proto: Some(p.unwrap_or(arr_proto)),
                 props: PropMap::new(),
-                data: ArrayData { elems, length },
+                data: ArrayData { elems, length, holes: Vec::new() },
             };
             return Ok(this);
         }
@@ -609,8 +609,10 @@ fn array_to_string(cx: &mut Context, this: JSValue, _args: &[JSValue], _f: JSObj
 fn array_push(cx: &mut Context, this: JSValue, args: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
     let o = recv(cx, this)?;
     if let Some(ObjectData::Array { data, .. }) = cx.heap.get_mut(o) {
-        while data.elems.len() < data.length as usize {
-            data.elems.push(JSValue::Undefined);
+        // materialize the virtual tail as holes (capped); existing holes
+        // before `length` are preserved
+        if !data.pad_marked(data.length as usize) {
+            return Err(JsError::range_err("Invalid array length"));
         }
         let new_len = data.length as usize + args.len();
         if new_len > u32::MAX as usize {
@@ -638,6 +640,7 @@ fn array_pop(cx: &mut Context, this: JSValue, _args: &[JSValue], _f: JSObject) -
         let li = (data.length - 1) as usize;
         let v = data.elems.get(li).cloned().unwrap_or(JSValue::Undefined);
         data.elems.truncate(li);
+        data.holes.retain(|h| (*h as usize) < li);
         data.length -= 1;
         return Ok(v);
     }
@@ -658,6 +661,12 @@ fn array_shift(cx: &mut Context, this: JSValue, _args: &[JSValue], _f: JSObject)
             return Ok(JSValue::Undefined);
         }
         let head = if data.elems.is_empty() { JSValue::Undefined } else { data.elems.remove(0) };
+        // everything slides left by one — holes too
+        data.holes = data
+            .holes
+            .iter()
+            .filter_map(|h| if *h == 0 { None } else { Some(h - 1) })
+            .collect();
         data.length -= 1;
         return Ok(head);
     }
@@ -682,13 +691,17 @@ fn array_unshift(cx: &mut Context, this: JSValue, args: &[JSValue], _f: JSObject
         if c == 0 {
             return Ok(JSValue::from(data.length as f64));
         }
-        while data.elems.len() < data.length as usize {
-            data.elems.push(JSValue::Undefined);
+        // materialize the virtual tail as holes (capped); holes already in
+        // the buffer travel right with the elements they belong to
+        if !data.pad_marked(data.length as usize) {
+            return Err(JsError::range_err("Invalid array length"));
         }
         if data.length as usize + c > u32::MAX as usize {
             return Err(JsError::range_err("Invalid array length"));
         }
         data.elems.splice(0..0, args.iter().cloned());
+        data.holes = data.holes.iter().map(|h| h + c as u32).collect();
+        data.clear_holes_between(0, c);
         data.length = data.elems.len() as u32;
         return Ok(JSValue::from(data.length as f64));
     }
@@ -768,10 +781,14 @@ fn array_concat(cx: &mut Context, this: JSValue, args: &[JSValue], _f: JSObject)
 fn array_reverse(cx: &mut Context, this: JSValue, _args: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
     let o = recv(cx, this)?;
     if let Some(ObjectData::Array { data, .. }) = cx.heap.get_mut(o) {
-        while data.elems.len() < data.length as usize {
-            data.elems.push(JSValue::Undefined);
+        if !data.pad_marked(data.length as usize) {
+            return Err(JsError::range_err("Invalid array length"));
         }
+        let n = data.elems.len();
         data.elems.reverse();
+        // hole slots travel with their positions (keep the mark list sorted)
+        data.holes = data.holes.iter().map(|h| (n - 1 - *h as usize) as u32).collect();
+        data.holes.sort_unstable();
         return Ok(JSValue::Object(o));
     }
     let len = len_of(cx, o)?;
@@ -795,13 +812,15 @@ fn array_fill(cx: &mut Context, this: JSValue, args: &[JSValue], _f: JSObject) -
     let e = rel(cx, args.get(2).cloned(), len, i64::MAX)?;
     let v = args.first().cloned().unwrap_or(JSValue::Undefined);
     if let Some(ObjectData::Array { data, .. }) = cx.heap.get_mut(o) {
-        while data.elems.len() < data.length as usize {
-            data.elems.push(JSValue::Undefined);
+        let hi_e = (e as usize).min(data.length as usize);
+        if !data.pad_dense(hi_e) {
+            return Err(JsError::range_err("Invalid array length"));
         }
-        let hi = e.min(data.elems.len());
-        for slot in data.elems.iter_mut().take(hi).skip(s) {
+        for slot in data.elems.iter_mut().take(hi_e).skip(s) {
             *slot = v.clone();
         }
+        // filled slots are real properties now
+        data.clear_holes_between(s, hi_e);
         return Ok(JSValue::Object(o));
     }
     for i in s..e {
@@ -828,8 +847,10 @@ fn array_copy_within(cx: &mut Context, this: JSValue, args: &[JSValue], _f: JSOb
         return Ok(JSValue::Object(o));
     }
     if let Some(ObjectData::Array { data, .. }) = cx.heap.get_mut(o) {
-        while data.elems.len() < data.length as usize {
-            data.elems.push(JSValue::Undefined);
+        // materialize only the destination window (sources read holes as-is)
+        let need = (target + count).min(data.length as usize);
+        if !data.pad_dense(need) {
+            return Err(JsError::range_err("Invalid array length"));
         }
         let hi_src = (first + count).min(data.elems.len());
         let chunk: Vec<JSValue> = data.elems[first.min(hi_src)..hi_src].to_vec();
@@ -837,6 +858,8 @@ fn array_copy_within(cx: &mut Context, this: JSValue, args: &[JSValue], _f: JSOb
         chunk.resize(count, JSValue::Undefined);
         let hi_dst = (target + count).min(data.elems.len());
         data.elems[target.min(hi_dst)..hi_dst].clone_from_slice(&chunk[..hi_dst - target]);
+        // copied-over slots become real properties
+        data.clear_holes_between(target, hi_dst);
         return Ok(JSValue::Object(o));
     }
     // overlap-aware copy: forward when disjoint-ish moving left, else backward
@@ -877,11 +900,14 @@ fn array_splice(cx: &mut Context, this: JSValue, args: &[JSValue], _f: JSObject)
         removed.push(get_at(cx, o, start + i)?);
     }
     if let Some(ObjectData::Array { data, .. }) = cx.heap.get_mut(o) {
-        while data.elems.len() < data.length as usize {
-            data.elems.push(JSValue::Undefined);
+        // splice materializes the buffer (holes inside become undefined)
+        if !data.pad_dense(data.length as usize) {
+            return Err(JsError::range_err("Invalid array length"));
         }
         let hi = (start + del).min(data.elems.len());
-        data.elems.splice(start.min(hi)..hi, args.iter().skip(2).cloned());
+        let removed_start = start.min(hi);
+        data.holes.clear();
+        data.elems.splice(removed_start..hi, args.iter().skip(2).cloned());
         data.length = data.elems.len() as u32;
         return Ok(new_arr(cx, removed));
     }
@@ -967,11 +993,13 @@ fn array_sort(cx: &mut Context, this: JSValue, args: &[JSValue], _f: JSObject) -
         }
     }
     if let Some(ObjectData::Array { data, .. }) = cx.heap.get_mut(o) {
-        while data.elems.len() < data.length as usize {
-            data.elems.push(JSValue::Undefined);
+        // the sorted window [0, len) is fully written → holes inside it fill
+        if !data.pad_marked(len) {
+            return Err(JsError::range_err("Invalid array length"));
         }
         let hi = len.min(data.elems.len());
         data.elems[..hi].clone_from_slice(&v[..hi]);
+        data.clear_holes_between(0, hi);
         return Ok(JSValue::Object(o));
     }
     for i in 0..len {

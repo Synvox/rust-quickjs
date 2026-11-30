@@ -916,17 +916,35 @@ fn m_pad(cx: &mut Context, this: JSValue, a: &[JSValue], front: bool) -> JsResul
 }
 
 fn m_repeat(cx: &mut Context, this: JSValue, a: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
-    let s0 = this_string(cx, this)?;
+    // receiver coerces through ToString (null/undefined are forbidden), the
+    // same way quickjs-ng's JS_ToStringCheckObject does; this also fixes the
+    // coercion order: receiver stringifies before the count is coerced.
+    let s0 = match this_string(cx, this.clone()) {
+        Ok(s) => s,
+        Err(_) => {
+            if this.is_nullish() {
+                return Err(JsError::type_err("null or undefined are forbidden"));
+            }
+            cx.to_string(this)?
+        }
+    };
     let n = cx.to_number(a.first().cloned().unwrap_or(JSValue::Undefined))?;
-    let count = to_integer(n);
-    // NaN/±Infinity/negative all RangeError per this engine's contract
-    // (V8 yields "" for NaN; the port follows the stricter spec-adjacent rule).
-    if count < 0.0 || n.is_nan() || count.is_infinite() {
-        return Err(JsError::range_err("Invalid count value"));
+    // ToIntegerOrInfinity: NaN maps to zero, everything else truncates; only
+    // a negative or +Infinity count is out of range. A large finite count is
+    // not — it merely risks exceeding the maximum string length.
+    let count = if n.is_nan() { 0.0 } else { n.trunc() };
+    if count < 0.0 || count == f64::INFINITY {
+        return Err(JsError::range_err("invalid repeat count"));
     }
     let units = utf16_len(&s0);
-    if count > 0.0 && (units as f64) * count > MAX_STR_LEN as f64 {
-        return Err(JsError::range_err("Invalid string length"));
+    // any number of copies of the empty string is the empty string
+    if units == 0 || count == 1.0 {
+        return Ok(JSValue::Str(s0));
+    }
+    // (2^30 - 1) code units, the engine's string length ceiling
+    const STR_LEN_MAX: f64 = (1 << 30) as f64 - 1.0;
+    if count * (units as f64) > STR_LEN_MAX {
+        return Err(JsError::range_err("string too long"));
     }
     let mut out = String::new();
     if let Some(cap) = s0.len().checked_mul(count as usize) {
@@ -1728,11 +1746,22 @@ mod tests {
         assert_eq!(sv(empty), "");
         let frac = csu(&mut cx, "ab", "repeat", &[JSValue::number(2.7)]);
         assert_eq!(sv(frac), "abab");
-        // ticket-mandated RangeError cases
-        assert!(matches!(cs(&mut cx, "ab", "repeat", &[JSValue::NAN]), Err(JsError::Range(_))));
-        assert!(matches!(cs(&mut cx, "ab", "repeat", &[i(-1)]), Err(JsError::Range(_))));
-        assert!(matches!(cs(&mut cx, "ab", "repeat", &[JSValue::number(f64::INFINITY)]), Err(JsError::Range(_))));
-        assert!(matches!(cs(&mut cx, "x", "repeat", &[JSValue::number(1e30)]), Err(JsError::Range(_))));
+        // ToIntegerOrInfinity(NaN) is 0 → "" (quickjs-ng parity)
+        assert_eq!(sv(csu(&mut cx, "ab", "repeat", &[JSValue::NAN])), "");
+        // only a negative or +Infinity count is an "invalid repeat count"
+        let neg = cs(&mut cx, "ab", "repeat", &[i(-1)]);
+        assert!(matches!(&neg, Err(JsError::Range(m)) if m == "invalid repeat count"));
+        let inf = cs(&mut cx, "ab", "repeat", &[JSValue::number(f64::INFINITY)]);
+        assert!(matches!(&inf, Err(JsError::Range(m)) if m == "invalid repeat count"));
+        let ninf = cs(&mut cx, "ab", "repeat", &[JSValue::number(f64::NEG_INFINITY)]);
+        assert!(matches!(&ninf, Err(JsError::Range(m)) if m == "invalid repeat count"));
+        // a large finite count overflows the string length, not the count
+        let big = cs(&mut cx, "x", "repeat", &[JSValue::number(1e30)]);
+        assert!(matches!(&big, Err(JsError::Range(m)) if m == "string too long"));
+        let over = cs(&mut cx, "ab", "repeat", &[JSValue::number(2147483648.0)]);
+        assert!(matches!(&over, Err(JsError::Range(m)) if m == "string too long"));
+        // n copies of the empty string stay empty however large n is
+        assert_eq!(sv(csu(&mut cx, "", "repeat", &[JSValue::number(2147483648.0)])), "");
     }
 
     #[test]

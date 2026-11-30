@@ -305,11 +305,14 @@ impl<'a> Lexer<'a> {
     }
 
     fn scan_digits(&mut self, radix: u32) -> JsResult<()> {
+        // digit_value: 0-9/a-f/A-F only; a digit belongs to radix r iff its
+        // value is < r. (The old range check b'0'..=b'0'+radix-1 leaked the
+        // ASCII punctuation `:;<=>?` into radix-16 scans.)
         let mut any = false;
         while let Some(b) = self.ch() {
             if b == b'_' {
                 self.bump();
-            } else if (b'0'..=(b'0' + (radix as u8 - 1))).contains(&b) || (radix == 16 && b.is_ascii_hexdigit()) {
+            } else if digit_value(b).map_or(false, |d| d < radix) {
                 any = true;
                 self.bump();
             } else {
@@ -841,6 +844,18 @@ pub(crate) fn parse_radix_literal(text: &str) -> f64 {
         return fold_radix(&lower[1..], 8);
     }
     lower.parse::<f64>().unwrap_or(f64::NAN)
+}
+
+/// The numeric value of a digit character in any radix (0-9 then a-f/A-F);
+/// `None` for everything else — punctuation like `:;<=>?` (ASCII just above
+/// `'9'`) is deliberately not a digit.
+fn digit_value(b: u8) -> Option<u32> {
+    match b {
+        b'0'..=b'9' => Some((b - b'0') as u32),
+        b'a'..=b'f' => Some((b - b'a' + 10) as u32),
+        b'A'..=b'F' => Some((b - b'A' + 10) as u32),
+        _ => None,
+    }
 }
 
 fn fold_radix(s: &str, radix: u32) -> f64 {
