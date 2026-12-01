@@ -202,8 +202,28 @@ fn set_leaf(cx: &mut Context, ec: &mut ExecCtx, a: &Atom, v: JSValue, env: &Rc<E
     if mode.is_assign() {
         return ec.env.set(cx, a, v, ec.in_strict);
     }
-    env.define(a, VarSlot { value: v, kind: mode.slot_kind(), initialized: true });
+    env.declare(cx, a, v, mode.slot_kind());
     Ok(())
+}
+
+/// var-scoped global binding as a real global-object property (spec
+/// 18.2.1.3/19.2.1.3 CreateGlobalVarBinding / CreateGlobalFunctionBinding:
+/// writable+enumerable, NOT configurable). Only for global root envs with
+/// var/fn kinds — let/const stay declarative (never reflected on the
+/// global object).
+pub(crate) fn bind_global_var(cx: &mut Context, a: &Atom, v: JSValue) {
+    let g = cx.realm().global;
+    let key = HeapKey::Atom(a.clone());
+    match cx.heap.own_prop(g, &key) {
+        // existing property (var re-declaration, or name pre-created by a
+        // sloppy assignment): update the value, leave flags alone
+        Some(Prop::Data { .. }) | Some(Prop::Accessor { .. }) => {
+            let _ = cx.set(JSValue::Object(g), JSValue::from(a.as_str()), v, false);
+        }
+        None => {
+            cx.define_value(g, key, v, PropFlags { writable: true, enumerable: true, configurable: false });
+        }
+    }
 }
 
 // ——— expression-encoded targets ———

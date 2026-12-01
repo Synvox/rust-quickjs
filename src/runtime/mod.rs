@@ -75,15 +75,26 @@ pub struct Environment {
     pub with_obj: Option<JSObject>,
     /// marks the function/global var scope: `var` and hoisted fns land here
     pub is_var_scope: bool,
+    /// the global var scope: `var`/function bindings are global-object
+    /// properties, not private slots (spec 18.2.1.3: the global environment
+    /// record's DeclarativeRecord is empty — it delegates to the object);
+    /// set ONLY for the program's root env, never module envs
+    pub is_global: bool,
 }
 
 impl Environment {
     pub fn new(parent: Option<Rc<Environment>>, is_var_scope: bool) -> Rc<Environment> {
-        Rc::new(Environment { vars: RefCell::new(Vec::new()), fwd: RefCell::new(Vec::new()), parent, with_obj: None, is_var_scope })
+        Rc::new(Environment { vars: RefCell::new(Vec::new()), fwd: RefCell::new(Vec::new()), parent, with_obj: None, is_var_scope, is_global: false })
+    }
+
+    /// The program's root var scope (spec 19.2: var-scoped globals live on
+    /// the global object as non-configurable properties).
+    pub fn new_global() -> Rc<Environment> {
+        Rc::new(Environment { vars: RefCell::new(Vec::new()), fwd: RefCell::new(Vec::new()), parent: None, with_obj: None, is_var_scope: true, is_global: true })
     }
 
     pub fn with_scope(parent: Option<Rc<Environment>>, obj: JSObject) -> Rc<Environment> {
-        Rc::new(Environment { vars: RefCell::new(Vec::new()), fwd: RefCell::new(Vec::new()), parent, with_obj: Some(obj), is_var_scope: false })
+        Rc::new(Environment { vars: RefCell::new(Vec::new()), fwd: RefCell::new(Vec::new()), parent, with_obj: Some(obj), is_var_scope: false, is_global: false })
     }
 
     /// Bind an import name live to `ns.exported` (read-through accessors).
@@ -107,6 +118,19 @@ impl Environment {
             return;
         }
         vars.push((name.clone(), slot));
+    }
+
+    /// Declaration that knows about the global object: var/function bindings
+    /// on the program's ROOT (global) env materialize as global-object
+    /// properties (spec 18.2.1.3 CreateGlobalVarBinding — `delete x`,
+    /// `this.x`, `Object.keys(globalThis)` observe them); let/const stay
+    /// declarative slots even at global scope.
+    pub fn declare(&self, cx: &mut Context, name: &Atom, v: JSValue, kind: SlotKind) {
+        if self.is_global && (kind == SlotKind::Var || kind == SlotKind::FnDecl) {
+            crate::runtime::destructure::bind_global_var(cx, name, v);
+            return;
+        }
+        self.define(name, VarSlot { value: v, kind, initialized: true });
     }
 
     pub fn get(&self, cx: &mut Context, name: &Atom) -> JsResult<JSValue> {
@@ -181,11 +205,15 @@ impl Environment {
         match &self.parent {
             Some(p) => p.set(cx, name, v, strict),
             None => {
-                if strict {
-                    Err(JsError::reference_err(format!("'{}' is not defined", name.as_str())))
+                // global env: existing global-object properties ARE bindings
+                // (spec 9.1.1.4.6 — HasBinding delegates to the global
+                // object); strict only rejects writes to ABSENT names
+                let g = cx.realm().global;
+                let key = JSValue::from(name.as_str());
+                if !strict || cx.has(JSValue::Object(g), key.clone())? {
+                    cx.set(JSValue::Object(g), key, v, strict)
                 } else {
-                    let g = cx.realm().global;
-                    cx.set(JSValue::Object(g), JSValue::from(name.as_str()), v, false)
+                    Err(JsError::reference_err(format!("'{}' is not defined", name.as_str())))
                 }
             }
         }
@@ -210,15 +238,19 @@ impl Environment {
         }
         match &self.parent {
             Some(p) => p.delete_binding(cx, name),
-            // global scope: a global var/function declaration is
-            // non-configurable; ordinary assignments are configurable props
+            // spec 9.1.1.1.8 CanDelete (global): absent ⇒ true;
+            // non-configurable (var/function decl) ⇒ false;
+            // configurable (implicit global / assigned) ⇒ DeleteProperty
             None => {
                 let g = cx.realm().global;
-                // own, configurable property ⇒ deletable (assigned global);
-                // non-configurable global (var/function decl) ⇒ false
                 let key = PropKey::from_atom(cx.intern(name.as_str()));
                 match cx.heap.own_prop(g, &key) {
-                    Some(Prop::Data { flags, .. }) | Some(Prop::Accessor { flags, .. }) => Ok(flags.configurable),
+                    Some(Prop::Data { flags, .. }) | Some(Prop::Accessor { flags, .. }) => {
+                        if !flags.configurable {
+                            return Ok(false);
+                        }
+                        cx.delete(g, JSValue::from(name.as_str()), false)
+                    }
                     None => Ok(true), // unresolvable reference ⇒ true
                 }
             }
@@ -593,7 +625,8 @@ fn st_loc(st: &crate::ast::Stmt) -> crate::ast::Loc {
 
 /// Run an already-parsed program in the global environment.
 pub fn eval_program(cx: &mut Context, program: &Program) -> JsResult<JSValue> {
-    let env = Environment::new(None, true);
+    // program root = the GLOBAL var scope: var/function land on globalThis
+    let env = Environment::new_global();
     hoist_var_scope(cx, &program.stmts, &env);
     let mut ec = ExecCtx::new(env, JSValue::Object(cx.realm().global));
     ec.in_strict = program.strict || cx.strict;
@@ -618,6 +651,8 @@ pub fn eval_program(cx: &mut Context, program: &Program) -> JsResult<JSValue> {
 }
 
 /// Hoist `var` and function declarations into the nearest var scope.
+/// `declare` matters at the ROOT: global var/function land on the global
+/// object, not in the declarative record (spec 18.2.1.3).
 pub fn hoist_var_scope(cx: &mut Context, stmts: &[Stmt], env: &Rc<Environment>) {
     for st in stmts {
         match st {
@@ -625,7 +660,7 @@ pub fn hoist_var_scope(cx: &mut Context, stmts: &[Stmt], env: &Rc<Environment>) 
                 if *kind == VarKind::Var {
                     for d in decls {
                         bind_names(&d.target).iter().for_each(|n| {
-                            env.define(n, VarSlot { value: JSValue::Undefined, kind: SlotKind::Var, initialized: true });
+                            env.declare(cx, n, JSValue::Undefined, SlotKind::Var);
                         });
                     }
                 }
@@ -633,7 +668,7 @@ pub fn hoist_var_scope(cx: &mut Context, stmts: &[Stmt], env: &Rc<Environment>) 
             Stmt::FunctionDef(f) => {
                 if let Some(n) = &f.name {
                     let fv = make_function(cx, f, env.clone());
-                    env.define(n, VarSlot { value: fv, kind: SlotKind::FnDecl, initialized: true });
+                    env.declare(cx, n, fv, SlotKind::FnDecl);
                 }
             }
             Stmt::Block(_) | Stmt::If { .. } | Stmt::For(_) | Stmt::While { .. } | Stmt::DoWhile { .. } | Stmt::Labeled { .. } | Stmt::Try { .. } | Stmt::Switch { .. } => {
@@ -657,7 +692,7 @@ fn nested_var_hoist(cx: &mut Context, st: &Stmt, env: &Rc<Environment>) {
         Stmt::For(f) => {
             if let Some(crate::ast::ForInit::Var { decls, .. }) = &f.init {
                 for d in decls {
-                    bind_names(&d.target).iter().for_each(|n| env.define(n, VarSlot { value: JSValue::Undefined, kind: SlotKind::Var, initialized: true }));
+                    bind_names(&d.target).iter().for_each(|n| env.declare(cx, n, JSValue::Undefined, SlotKind::Var));
                 }
             }
             nested_stmt_hoist(cx, &f.body, env);

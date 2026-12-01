@@ -75,6 +75,14 @@ fn is_id_part(c: u8) -> bool {
 fn is_line_terminator(b: u8) -> bool {
     b == b'\n'
 }
+/// U+2028 LINE SEPARATOR / U+2029 PARAGRAPH SEPARATOR (spec
+/// LineTerminator, ES2019+): terminate tokens and drive ASI; raw they are
+/// legal inside string and template literals but not inside comments or
+/// regex literals.
+#[inline]
+fn is_line_sep_at(s: &[u8], i: usize) -> bool {
+    s.len() >= i + 3 && s[i] == 0xE2 && s[i + 1] == 0x80 && (s[i + 2] == 0xA8 || s[i + 2] == 0xA9)
+}
 fn is_space(b: u8) -> bool {
     matches!(b, b' ' | b'\t' | 0x0b | 0x0c | 0x0d | 0xa0)
 }
@@ -101,6 +109,22 @@ impl<'a> Lexer<'a> {
         }
         b
     }
+    /// U+2028/U+2029 occupy 3 bytes and ARE line terminators (spec
+    /// §11.3): they set the ASI flag and count as a new line
+    #[inline]
+    fn at_line_sep(&self) -> bool {
+        self.i + 2 < self.s.len()
+            && self.s[self.i] == 0xE2
+            && self.s[self.i + 1] == 0x80
+            && (self.s[self.i + 2] == 0xA8 || self.s[self.i + 2] == 0xA9)
+    }
+    #[inline]
+    fn bump_line_sep(&mut self) {
+        self.i += 3;
+        self.line += 1;
+        self.col = 1;
+        self.lf = true;
+    }
     #[inline]
     fn mk(&mut self, kind: TokenKind) {
         self.toks.push(Token {
@@ -126,6 +150,11 @@ impl<'a> Lexer<'a> {
                 None => break,
                 Some(b) => b,
             };
+            if self.at_line_sep() {
+                // unreachable: skip_trivia consumes them; belt for the match
+                self.bump_line_sep();
+                continue;
+            }
             if is_id_start(b) || b >= 0x80 {
                 self.identifier()?;
             } else if b.is_ascii_digit() || (b == b'.' && matches!(self.at(1), Some(d) if d.is_ascii_digit())) {
@@ -160,13 +189,18 @@ impl<'a> Lexer<'a> {
 
     fn skip_trivia(&mut self) -> JsResult<()> {
         loop {
+            if self.at_line_sep() {
+                // U+2028/2029: trivia + ASI flag (spec LineTerminator)
+                self.bump_line_sep();
+                continue;
+            }
             match self.ch() {
                 Some(b) if is_space(b) || is_line_terminator(b) => {
                     self.bump();
                 }
                 Some(b'/') if self.at(1) == Some(b'/') => {
                     while let Some(c) = self.ch() {
-                        if is_line_terminator(c) {
+                        if is_line_terminator(c) || self.at_line_sep() {
                             break;
                         }
                         self.bump();
@@ -262,7 +296,8 @@ impl<'a> Lexer<'a> {
         } else {
             // quickjs: an identifier glued to a number literal (`123bcd`) is
             // an "invalid number literal" SyntaxError at the token's start.
-            if matches!(self.ch(), Some(c) if is_id_part(c) || c >= 0x80) {
+            // U+2028/2029 are line terminators, not glue.
+            if !self.at_line_sep() && matches!(self.ch(), Some(c) if is_id_part(c) || c >= 0x80) {
                 return Err(self.err("invalid number literal"));
             }
         }
@@ -552,6 +587,10 @@ impl<'a> Lexer<'a> {
         let mut pat: Vec<u8> = Vec::new();
         let mut in_class = false;
         loop {
+            // LS/PS are line terminators: they end the regex illegally
+            if self.at_line_sep() {
+                return Err(self.err("unterminated regexp literal"));
+            }
             let b = match self.ch() {
                 None | Some(b'\n') => return Err(self.err("unterminated regexp literal")),
                 Some(b) => b,

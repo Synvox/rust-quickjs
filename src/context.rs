@@ -871,6 +871,7 @@ impl Context {
                     JSValue::Str(_) => Some(self.realm.string_proto),
                     JSValue::Number(_) => Some(self.realm.number_proto),
                     JSValue::Bool(_) => Some(self.realm.boolean_proto),
+                    JSValue::Symbol(_) => Some(self.realm.symbol_proto),
                     _ => None,
                 };
                 let proto = match proto {
@@ -982,7 +983,14 @@ impl Context {
             JSValue::Undefined => Err(JsError::type_err(format!("cannot set property '{}' of undefined", key_hint(self, &key)))),
             JSValue::Null => Err(JsError::type_err(format!("cannot set property '{}' of null", key_hint(self, &key)))),
             JSValue::Object(o) => self.set_obj(o, key, value, strict),
-            _ => Ok(()), // primitive receiver: no-op (strict on primitives is a syntax error)
+            // spec 6.2.3.2 PutValue: a primitive base is ToObject()'d and
+            // [[Set]] runs against the fresh wrapper (the prototype chain is
+            // consulted — a Proxy on Number.prototype MUST observe the set);
+            // an ordinary expando lands on the throwaway wrapper and vanishes
+            _ => {
+                let o = self.to_object(v)?;
+                self.set_obj(o, key, value, strict)
+            }
         }
     }
 
@@ -1042,20 +1050,31 @@ impl Context {
             self.call(set.clone(), JSValue::Object(o), &[value])?;
             return Ok(());
         }
-        if let Some((_po, pp)) = self.proto_excluding(o, &k) {
-            match pp {
-                Prop::Accessor { set, .. } => {
+        // OrdinarySet (spec 10.4.4.5 step 4): walk the proto chain; a
+        // Proxy ancestor's [[Set]] is RECURSED into (its trap must run — a
+        // spy on Number.prototype observes the set); an ordinary ancestor
+        // with an accessor fires the setter, with non-writable data blocks.
+        let mut cur = self.heap.proto_of(o).flatten();
+        while let Some(po) = cur {
+            if crate::builtins::proxy::parts(self, po).is_some() {
+                return crate::builtins::proxy::trapped_set(self, po, &k, value, JSValue::Object(o), strict);
+            }
+            match self.heap.own_prop(po, &k).cloned() {
+                Some(Prop::Accessor { set, .. }) => {
                     if set.is_undefined() {
                         return if strict { Err(JsError::type_err("Cannot set property with no setter")) } else { Ok(()) };
                     }
                     self.call(set, JSValue::Object(o), &[value])?;
                     return Ok(());
                 }
-                Prop::Data { flags, .. } => {
+                Some(Prop::Data { flags, .. }) => {
                     if !flags.writable {
                         return if strict { Err(JsError::type_err("Cannot assign to read only property")) } else { Ok(()) };
                     }
+                    // writable data ancestor: shadow it on the receiver below
+                    break;
                 }
+                None => cur = self.heap.proto_of(po).flatten(),
             }
         }
         let sealed = shape_of(self.heap.get(o).ok_or_else(|| JsError::type_err("non-extensible"))?).map_or(false, |s| s.sealed || s.frozen);
@@ -1272,6 +1291,7 @@ impl Context {
                     JSValue::Str(_) => (Some(self.realm.string_proto), ObjKind::String, "String"),
                     JSValue::Number(_) => (Some(self.realm.number_proto), ObjKind::Number, "Number"),
                     JSValue::Bool(_) => (Some(self.realm.boolean_proto), ObjKind::Boolean, "Boolean"),
+                    JSValue::Symbol(_) => (Some(self.realm.symbol_proto), ObjKind::Symbol, "Symbol"),
                     _ => (Some(self.realm.object_proto), ObjKind::Ordinary, "Object"),
                 };
                 Ok(self.heap.alloc(ObjectData::Wrapper {

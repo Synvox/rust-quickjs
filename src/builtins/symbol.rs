@@ -48,6 +48,11 @@ pub fn install(cx: &mut Context, realm: &mut Realm) {
     // attach the namespace object as the global `Symbol`
     let gk = PropKey::Atom(cx.intern("Symbol"));
     cx.define_value(realm.global, gk, symbol_call.clone(), PropFlags::HIDDEN);
+    // Symbol.prototype (non-writable, non-enumerable, non-configurable —
+    // spec 20.2.3): primitive-base member access (`Symbol().test262`) and
+    // `Object.setPrototypeOf(Number.prototype, …)` chains need it visible
+    let pk_proto = cx.intern("prototype");
+    cx.define_value(ns, PropKey::Atom(pk_proto), JSValue::Object(realm.symbol_proto), PropFlags { writable: false, enumerable: false, configurable: false });
     if let JSValue::Object(co) = symbol_call {
         realm.ctors.insert("Symbol", co);
     }
