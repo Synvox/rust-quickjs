@@ -1373,6 +1373,11 @@ impl<'a> Parser<'a> {
             TokenKind::Inc | TokenKind::Dec => {
                 self.p += 1;
                 let arg = self.unary()?;
+                // a dynamic import is not an AssignmentExpression target
+                // (spec UpdateExpression, node-verified: `import('x')++`)
+                if matches!(arg, Expr::ImportCall(..)) {
+                    return Err(self.syn_at("invalid increment/decrement target", tk.loc));
+                }
                 if let Expr::Ident(a, _) = &arg {
                     if self.ident_restricted(a) {
                         return Err(self.restricted_err(tk.loc));
@@ -1419,6 +1424,9 @@ impl<'a> Parser<'a> {
             let loc = tk.loc;
             let inc = tk.kind == TokenKind::Inc;
             self.p += 1;
+            if matches!(lhs, Expr::ImportCall(..)) {
+                return Err(self.syn_at("invalid increment/decrement target", loc));
+            }
             if let Expr::Ident(a, _) = &lhs {
                 if self.ident_restricted(a) {
                     return Err(self.restricted_err(loc));
@@ -1539,6 +1547,13 @@ impl<'a> Parser<'a> {
                 }
             }
             return Err(self.syn_at("invalid new expression", loc));
+        }
+        // `new import(...)` is a SyntaxError (spec NewExpression: a
+        // dynamic import is not a constructor call; node-verified). The
+        // check is token-level because parens are transparent in the AST:
+        // `new (import(...))` IS valid (the ImportCall is covered).
+        if self.at_kw(Keyword::Import) {
+            return Err(self.syn_at("cannot use 'import' with new", loc));
         }
         let callee = if self.at_kw(Keyword::New) {
             self.new_expr()?
