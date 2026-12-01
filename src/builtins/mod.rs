@@ -125,6 +125,12 @@ pub fn create_realm(cx: &mut Context) -> Realm {
         iterator_proto,
         generator_proto,
         async_generator_proto,
+        // the resource-stack protos are allocated by `stdlib::install_stack`
+        // (they need `realm.wks`, which only exists after this literal), and
+        // the installer writes them back into the local `realm` before it is
+        // installed.
+        disposable_stack_proto: object_proto,
+        async_disposable_stack_proto: object_proto,
         wks,
         ctors: std::collections::HashMap::new(),
     };

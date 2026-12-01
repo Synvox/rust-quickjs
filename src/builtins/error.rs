@@ -343,7 +343,7 @@ mod tests {
         cx.to_string(v).unwrap().to_string()
     }
 
-    const KINDS: &[&str] = &["Error", "TypeError", "RangeError", "ReferenceError", "SyntaxError", "EvalError", "URIError", "AggregateError", "DOMException"];
+    const KINDS: &[&str] = &["Error", "TypeError", "RangeError", "ReferenceError", "SyntaxError", "EvalError", "URIError", "AggregateError", "DOMException", "SuppressedError"];
 
     #[test]
     fn registers_every_kind() {

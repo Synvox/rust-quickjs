@@ -85,6 +85,10 @@ pub struct Realm {
     pub iterator_proto: JSObject,
     pub generator_proto: JSObject,
     pub async_generator_proto: JSObject,
+    /// intrinsic resource-stack protos: `move()` builds instances on these
+    /// directly, so a tampered global binding cannot redirect the transfer.
+    pub disposable_stack_proto: JSObject,
+    pub async_disposable_stack_proto: JSObject,
     pub wks: WellKnown,
     /// constructors + namespaces by name (Object, Array, Math, JSON, ...).
     pub ctors: std::collections::HashMap<&'static str, JSObject>,
@@ -2679,6 +2683,8 @@ impl RealmSkeleton {
             iterator_proto: s,
             generator_proto: s,
             async_generator_proto: s,
+            disposable_stack_proto: s,
+            async_disposable_stack_proto: s,
             wks: WellKnown {
                 iterator: JSValue::Undefined,
                 async_iterator: JSValue::Undefined,

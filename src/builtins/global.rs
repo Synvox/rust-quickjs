@@ -44,6 +44,7 @@ pub fn install(cx: &mut Context, realm: &mut Realm) {
         ("encodeURI", 1, encode_uri),
         ("encodeURIComponent", 1, encode_uri_component),
         ("queueMicrotask", 1, queue_microtask),
+        ("gc", 0, gc_fn as crate::context::NativeFn),
     ] {
         let fun = native(cx, name, len, f, fproto);
         def(cx, g, name, fun, HIDDEN);
@@ -440,6 +441,17 @@ fn decode_uri(cx: &mut Context, _this: JSValue, args: &[JSValue], f: JSObject) -
 
 fn decode_uri_component(cx: &mut Context, _this: JSValue, args: &[JSValue], f: JSObject) -> JsResult<JSValue> {
     codec(cx, args, f, false, false)
+}
+
+// ——— gc ———
+
+/// `gc()`: quickjs-libc exposes `JS_RunGC` here. This engine owns its heap
+/// through `Rc` + generational arena handles and never collects cycles, so
+/// there is nothing to run: the global exists for test parity (`tests/*.js`
+/// call it to flush pending garbage before an assertion) and is a documented
+/// vacuous no-op.
+fn gc_fn(_cx: &mut Context, _this: JSValue, _args: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
+    Ok(JSValue::Undefined)
 }
 
 // ——— queueMicrotask ———
