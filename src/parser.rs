@@ -592,6 +592,11 @@ impl<'a> Parser<'a> {
             let kloc = self.loc();
             let kkind = self.cur().kind.clone();
             let key = self.prop_key()?;
+            // destructuring patterns take PropertyNames only — a private
+            // name (`const { #x: x } = o`) is a SyntaxError
+            if let PropKey::Private(a) = &key {
+                return Err(self.syn_at(&format!("private identifiers are not allowed in destructuring patterns: #{}", a.as_str()), kloc));
+            }
             let mut value = None;
             let mut default = None;
             if self.eat(TokenKind::Colon) {
@@ -1284,6 +1289,21 @@ impl<'a> Parser<'a> {
     }
 
     fn relational(&mut self) -> JsResult<Expr> {
+        // `#x in obj`: a private name as the LHS of `in` is a brand check,
+        // not an operand (spec BinaryExpression :: PrivateIdentifier `in`).
+        // Reaching this point already required an open class frame, so an
+        // unbound `#x` reports through the frame resolution at class close.
+        if let TokenKind::PrivateName(n) = self.cur().kind.clone() {
+            if self.ahead(1).kind == TokenKind::Keyword(Keyword::In) && !self.no_in {
+                let loc = self.loc();
+                self.p += 1;
+                let a = self.intern(&n);
+                self.use_private(a.clone(), loc)?;
+                self.p += 1; // `in`
+                let obj = self.shift()?;
+                return Ok(Expr::BrandCheck(a, Box::new(obj), loc));
+            }
+        }
         let mut lhs = self.shift()?;
         loop {
             let op = match &self.cur().kind {
@@ -1441,6 +1461,14 @@ impl<'a> Parser<'a> {
                 Ok(Expr::Await(Box::new(self.unary()?), tk.loc))
             }
             TokenKind::Keyword(Keyword::Yield) => {
+                // `yield` is a reserved word in strict code (this engine has
+                // no generator parse mode, so it never becomes a
+                // YieldExpression): `#field in yield;` and `x = yield;` inside
+                // a class body are early SyntaxErrors (node-pinned). Sloppy
+                // code keeps `yield` as an identifier.
+                if self.strict {
+                    return Err(self.syn_at("invalid identifier 'yield' in strict mode", tk.loc));
+                }
                 let n = self.ahead(1);
                 if n.lf || matches!(n.kind, TokenKind::Semi | TokenKind::Comma | TokenKind::Colon | TokenKind::RParen | TokenKind::RBracket | TokenKind::RBrace | TokenKind::Arrow | TokenKind::EOF) {
                     self.p += 1;
@@ -1750,6 +1778,13 @@ impl<'a> Parser<'a> {
                 Ok(Expr::ImportCall(Box::new(arg), opts, tk.loc))
             }
             TokenKind::Keyword(kw) if contextual(kw).is_some() => {
+                // `yield` is a reserved word in strict code (spec ReservedWord:
+                // Yield); it becomes an identifier only in sloppy non-generator
+                // code. `await` remains an identifier (this engine has no
+                // async-fn parse mode, see the runner's honest-skip gate).
+                if matches!(kw, Keyword::Yield) && self.strict {
+                    return Err(self.syn_at("invalid identifier 'yield' in strict mode", tk.loc));
+                }
                 let (a, l) = self.ident_req()?;
                 Ok(Expr::Ident(a, l))
             }
@@ -2180,8 +2215,11 @@ impl<'a> Parser<'a> {
                     }
                 }
             }
-            // private names: duplicated on (name, staticness) except that a
-            // getter + setter pair form one accessor pair (spec PropertyNameList)
+            // private names are unique per NAME across the whole body, not
+            // per (name, staticness): `static #m() {} #m() {}` collides
+            // (node-pinned). The only legal repeat is a getter + setter pair
+            // of the SAME staticness — `static get #x(){}` pairs with
+            // `static set #x(){}` but never with an instance accessor.
             if let PropKey::Private(a) = &el.key {
                 if a.as_str() == "constructor" {
                     return Err(self.syn_at("classes may not have a private name '#constructor'", loc));
@@ -2189,9 +2227,9 @@ impl<'a> Parser<'a> {
                 let is_acc = matches!(el.kind, ClassElementKind::Getter(_) | ClassElementKind::Setter(_));
                 let is_get = matches!(el.kind, ClassElementKind::Getter(_));
                 for (n, st, acc, get) in &privates {
-                    if n == a && *st == el.is_static {
-                        // the only legal repeat: one getter + one setter
-                        if !(is_acc && *acc && is_get != *get) {
+                    if n == a {
+                        let legal_pair = is_acc && *acc && is_get != *get && *st == el.is_static;
+                        if !legal_pair {
                             return Err(self.syn_at("duplicate private name in class body", loc));
                         }
                     }
@@ -2380,8 +2418,14 @@ impl<'a> Parser<'a> {
                 let block = block?;
                 return Ok(ClassElement { key: PropKey::Ident(self.intern("static")), kind: ClassElementKind::StaticInit(block), is_static: true });
             }
-            is_static = true;
-            self.p += 1;
+            // `static` is a modifier only when a member name follows:
+            // `static;` / `static = 1;` declare an ordinary field called
+            // "static" (spec ClassElementName is any LiteralPropertyName);
+            // `*` (generator marker) also counts
+            else if self.name_follows(1) || self.ahead(1).kind == TokenKind::Bin(BinOpTok::Mul) {
+                is_static = true;
+                self.p += 1;
+            }
         }
         match self.cur().kind {
             TokenKind::Bin(BinOpTok::Mul) => {
@@ -2610,6 +2654,8 @@ fn mentions_forbidden_field(e: &Expr, in_fn: bool) -> bool {
         Expr::Function(f, _) => fn_forbidden(f, true),
         // a nested class has its own element scoping: not descended (deep)
         Expr::Class(_, _) => false,
+        // brand check: only the object operand can mention forbidden names
+        Expr::BrandCheck(_, obj, _) => mentions_forbidden_field(obj, in_fn),
     }
 }
 
@@ -2641,6 +2687,11 @@ fn assign_target_forbidden(t: &AssignTarget, in_fn: bool) -> bool {
             if matches!(prop, MemberProp::Private(_)) {
                 return false;
             }
+            // super is the legal member BASE (spec: only a bare `super` and
+            // `super()` are forbidden in a field initializer)
+            if matches!(**obj, Expr::Super(_)) {
+                return matches!(prop, MemberProp::Expr(boxed) if mentions_forbidden_field(boxed, in_fn));
+            }
             mentions_forbidden_field(obj, in_fn)
         }
         AssignTarget::Pattern(_, _) => false,
@@ -2651,7 +2702,7 @@ fn assign_target_forbidden(t: &AssignTarget, in_fn: bool) -> bool {
 fn first_loc(e: &Expr) -> Loc {
     match e {
         Expr::Bool(_, l) | Expr::Number(_, l) | Expr::Str(_, l) | Expr::Null(l) | Expr::Ident(_, l) | Expr::This(l) | Expr::Super(l) | Expr::NewTarget(l) => *l,
-        Expr::Array { loc, .. } | Expr::Object { loc, .. } | Expr::Seq(_, loc) | Expr::Unary { loc, .. } | Expr::Update { loc, .. } | Expr::Binary { loc, .. } | Expr::Logical { loc, .. } | Expr::Assign { loc, .. } | Expr::Cond { loc, .. } | Expr::Call { loc, .. } | Expr::New { loc, .. } | Expr::Member { loc, .. } | Expr::Template { loc, .. } | Expr::RegExp { loc, .. } | Expr::Arrow(_, loc) | Expr::Function(_, loc) | Expr::Class(_, loc) | Expr::Yield { loc, .. } | Expr::Await(_, loc) | Expr::ImportCall(_, _, loc) => *loc,
+        Expr::Array { loc, .. } | Expr::Object { loc, .. } | Expr::Seq(_, loc) | Expr::Unary { loc, .. } | Expr::Update { loc, .. } | Expr::Binary { loc, .. } | Expr::Logical { loc, .. } | Expr::Assign { loc, .. } | Expr::Cond { loc, .. } | Expr::Call { loc, .. } | Expr::New { loc, .. } | Expr::Member { loc, .. } | Expr::Template { loc, .. } | Expr::RegExp { loc, .. } | Expr::Arrow(_, loc) | Expr::Function(_, loc) | Expr::Class(_, loc) | Expr::Yield { loc, .. } | Expr::Await(_, loc) | Expr::ImportCall(_, _, loc) | Expr::BrandCheck(_, _, loc) => *loc,
     }
 }
 

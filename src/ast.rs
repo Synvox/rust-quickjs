@@ -67,6 +67,8 @@ pub enum Expr {
     /// argument parses (import attributes) but the loader ignores it
     /// (documented simplification: no module-type assertions)
     ImportCall(Box<Expr>, Option<Box<Expr>>, Loc),
+    /// `#x in obj` brand check (spec BinaryExpression: PrivateIdentifier `in`)
+    BrandCheck(Atom, Box<Expr>, Loc),
 }
 
 #[derive(Clone, Debug)]

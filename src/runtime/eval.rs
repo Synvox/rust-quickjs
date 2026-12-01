@@ -828,6 +828,25 @@ pub fn eval_expr_link(cx: &mut Context, ec: &mut ExecCtx, e: &Expr) -> JsResult<
         }
         Expr::Class(c, _) => eval_class(cx, ec, c),
         Expr::Yield { .. } | Expr::Await(..) => Err(JsError::type_err("generators/async unsupported")),
+        Expr::BrandCheck(a, obj, loc) => {
+            // `#x in obj` (spec 13.10.1): non-object ⇒ TypeError, else the
+            // object's chain must own the private name
+            let ov = eval_expr(cx, ec, obj)?;
+            let oo = ov.as_object().ok_or_else(|| JsError::type_err("Cannot use brand check on a non-object"))?;
+            let hk = HeapKey::Atom(private_atom(cx, a));
+            Ok(JSValue::Bool(cx.heap.own_prop(oo, &hk).is_some() || {
+                let mut cur = cx.heap.proto_of(oo).flatten();
+                let mut found = false;
+                while let Some(po) = cur {
+                    if cx.heap.own_prop(po, &hk).is_some() {
+                        found = true;
+                        break;
+                    }
+                    cur = cx.heap.proto_of(po).flatten();
+                }
+                found
+            }))
+        }
         Expr::ImportCall(spec, _opts, _) => eval_import_call(cx, ec, spec),
     }
 }
