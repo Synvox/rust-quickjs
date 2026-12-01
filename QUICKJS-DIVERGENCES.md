@@ -25,26 +25,26 @@ alternatives** throws `SyntaxError: too many named groups`.
 
 **Do not relax to Node's behavior** without updating `bug1591.js`.
 
-## Date parsing: loose formats are UTC, not local
+## Date/timezone: local adjustments are zero (ours only)
 
-quickjs-ng parses **loose** (non-ISO) date components in UTC; V8 parses
-them in the host's local zone.
+quickjs-ng applies the **platform timezone** to local time, exactly like
+V8/Node. Our port has **no timezone database**: every local adjustment is
+zero, so all times are UTC.
 
-| input | ours / quickjs-ng | node (America/Los_Angeles) |
+| input | ours (no tz db) | quickjs-ng & node (platform zone) |
 |---|---|---|
-| `Date.parse("2000-1")` | `946684800000` (2000-01-01T00 UTC) | `946710000000` (local midnight, UTC−7) |
+| `Date.parse("2000-1")` | `946684800000` (2000-01-01T00 UTC) | `946710000000` (local midnight, UTC−7 host) |
 | `new Date("March 2023")` | `1677628800000` (UTC) | `1677654000000` (local) |
 
-- The ISO forms (`"2000-01-01"`, `"2023-11-14"`, …) are UTC in **both** —
-  they match Node exactly. The divergence is only loose
-  `YYYY-M` / `"Month YYYY"`-style strings (`js_parse_date` num[] tail in
-  `quickjs.c`, `string_parse_date`; no `is_local` adjustment is applied
-  when only bare year/month digits are present).
-- Our port inherits quickjs-ng's UTC choice **plus** its own documented
-  narrowing: there is **no timezone database** at all, so *every*
-  "local" time (`G_TZ` → 0, `getTimezoneOffset` stub) is UTC. On a UTC
-  host we agree with Node on the ISO path; on a shifted host we still say
-  UTC where quickjs-ng would consult the platform zone.
+- The ISO date-only forms (`"2000-01-01"`, `"2023-11-14"`, …) are UTC in
+  all three (spec) — they match Node exactly.
+- Loose formats (`YYYY-M`, `"Month YYYY"`, …): quickjs-ng marks them local
+  (`quickjs.c:58600` `*is_local = true`) and consults the platform zone
+  (`getTimezoneOffset` → `localtime`, `quickjs.c:49626`), like V8. **This
+  divergence is ours-only**: the port has **no timezone database** — every
+  local adjustment (`G_TZ`, `getTimezoneOffset`) is zero, so *every* time is
+  UTC. On a UTC host we agree with both engines; on a shifted host we say
+  UTC where quickjs-ng and Node apply the platform offset.
 
 **Consequence for tests**: never pin a loose-format parse to a shifted
 local timestamp; never pin `parse(toUTCString(d))` to the original

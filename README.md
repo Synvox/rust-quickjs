@@ -45,8 +45,8 @@ Validated continuously against the upstream `quickjs/tests/*.js` corpus
 - **Proxy `apply`/`construct` traps and revocable proxies** are not
   implemented (property traps + invariants are).
 - **quickjs-ng ↔ Node divergences**: where upstream quickjs-ng deviates
-  from standard Node/V8 (named-group scope cap, loose-date UTC parsing,
-  its own bug history) we follow quickjs-ng — catalogued in
+  from standard Node/V8 (named-group scope cap) we follow quickjs-ng;
+  our own narrowings (no timezone database ⇒ UTC) are catalogued in
   [`QUICKJS-DIVERGENCES.md`](QUICKJS-DIVERGENCES.md).
 - **Not implemented**: `WeakRef` / `FinalizationRegistry` /
   `Array.fromAsync` / `structuredClone`; `import.meta`; the `using` /
