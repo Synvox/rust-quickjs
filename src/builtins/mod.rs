@@ -188,6 +188,18 @@ pub fn def_getter(cx: &mut Context, obj: JSObject, name: &str, get: crate::conte
     cx.define_accessor(obj, k, g, s, PropFlags::ACCESSOR);
 }
 
+/// Accessor with `enumerable: false` — used for `Object.prototype.__proto__`
+/// (spec 20.1.3.5: non-enumerable, configurable) and other hidden accessors.
+pub fn def_getter_hidden(cx: &mut Context, obj: JSObject, name: &str, get: crate::context::NativeFn, set: Option<crate::context::NativeFn>) {
+    let g = cx.new_native_fn(&format!("get {name}"), 0, get, JSValue::Undefined);
+    let s = match set {
+        Some(f) => cx.new_native_fn(&format!("set {name}"), 1, f, JSValue::Undefined),
+        None => JSValue::Undefined,
+    };
+    let k = PropKey::Atom(cx.intern(name));
+    cx.define_accessor(obj, k, g, s, PropFlags { writable: false, enumerable: false, configurable: true });
+}
+
 /// Put a constructor on the global and register it.
 pub fn attach_ctor(cx: &mut Context, realm: &mut Realm, name: &'static str, ctor: JSValue) {
     if let JSValue::Object(o) = ctor {

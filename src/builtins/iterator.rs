@@ -184,12 +184,16 @@ mod tests {
 
     #[test]
     fn installs_no_globals() {
-        // `install` runs during `Context::new`; it must not touch the global.
+        // The `Iterator` namespace IS a global since ES2025 (V8 ships it in
+        // Node 22+; we install it in `install`), so this test asserts the
+        // *namespace helpers* exist on global — nothing else about the global
+        // may be touched by install: prototype plumbing is internal-only.
         let mut cx = cx();
         let g = cx.realm().global;
         let iter_ns = JSValue::from("Iterator");
-        assert!(cx.get(JSValue::Object(g), iter_ns.clone()).unwrap().is_undefined());
-        assert!(!cx.has(JSValue::Object(g), iter_ns).unwrap());
+        assert!(cx.has(JSValue::Object(g), iter_ns.clone()).unwrap(), "ES2025 Iterator global");
+        let ns = cx.get(JSValue::Object(g), iter_ns).unwrap();
+        assert!(cx.has(ns, JSValue::from("from")).unwrap());
         // ... while %IteratorPrototype%.next is in place (hidden, so `has`)
         let proto = cx.realm().iterator_proto;
         assert!(cx.has(JSValue::Object(proto), JSValue::from("next")).unwrap());

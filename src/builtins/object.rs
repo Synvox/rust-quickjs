@@ -6,7 +6,7 @@
 //! properties, no accessor kind change) and rejects adds on sealed/frozen
 //! receivers; application always goes through `Context::define`.
 
-use crate::builtins::{attach_ctor, def_getter, def_method};
+use crate::builtins::{attach_ctor, def_getter, def_getter_hidden, def_method};
 use crate::context::{shape_of, Context, Realm};
 use crate::error::{JsError, JsResult};
 use crate::object::*;
@@ -25,7 +25,8 @@ pub fn install(cx: &mut Context, realm: &mut Realm) {
     def_method(cx, proto, "propertyIsEnumerable", 1, property_is_enumerable);
     def_method(cx, proto, "toString", 0, to_string);
     def_method(cx, proto, "valueOf", 0, value_of);
-    def_getter(cx, proto, "__proto__", proto_getter, Some(proto_setter));
+    // spec 20.1.3.5: __proto__ is non-enumerable
+    def_getter_hidden(cx, proto, "__proto__", proto_getter, Some(proto_setter));
 
     def_method(cx, ctor_obj, "getPrototypeOf", 1, get_prototype_of);
     def_method(cx, ctor_obj, "setPrototypeOf", 2, set_prototype_of);

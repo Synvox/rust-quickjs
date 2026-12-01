@@ -529,7 +529,7 @@ fn match_regexp(cx: &mut Context, rx: JSObject, sa: &JSValue) -> JsResult<JSValu
 
 /// MatchAll iterator: hidden `$re`/`$s`/`$i` state; `next` yields exec
 /// results (empty match advances, done at end resets lastIndex).
-fn match_all_regexp(cx: &mut Context, rx: JSObject, sa: &JSValue) -> JsResult<JSValue> {
+pub(crate) fn match_all_regexp(cx: &mut Context, rx: JSObject, sa: &JSValue) -> JsResult<JSValue> {
     let (_re, _) = match regexp_needle(cx, rx)? {
         Some(x) => x,
         None => return Err(engine_down()),
@@ -1104,12 +1104,8 @@ fn m_replace_all(cx: &mut Context, this: JSValue, a: &[JSValue], _f: JSObject) -
     let search = a.first().cloned().unwrap_or(JSValue::Undefined);
     let rf = a.get(1).cloned().unwrap_or(JSValue::Undefined);
     if let Some(so_o) = search.as_object() {
-        let mr = cx.realm().wks.replace.clone();
-        if let Some(mo) = cx.get(search.clone(), mr)?.as_object() {
-            if cx.is_callable(mo) {
-                return cx.call(JSValue::Object(mo), search, &[JSValue::Str(sa.clone()), rf]);
-            }
-        }
+        // spec 22.1.3.18: IsRegExp(searchValue) → read flags → a missing
+        // "g" is a TypeError BEFORE @@replace is ever consulted
         let is_rx = matches!(cx.heap.get(so_o), Some(ObjectData::RegExp { .. }));
         if is_rx {
             let flags = match cx.heap.get(so_o) {
@@ -1120,6 +1116,14 @@ fn m_replace_all(cx: &mut Context, this: JSValue, a: &[JSValue], _f: JSObject) -
             if !fl.global {
                 return Err(JsError::type_err("String.prototype.replaceAll called with a non-global RegExp argument"));
             }
+        }
+        let mr = cx.realm().wks.replace.clone();
+        if let Some(mo) = cx.get(search.clone(), mr)?.as_object() {
+            if cx.is_callable(mo) {
+                return cx.call(JSValue::Object(mo), search, &[JSValue::Str(sa.clone()), rf]);
+            }
+        }
+        if is_rx {
             return replace_regexp(cx, so_o, &JSValue::Str(sa.clone()), rf, true);
         }
     }
@@ -1847,8 +1851,9 @@ mod tests {
         if let Ok(v) = cs(&mut cx, "a,b,c", "split", &[rxv.clone()]) {
             assert_eq!(arr(&mut cx, v), ["a", "b", "c"]);
         }
-        // search by regexp
-        if let Ok(v) = cs(&mut cx, "abc", "search", &[rxv.clone()]) {
+        // search by regexp — "," needle: first comma position. V8 gives
+        // 1 for "a,bc".search(/,/); -1 for a needle that is absent.
+        if let Ok(v) = cs(&mut cx, "a,bc", "search", &[rxv.clone()]) {
             assert_eq!(num(v), 1.0);
         }
         // global replace / replaceAll via /g (dash separator)

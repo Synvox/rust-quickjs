@@ -361,37 +361,17 @@ fn regexp_match_method(cx: &mut Context, this: JSValue, args: &[JSValue], f: JSO
     Ok(out)
 }
 
-/// @@matchAll: eager array of full match arrays (no iterator — documented
-/// simplification; the spec returns an iterator, this returns the same
-/// results drained). Requires /g per spec.
-fn regexp_match_all_method(cx: &mut Context, this: JSValue, args: &[JSValue], f: JSObject) -> JsResult<JSValue> {
+/// @@matchAll: live RegExpStringIterator (spec 22.2.6.8). Requires /g.
+fn regexp_match_all_method(cx: &mut Context, this: JSValue, args: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
     let flags_s = flags_of(cx, &this)?;
     let flags = LreFlags::parse(&flags_s);
     if !flags.global {
         return Err(JsError::type_err("RegExp[Symbol.matchAll] requires the global flag"));
     }
     let input = cx.to_string(args.first().cloned().unwrap_or(JSValue::Undefined))?;
-    let out = cx.new_array_of(Vec::new());
-    // reset lastIndex per spec entry semantics
-    if let Ok(o) = as_regexp(cx, &this) {
-        set_last_index(cx, o, 0);
-    }
-    loop {
-        let m = regexp_exec(cx, this.clone(), &[JSValue::Str(Rc::from(&*input))], f)?;
-        if m.is_null() {
-            break;
-        }
-        if let Some(ao) = out.as_object() {
-            let len = cx.array_len(ao);
-            let _ = cx.set_obj(ao, JSValue::number(len as f64), m.clone(), false);
-        }
-        if let Some(mo) = m.as_object() {
-            if last_index(cx, mo)? == 0 {
-                break; // safety against engine zero-length at end
-            }
-        }
-    }
-    Ok(out)
+    let o = as_regexp(cx, &this)?;
+    // spec: the iterator starts at regexp.lastIndex (after the entry check)
+    crate::builtins::string::match_all_regexp(cx, o, &JSValue::Str(input))
 }
 
 /// @@replace(str, replaceValue): engine-driven; replacement string honors
@@ -448,7 +428,13 @@ fn regexp_replace_method(cx: &mut Context, this: JSValue, args: &[JSValue], f: J
             break;
         }
         let matched = re.execute(&utf, at);
-        let Some(mi) = matched else { break };
+        let Some(mi) = matched else {
+            // RegExpBuiltinExec resets lastIndex on a failed match
+            if flags.global || flags.sticky {
+                set_last_index(cx, o, 0);
+            }
+            break;
+        };
         let (ms, me) = mi.caps[0].map(|c| (c.start, c.end)).unwrap_or((at, at));
         pos = if me == ms { ms + 1 } else { me };
         if flags.global || flags.sticky {

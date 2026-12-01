@@ -1777,7 +1777,8 @@ impl<'a> Parser<'a> {
         };
         let params = self.formals()?;
         let saved_strict = self.strict;
-        if prologue_strict_here(&self.t, self.p) {
+        // self.p sits ON the body's `{`; the directive prologue starts AFTER it
+        if prologue_strict_here(&self.t, self.p.saturating_add(1)) {
             self.strict = true;
         }
         let body = self.block_body()?;

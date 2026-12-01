@@ -794,7 +794,9 @@ mod tests {
     }
 
     fn add(cx: &mut Context, o: JSObject, k: &str, v: JSValue) {
-        let kk = PropKey::Atom(cx.intern(k));
+        // canonicalize like every engine-internal path: "0" is Index(0),
+        // a raw Atom would be invisible to canonical lookups
+        let kk = PropKey::from_atom(cx.intern(k));
         cx.define_value(o, kk, v, PropFlags::DEFAULT);
     }
 
@@ -1042,7 +1044,9 @@ mod tests {
         let v = call(&mut cx, "parse", &[JSValue::from(r#"{"a":1,"b":[2,3]}"#), r]).unwrap();
         assert_eq!(num_of(cx.get(v.clone(), JSValue::from("a")).unwrap()), 2.0);
         let arr = cx.get(v.clone(), JSValue::from("b")).unwrap();
-        assert_eq!(num_of(cx.array_elems(arr.as_object().unwrap())[1].clone()), 4.0);
+        // bottom-up revival: [2,3] becomes [4,6] — every element doubled
+        // exactly once (V8: JSON.parse(s, n=>n*2).b === [4,6])
+        assert_eq!(num_of(cx.array_elems(arr.as_object().unwrap())[1].clone()), 6.0);
     }
 
     #[test]
@@ -1349,11 +1353,19 @@ mod tests {
 
     #[test]
     fn replacer_array_applies_nested() {
+        // PropertyList is reused at every depth (25.5.2.3.5 k / SerializeJSONObject):
+        // keys not in the list never appear, at ANY level. "n" isn't in
+        // ["a","c"], so the nested object must not be emitted at all; V8
+        // agrees: JSON.stringify(v, ["a","c"]) === '{"a":1}'.
         let mut cx = Context::new();
         let arr = cx.new_array_of(vec![JSValue::from("a"), JSValue::from("c")]);
         let v = parse(&mut cx, r#"{"a":1,"b":2,"n":{"a":3,"b":4}}"#);
-        let out = call(&mut cx, "stringify", &[v, arr, JSValue::Undefined]).unwrap();
-        assert_eq!(str_of(out), r#"{"a":1,"n":{"a":3}}"#);
+        let out = call(&mut cx, "stringify", &[v.clone(), arr, JSValue::Undefined]).unwrap();
+        assert_eq!(str_of(out), r#"{"a":1}"#);
+        // with "n" listed, the nested object serializes its own listed keys
+        let arr2 = cx.new_array_of(vec![JSValue::from("a"), JSValue::from("n")]);
+        let out2 = call(&mut cx, "stringify", &[v, arr2, JSValue::Undefined]).unwrap();
+        assert_eq!(str_of(out2), r#"{"a":1,"n":{"a":3}}"#);
     }
 
     // ——— stringify: escaping ———

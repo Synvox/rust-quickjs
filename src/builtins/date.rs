@@ -136,10 +136,12 @@ pub fn install(cx: &mut Context, realm: &mut Realm) {
     }
 
     // Date.prototype@@toPrimitive: number/integer → number,
-    // string/default → string, anything else TypeError.
+    // string/default → string, anything else TypeError. Registered as a
+    // METHOD: an accessor would run the native at *lookup* time and hand
+    // back the formatted string instead of the callable.
     let tp = cx.new_native_fn("[Symbol.toPrimitive]", 1, date_to_primitive, JSValue::Undefined);
     let tpk = PropKey::symbol(cx.realm().wks.to_primitive.as_symbol().unwrap());
-    cx.define_accessor(proto, tpk, tp, JSValue::Undefined, PropFlags::ACCESSOR);
+    cx.define_value(proto, tpk, tp, PropFlags { writable: true, enumerable: false, configurable: true });
 
     crate::builtins::attach_ctor(cx, realm, "Date", ctor);
 }
@@ -447,8 +449,10 @@ fn set_date_native(cx: &mut Context, this: JSValue, args: &[JSValue], f: JSObjec
 
     // argument coercion is observable and runs even on an invalid receiver
     let mut ok = true;
-    let n = args.len().min(end - first);
-    let mut given = [0.0f64; 3];
+    // `given` covers every setter span (setUTCHours takes four: h,m,s,ms;
+    // the full y..ms span is seven) — a fixed slot count
+    let n = args.len().min(end - first).min(8);
+    let mut given = [0.0f64; 8];
     for i in 0..n {
         let a = cx.to_number(args[i].clone())?;
         if !a.is_finite() {
@@ -1403,8 +1407,9 @@ mod tests {
     #[test]
     fn ms_granularity() {
         let mut cx = mk();
-        assert_eq!(utc(&mut cx, &[1970.0, 0.0, 1.0]), 86400000.0);
-        assert_eq!(utc(&mut cx, &[1970.0, 0.0, 1.0, 0.0, 0.0, 1.0]), 86401000.0);
+        // Date.UTC(1970, 0, 1) IS the epoch (day is 1-based): 0, not one day
+        assert_eq!(utc(&mut cx, &[1970.0, 0.0, 1.0]), 0.0);
+        assert_eq!(utc(&mut cx, &[1970.0, 0.0, 1.0, 0.0, 0.0, 1.0]), 1000.0);
         assert_eq!(parsed(&mut cx, "1970-01-01T00:00:00.010Z"), 10.0);
     }
 
@@ -1479,11 +1484,15 @@ mod tests {
 
     #[test]
     fn setter_full_year_two_digit_maps_1900() {
+        // MakeFullYear's 0..99 window applies to the Date constructor,
+        // Date.UTC and setYear — NOT to setFullYear/setUTCFullYear, which
+        // take the year as-is (ECMA-262 MakeFullYear; quickjs-ng
+        // set_date_field does no windowing). 70 stays 70.
         let mut cx = mk();
         let t = utc(&mut cx, &[2023.0, 5.0, 15.0]);
         let d = ctor(&mut cx, &[JSValue::number(t)]).unwrap();
         call(&mut cx, d.clone(), "setFullYear", &[JSValue::number(70.0)]).unwrap();
-        assert_eq!(num_of(get(&mut cx, d, "getFullYear")), 1970.0);
+        assert_eq!(num_of(get(&mut cx, d, "getFullYear")), 70.0);
     }
 
     #[test]
@@ -1619,10 +1628,13 @@ mod tests {
 
     #[test]
     fn json_stringify_date_via_tojson() {
+        // JSON itself is NOT callable (TypeError in V8 too) — stringify is
+        // the method on the namespace.
         let mut cx = mk();
         let json = cx.get(cx.global_value(), JSValue::from("JSON")).unwrap();
+        let stringify = cx.get(json.clone(), JSValue::from("stringify")).unwrap();
         let d = iso(&mut cx, ISO);
-        let out = cx.call(json.clone(), json.clone(), &[d]).unwrap();
+        let out = cx.call(stringify, json.clone(), &[d]).unwrap();
         assert_eq!(str_of(out), "\"2023-11-14T22:13:20.456Z\"");
     }
 
@@ -1630,11 +1642,12 @@ mod tests {
     fn json_stringify_embedded_date() {
         let mut cx = mk();
         let json = cx.get(cx.global_value(), JSValue::from("JSON")).unwrap();
+        let stringify = cx.get(json.clone(), JSValue::from("stringify")).unwrap();
         let d = iso(&mut cx, ISO);
         let o = cx.new_plain().as_object().unwrap();
         let k = PropKey::Atom(cx.intern("at"));
         cx.define_value(o, k, d, PropFlags::DEFAULT);
-        let out = cx.call(json.clone(), json.clone(), &[JSValue::Object(o)]).unwrap();
+        let out = cx.call(stringify, json.clone(), &[JSValue::Object(o)]).unwrap();
         assert_eq!(str_of(out), r#"{"at":"2023-11-14T22:13:20.456Z"}"#);
     }
 
@@ -1689,9 +1702,14 @@ mod tests {
     #[test]
     fn parse_rejects_malformed_iso_and_range() {
         let mut cx = mk();
-        for s in ["", "13", "31", "999999", "2000-01-01T", "2000-01-01T00Z", "2000-1", "-271821", "+275761"] {
+        // "2000-1" is NOT malformed: a bare year followed by a number parses
+        // loose as year+month (quickjs-ng string_parse_date num[] tail;
+        // V8 agrees) → 2000-01-01. Keep it out of the NaN list; assert the
+        // acceptance separately.
+        for s in ["", "13", "31", "999999", "2000-01-01T", "2000-01-01T00Z", "-271821", "+275761"] {
             assert!(parsed(&mut cx, s).is_nan(), "{s} should be NaN");
         }
+        assert_eq!(parsed(&mut cx, "2000-1"), 946684800000.0); // 2000-01-01 UTC
     }
 
     #[test]
@@ -1756,7 +1774,9 @@ mod tests {
             let d = iso(&mut cx, iso_str);
             let t = time(&mut cx, d.clone());
             let s = str(&mut cx, d.clone(), "toUTCString");
-            assert_eq!(parsed(&mut cx, &s), t);
+            // toUTCString has SECOND precision (spec + V8): the ms are lost
+            // on the round trip, so compare against t floored to seconds.
+            assert_eq!(parsed(&mut cx, &s), (t / 1000.0).floor() * 1000.0);
             assert_eq!(str(&mut cx, d, "toISOString"), iso_str);
         }
     }
@@ -1792,10 +1812,14 @@ mod tests {
 
     #[test]
     fn object_tostring_tag_is_date() {
+        // `Object.toString` is Function.prototype.toString (inherited by the
+        // Object *function*) — calling it with a Date receiver is a TypeError
+        // in V8 too. The tag test wants Object.prototype.toString.call(d).
         let mut cx = mk();
         let d = ctor(&mut cx, &[JSValue::number(0.0)]).unwrap();
         let obj = cx.get(cx.global_value(), JSValue::from("Object")).unwrap();
-        let ts = cx.get(obj, JSValue::from("toString")).unwrap();
+        let proto = cx.get(obj, JSValue::from("prototype")).unwrap();
+        let ts = cx.get(proto, JSValue::from("toString")).unwrap();
         assert_eq!(cx.call(ts, d, &[]).unwrap().as_str(), Some("[object Date]"));
     }
 
