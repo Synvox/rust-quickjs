@@ -20,6 +20,7 @@ pub mod error;
 pub mod global;
 pub mod collections;
 pub mod json;
+pub mod math;
 pub mod regexp;
 pub mod date;
 pub mod promise;
@@ -150,6 +151,7 @@ pub fn create_realm(cx: &mut Context) -> Realm {
     symbol::install(cx, &mut realm);
     collections::install(cx, &mut realm);
     json::install(cx, &mut realm);
+    math::install(cx, &mut realm);
     regexp::install(cx, &mut realm);
     date::install(cx, &mut realm);
     promise::install(cx, &mut realm);
