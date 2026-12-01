@@ -333,6 +333,18 @@ impl<'a> Lexer<'a> {
         if self.ch() != Some(b'u') {
             return Err(self.err("invalid identifier escape"));
         }
+        let cp = self.ident_escape_inner()?;
+        // `#` (U+0023) is in neither IdentifierStart nor IdentifierPart, so
+        // the escaped-pound spellings `\#x` / `\u0023x` / `#\u0023x` are
+        // SyntaxError — the pound of a PrivateName may never be escaped
+        // (`#\u0078` stays legal: escaping the NAME is fine).
+        if cp == 0x23 {
+            return Err(self.err("invalid identifier escape"));
+        }
+        Ok(cp)
+    }
+
+    fn ident_escape_inner(&mut self) -> JsResult<u32> {
         self.bump();
         if self.ch() == Some(b'{') {
             self.bump();

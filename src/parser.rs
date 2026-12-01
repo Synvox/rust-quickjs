@@ -50,10 +50,27 @@ impl Drop for DepthGuard {
 
 /// Parse a whole script (sloppy unless a `"use strict"` prologue appears).
 pub fn parse_script(cx: &mut Context, src: &str) -> JsResult<Program> {
+    parse_script_seeded(cx, src, false, false)
+}
+
+/// Direct-eval parse: the code runs inside the CALLER's function frame, so
+/// `super.x` / `super()` resolve against the caller's [[HomeObject]] and
+/// derived-constructor context at runtime (spec 18.2.1.1; node-pinned
+/// `class C extends B { m(){ return eval("super.x"); } }`). The early-error
+/// stacks are pre-seeded with the caller's actual permission: `home` = the
+/// caller has a [[HomeObject]] (method / field initializer / static block),
+/// `ctor` = the caller is a derived constructor body.
+pub fn parse_script_eval(cx: &mut Context, src: &str, home: bool, ctor: bool) -> JsResult<Program> {
+    parse_script_seeded(cx, src, home, ctor)
+}
+
+fn parse_script_seeded(cx: &mut Context, src: &str, home: bool, ctor: bool) -> JsResult<Program> {
     let toks = tokenize(src)?;
     let cx_strict = cx.strict;
     let mut p = Parser::new(cx, toks);
     p.strict = cx_strict || p.prologue_strict_here();
+    p.home.push(home);
+    p.ctor.push(ctor);
     let mut stmts: Vec<Stmt> = Vec::new();
     let mut imports: Vec<ImportDecl> = Vec::new();
     let mut exports: Vec<ExportDecl> = Vec::new();
@@ -97,6 +114,33 @@ struct Parser<'a> {
     /// `in` is not a relational operator inside a for-head initializer
     no_in: bool,
     has_with: bool,
+    /// Private-name lexical chain (spec 15.7.1 PrivateEnvironment): one frame
+    /// per enclosing class. `bounds` are the class's PrivateBoundIdentifiers
+    /// (complete only once every element is parsed — declaration order is
+    /// irrelevant, `[this.#f](){} #f;` is legal). Each `#x` *reference* seen
+    /// while the frame is innermost is recorded in `refs` and resolved at
+    /// class close; unresolved refs bubble to the enclosing class, unresolved
+    /// at the outermost frame is an early SyntaxError. The frame is pushed
+    /// AFTER `extends` so the class's own privates are invisible in its
+    /// heritage (`extends class { x = this.#foo; } { #foo; }` ⇒ SyntaxError)
+    /// while an enclosing class's privates stay visible (`extends (this.#o)`).
+    priv_scopes: Vec<PrivFrame>,
+    /// `super` legality (spec 12.3.7 + 15.7.1). `home`: enclosing function
+    /// scope provides a [[HomeObject]] → `super.x` legal. Methods, static
+    /// blocks, object literal methods and field initializers set it true;
+    /// plain functions and computed property keys set it false; arrows
+    /// inherit. `ctor`: innermost function scope is the body of a DERIVED
+    /// `constructor` → `super()` legal. Arrows inherit; everything else false.
+    home: Vec<bool>,
+    ctor: Vec<bool>,
+    /// current class body has `extends`; read by `class_element` to decide
+    /// whether a constructor body may contain `super()`
+    cur_derived: bool,
+}
+
+struct PrivFrame {
+    bounds: Vec<Atom>,
+    refs: Vec<(Atom, Loc)>,
 }
 
 impl<'a> Parser<'a> {
@@ -104,7 +148,7 @@ impl<'a> Parser<'a> {
         if t.is_empty() {
             t.push(Token { kind: TokenKind::EOF, loc: Loc::UNKNOWN, lf: false, escaped: false, start: 0, end: 0 });
         }
-        Parser { cx, t, p: 0, strict: false, depth: Rc::new(std::cell::Cell::new(0)), no_in: false, has_with: false }
+        Parser { cx, t, p: 0, strict: false, depth: Rc::new(std::cell::Cell::new(0)), no_in: false, has_with: false, priv_scopes: Vec::new(), home: Vec::new(), ctor: Vec::new(), cur_derived: false }
     }
 
     // ——— token primitives ———
@@ -1449,34 +1493,57 @@ impl<'a> Parser<'a> {
             let tk = self.cur().clone();
             match tk.kind {
                 TokenKind::Dot => {
+                    let obj_is_super = matches!(e, Expr::Super(_));
                     self.p += 1;
                     if let TokenKind::PrivateName(n) = self.cur().kind.clone() {
+                        // `super.#x`: a super property reference may not use a
+                        // private name (spec MemberExpression:superPropertyName)
+                        if obj_is_super {
+                            return Err(self.syn_at("no private identifier allowed after 'super'", tk.loc));
+                        }
                         let a = self.intern(&n);
                         self.p += 1;
+                        self.use_private(a.clone(), tk.loc)?;
                         e = Expr::Member { obj: Box::new(e), prop: MemberProp::Private(a), computed: false, optional: false, loc: tk.loc };
                         continue;
+                    }
+                    if obj_is_super {
+                        self.require_super_member(tk.loc)?;
                     }
                     let (a, _) = self.prop_name()?;
                     e = Expr::Member { obj: Box::new(e), prop: MemberProp::Ident(a), computed: false, optional: false, loc: tk.loc };
                 }
                 TokenKind::LBracket => {
+                    let obj_is_super = matches!(e, Expr::Super(_));
                     self.p += 1;
                     let saved = std::mem::replace(&mut self.no_in, false);
                     let prop = self.expression()?;
                     self.no_in = saved;
                     self.expect(TokenKind::RBracket)?;
+                    if obj_is_super {
+                        self.require_super_member(tk.loc)?;
+                    }
                     e = Expr::Member { obj: Box::new(e), prop: MemberProp::Expr(Box::new(prop)), computed: true, optional: false, loc: tk.loc };
                 }
                 TokenKind::PrivateName(n) => {
                     self.p += 1;
                     let a = self.intern(&n);
+                    self.use_private(a.clone(), tk.loc)?;
                     e = Expr::Member { obj: Box::new(e), prop: MemberProp::Private(a), computed: false, optional: false, loc: tk.loc };
                 }
                 TokenKind::LParen => {
+                    if matches!(e, Expr::Super(_)) {
+                        self.require_super_call(tk.loc)?;
+                    }
                     let args = self.call_args()?;
                     e = Expr::Call { callee: Box::new(e), args, optional: false, loc: tk.loc };
                 }
                 TokenKind::OptionalChain => {
+                    // `super?.x` / `super?.()` are SyntaxErrors (spec
+                    // OptionalChainingPunctuation disallows a super base)
+                    if matches!(e, Expr::Super(_)) {
+                        return Err(self.syn_at("optional chaining is not allowed after 'super'", tk.loc));
+                    }
                     self.p += 1;
                     match self.cur().kind {
                         TokenKind::LParen => {
@@ -1723,6 +1790,11 @@ impl<'a> Parser<'a> {
                 is_async = true;
             }
             let key = self.prop_key()?;
+            // private names exist only in class bodies (spec PropertyName
+            // allows PrivateIdentifier only in ClassElementList)
+            if let PropKey::Private(a) = &key {
+                return Err(self.syn_at(&format!("private identifiers are not allowed in object literals: #{}", a.as_str()), tk.loc));
+            }
             if self.at(TokenKind::LParen) {
                 if is_gen && getset.is_some() {
                     return Err(self.syn_at("accessor cannot be a generator", tk.loc));
@@ -1876,7 +1948,14 @@ impl<'a> Parser<'a> {
         if prologue_strict_here(&self.t, self.p.saturating_add(1)) {
             self.strict = true;
         }
+        // a plain function closes `super`: no [[HomeObject]] (spec 12.3.7),
+        // `super.x` and `super()` are both illegal at and below this point
+        // (arrows are the only lexical scope that re-exposes it)
+        self.home.push(false);
+        self.ctor.push(false);
         let body = self.block_body()?;
+        self.home.pop();
+        self.ctor.pop();
         let strict = self.strict;
         self.strict = saved_strict;
         if strict {
@@ -1895,8 +1974,13 @@ impl<'a> Parser<'a> {
     fn method_body(&mut self, is_async: bool, is_gen: bool, start_off: u32) -> JsResult<FunctionDef> {
         let _d = self.enter()?;
         let loc = self.loc();
+        // a method body provides a [[HomeObject]]: `super.x` is legal inside
+        // it (spec 12.8.5); `super()` is gated separately by `ctor`, which
+        // the class-element caller pushes around this call
+        self.home.push(true);
         let params = self.formals()?;
         let body = self.block_body()?;
+        self.home.pop();
         let strict = self.strict || prologue_strict(&body);
         check_param_dupes(&params, false, is_gen, strict, loc)?;
         let scope = scope_of(&params, &body.stmts, strict, false);
@@ -1952,23 +2036,50 @@ impl<'a> Parser<'a> {
             }
             _ => None,
         };
+        // ClassHeritage is evaluated BEFORE this class exists, so the frame
+        // carrying its private names is pushed only afterwards: a private
+        // reference inside the heritage belongs to the ENCLOSING class
+        // (`extends (this.#o)` resolves there, `extends class { x =
+        // this.#foo; } { #foo; }` is a SyntaxError). `super` in a heritage
+        // also belongs to the enclosing scope, so `extends (super.x)` stays
+        // legal inside a method.
         let super_class = if self.eat_kw(Keyword::Extends) { Some(self.lhs_no_class_body()?) } else { None };
+        let has_super_class = super_class.is_some();
         self.expect(TokenKind::LBrace)?;
         // class bodies are ALWAYS strict code (spec 15.7.1): early errors
         // like `delete x` / octal literals / `\0` fire inside them regardless
         // of the surrounding script mode
         let saved_strict_class = self.strict;
         self.strict = true;
+        // private-name chain: frame pushed here, closed after `}`
+        self.priv_scopes.push(PrivFrame { bounds: Vec::new(), refs: Vec::new() });
+        let saved_cur_derived = std::mem::replace(&mut self.cur_derived, has_super_class);
         let mut elements: Vec<ClassElement> = Vec::new();
         while !self.at(TokenKind::RBrace) && !self.at_eof() {
             if self.eat(TokenKind::Semi) {
                 continue;
             }
-            elements.push(self.class_element()?);
+            let el = self.class_element()?;
+            if let PropKey::Private(a) = &el.key {
+                self.priv_scopes.last_mut().unwrap().bounds.push(a.clone());
+            }
+            elements.push(el);
         }
+        self.cur_derived = saved_cur_derived;
         self.strict = saved_strict_class;
         self.expect(TokenKind::RBrace)?;
         self.check_class_body(&elements, loc)?;
+        // resolve every private reference recorded while this frame was
+        // innermost: own bounds (order-independent) first, then bubble
+        let frame = self.priv_scopes.pop().unwrap();
+        for (a, l) in frame.refs {
+            if !frame.bounds.iter().any(|b| b == &a) {
+                match self.priv_scopes.last_mut() {
+                    Some(p) => p.refs.push((a, l)),
+                    None => return Err(self.syn_at(&format!("invalid private name #{}", a.as_str()), l)),
+                }
+            }
+        }
         let mut mdefs: Vec<Stmt> = Vec::new();
         for el in &elements {
             if let ClassElementKind::Method(f) | ClassElementKind::Getter(f) | ClassElementKind::Setter(f) = &el.kind {
@@ -1977,6 +2088,41 @@ impl<'a> Parser<'a> {
         }
         let scope = scope_of(&[], &mdefs, self.strict, false);
         Ok(ClassDecl { name, super_class, elements, scope, loc, span: (start_off, self.end_of_prev()) })
+    }
+
+    /// Record a `#name` reference (spec PrivateIdentifier early errors).
+    /// Inside a class body the reference is recorded on the innermost open
+    /// class frame and resolved when that frame closes (bounds only become
+    /// complete once every element has parsed, so declaration order never
+    /// matters: `class C { [this.#f](){} #f; }` is legal). Anywhere else a
+    /// private name is an immediate SyntaxError.
+    fn use_private(&mut self, a: Atom, loc: Loc) -> JsResult<()> {
+        match self.priv_scopes.last_mut() {
+            Some(f) => {
+                f.refs.push((a, loc));
+                Ok(())
+            }
+            None => Err(self.syn_at(&format!("invalid private name #{}", a.as_str()), loc)),
+        }
+    }
+
+    /// `super.x` / `super[x]`: legal only with an enclosing [[HomeObject]]
+    /// (method body, static block, object-literal method, field initializer);
+    /// plain functions close the chain, arrows inherit (spec 12.8.5).
+    fn require_super_member(&self, loc: Loc) -> JsResult<()> {
+        match self.home.last() {
+            Some(true) => Ok(()),
+            _ => Err(self.syn_at("'super' is only valid in a method or field initializer", loc)),
+        }
+    }
+
+    /// `super(...)`: legal only in the body of a DERIVED class constructor
+    /// (arrows inherit that answer, everything else closes it, spec 12.3.7).
+    fn require_super_call(&self, loc: Loc) -> JsResult<()> {
+        match self.ctor.last() {
+            Some(true) => Ok(()),
+            _ => Err(self.syn_at("'super(...)' is only valid in a derived constructor", loc)),
+        }
     }
 
     /// Class-body early errors (spec 15.7.1 + 15.7.7):
@@ -2224,7 +2370,14 @@ impl<'a> Parser<'a> {
         if self.at_kw_lit(Keyword::Static) {
             if self.ahead(1).kind == TokenKind::LBrace {
                 self.p += 1;
-                let block = self.block_body()?;
+                // `static { }` has a [[HomeObject]] (the class itself):
+                // `super.x` legal, `super()` never (spec 15.7.1 + 12.3.7)
+                self.home.push(true);
+                self.ctor.push(false);
+                let block = self.block_body();
+                self.home.pop();
+                self.ctor.pop();
+                let block = block?;
                 return Ok(ClassElement { key: PropKey::Ident(self.intern("static")), kind: ClassElementKind::StaticInit(block), is_static: true });
             }
             is_static = true;
@@ -2251,7 +2404,15 @@ impl<'a> Parser<'a> {
         }
         let key = self.prop_key()?;
         if self.at(TokenKind::LParen) {
-            let mut f = self.method_body(is_async, is_gen, head_start)?;
+            // `super()` is legal only inside a DERIVED class's constructor
+            // body — pushed before the parameters so a constructor's own
+            // default-value `super()`/`super.x` (arrows included) is in scope
+            let is_ctor = !is_static && matches!(&key, PropKey::Ident(a) if a.as_str() == "constructor")
+                || matches!(&key, PropKey::Str(s) if s.as_ref() == "constructor");
+            self.ctor.push(is_ctor && self.cur_derived);
+            let mut f = self.method_body(is_async, is_gen, head_start);
+            self.ctor.pop();
+            let mut f = f?;
             if let Some(is_get) = getset {
                 if is_get && !f.params.is_empty() {
                     return Err(self.syn_at("getter cannot have parameters", loc));
@@ -2277,7 +2438,17 @@ impl<'a> Parser<'a> {
         if is_async {
             return Err(self.syn_at("invalid class field", loc));
         }
+        let is_ctor_field = (!is_static && matches!(&key, PropKey::Ident(a) if a.as_str() == "constructor"))
+            || matches!(&key, PropKey::Str(s) if s.as_ref() == "constructor");
+        // A field initializer is an anonymous method body with the class as
+        // [[HomeObject]] (spec FieldDefinition): `super.x` reads the base
+        // class (node-pinned), `super()` is permitted only in a DERIVED
+        // constructor's fields, plain functions below it close both.
+        self.home.push(true);
+        self.ctor.push(is_ctor_field && self.cur_derived);
         let init = if self.eat(TokenKind::Assign) { Some(self.assign()?) } else { None };
+        self.home.pop();
+        self.ctor.pop();
         if let Some(e) = &init {
             // Early errors for FieldDefinition (spec 15.7.7 + 10.2.1.3):
             // field initializers are anonymous functions that may not contain

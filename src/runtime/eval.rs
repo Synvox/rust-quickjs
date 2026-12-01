@@ -1538,7 +1538,15 @@ fn direct_eval(cx: &mut Context, ec: &mut ExecCtx, src: &str) -> JsResult<JSValu
 }
 
 fn direct_eval_inner(cx: &mut Context, ec: &mut ExecCtx, src: &str) -> JsResult<JSValue> {
-    let program = crate::parser::parse_script(cx, src)?;
+    // direct eval inherits the caller's function context: `super.x` is legal
+    // when the caller has a [[HomeObject]], `super()` when the caller is a
+    // derived constructor (its env binds the `super` const)
+    let home = ec.cur_func.and_then(|f| match cx.heap.get(f) {
+        Some(ObjectData::Function { func, .. }) => func.home,
+        _ => None,
+    }).is_some();
+    let ctor = ec.env.has(cx, &Atom::from("super"));
+    let program = crate::parser::parse_script_eval(cx, src, home, ctor)?;
     let strict = program.strict || ec.in_strict;
     // sloppy: child of caller, non-var-scope so `var` finds the caller scope;
     // strict: isolated fresh var scope
