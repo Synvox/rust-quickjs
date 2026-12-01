@@ -61,6 +61,45 @@ struct Ch {
 struct JP<'a> {
     s: &'a [Ch],
     pos: usize,
+    /// byte length of the full JSON text (span ends at EOF need it)
+    text_len: usize,
+}
+
+/// Parse record (quickjs-ng `JSONParseRecord`): the source position spans of
+/// every parsed primitive, mirrored on the value tree, so the reviver's
+/// `context.source` can serve the exact source text of a value (reviver
+/// specification: the third argument carries `source` for primitives).
+pub enum JRec {
+    /// a primitive: byte span [start, start+len) into the JSON text
+    Prim { val: JSValue, start: usize, len: usize },
+    /// an object: members in source order (duplicate keys keep both entries)
+    Node { val: JSValue, children: Vec<(String, JRec)> },
+    /// an array: elements positionally
+    List { val: JSValue, children: Vec<JRec> },
+}
+
+/// The empty record (no source info): subs of replaced values.
+const NO_REC: JRec = JRec::Prim { val: JSValue::Undefined, start: 0, len: 0 };
+
+impl JRec {
+    fn val(&self) -> &JSValue {
+        match self {
+            JRec::Prim { val, .. } | JRec::Node { val, .. } | JRec::List { val, .. } => val,
+        }
+    }
+
+    /// The record of `key`'s value in this holder record: found by key,
+    /// kept only while the slot still holds the parsed value (quickjs's
+    /// identity check — a reviver that replaced the value voids the source
+    /// info of everything it replaced).
+    fn child<'r>(&'r self, key: &str, val: &JSValue) -> Option<&'r JRec> {
+        let r = match self {
+            JRec::Node { children, .. } => children.iter().rev().find(|(k, _)| k == key).map(|(_, r)| r),
+            JRec::List { children, .. } => key.parse::<usize>().ok().and_then(|i| children.get(i)),
+            JRec::Prim { .. } => None,
+        };
+        r.filter(|r| val.same_value(r.val()))
+    }
 }
 
 impl<'a> JP<'a> {
@@ -108,25 +147,52 @@ impl<'a> JP<'a> {
     }
 
     fn parse_value(&mut self, cx: &mut Context) -> JsResult<JSValue> {
+        let (_, v) = self.parse_value_rec(cx)?;
+        Ok(v)
+    }
+
+    /// The reviving parse: the value plus its parse record. Every primitive
+    /// records its byte span; containers mirror the value tree.
+    fn parse_value_rec(&mut self, cx: &mut Context) -> JsResult<(JRec, JSValue)> {
         self.skip_ws();
+        let start = self.byte_at(self.pos);
         match self.peek() {
             None => Err(self.err_here("Unexpected end of JSON input")),
-            Some('{') => self.parse_object(cx),
-            Some('[') => self.parse_array(cx),
-            Some('"') => Ok(JSValue::Str(self.parse_string()?)),
+            Some('{') => {
+                let (children, v) = self.parse_object(cx)?;
+                let len = self.byte_at(self.pos).saturating_sub(start);
+                Ok((JRec::Node { val: v.clone(), children }, v))
+            }
+            Some('[') => {
+                let (children, v) = self.parse_array(cx)?;
+                let len = self.byte_at(self.pos).saturating_sub(start);
+                Ok((JRec::List { val: v.clone(), children }, v))
+            }
+            Some('"') => {
+                let v = JSValue::Str(self.parse_string()?);
+                let len = self.byte_at(self.pos).saturating_sub(start);
+                Ok((JRec::Prim { val: v.clone(), start, len }, v))
+            }
             Some('t') => {
                 self.expect_word("true")?;
-                Ok(JSValue::TRUE)
+                let len = self.byte_at(self.pos).saturating_sub(start);
+                Ok((JRec::Prim { val: JSValue::TRUE, start, len }, JSValue::TRUE))
             }
             Some('f') => {
                 self.expect_word("false")?;
-                Ok(JSValue::FALSE)
+                let len = self.byte_at(self.pos).saturating_sub(start);
+                Ok((JRec::Prim { val: JSValue::FALSE, start, len }, JSValue::FALSE))
             }
             Some('n') => {
                 self.expect_word("null")?;
-                Ok(JSValue::NULL)
+                let len = self.byte_at(self.pos).saturating_sub(start);
+                Ok((JRec::Prim { val: JSValue::NULL, start, len }, JSValue::NULL))
             }
-            Some(c) if c == '-' || c.is_ascii_digit() => Ok(JSValue::Number(self.parse_number()?)),
+            Some(c) if c == '-' || c.is_ascii_digit() => {
+                let v = JSValue::Number(self.parse_number()?);
+                let len = self.byte_at(self.pos).saturating_sub(start);
+                Ok((JRec::Prim { val: v.clone(), start, len }, v))
+            }
             Some(c) => Err(self.err_here(&format!("Unexpected token '{}'", token_text(c)))),
         }
     }
@@ -142,13 +208,14 @@ impl<'a> JP<'a> {
         Ok(())
     }
 
-    fn parse_object(&mut self, cx: &mut Context) -> JsResult<JSValue> {
+    fn parse_object(&mut self, cx: &mut Context) -> JsResult<(Vec<(String, JRec)>, JSValue)> {
         self.pos += 1; // '{'
         let o = cx.new_plain().as_object().unwrap();
+        let mut children: Vec<(String, JRec)> = Vec::new();
         self.skip_ws();
         if self.peek() == Some('}') {
             self.pos += 1;
-            return Ok(JSValue::Object(o));
+            return Ok((children, JSValue::Object(o)));
         }
         loop {
             self.skip_ws();
@@ -164,9 +231,12 @@ impl<'a> JP<'a> {
                 return Err(self.err_here("Expected ':' after property name"));
             }
             self.pos += 1;
-            let v = self.parse_value(cx)?;
+            let (rec, v) = self.parse_value_rec(cx)?;
             // duplicate key: same slot, so the last value wins at the first
-            // insertion position (PropMap::set overwrites in place).
+            // insertion position (PropMap::set overwrites in place); the
+            // record keeps every entry, the last match lookup mirrors the
+            // slot's final value.
+            children.push((key.to_string(), rec));
             let k = PropKey::from_atom(cx.intern_rc(key));
             cx.define_value(o, k, v, PropFlags::DEFAULT);
             self.skip_ws();
@@ -174,7 +244,7 @@ impl<'a> JP<'a> {
                 Some(',') => self.pos += 1,
                 Some('}') => {
                     self.pos += 1;
-                    return Ok(JSValue::Object(o));
+                    return Ok((children, JSValue::Object(o)));
                 }
                 None => return Err(self.err_here("Unexpected end of JSON input")),
                 Some(_) => return Err(self.err_here("Expected ',' or '}' after property value")),
@@ -182,22 +252,25 @@ impl<'a> JP<'a> {
         }
     }
 
-    fn parse_array(&mut self, cx: &mut Context) -> JsResult<JSValue> {
+    fn parse_array(&mut self, cx: &mut Context) -> JsResult<(Vec<JRec>, JSValue)> {
         self.pos += 1; // '['
         let mut elems: Vec<JSValue> = Vec::new();
+        let mut children: Vec<JRec> = Vec::new();
         self.skip_ws();
         if self.peek() == Some(']') {
             self.pos += 1;
-            return Ok(cx.new_array_of(elems));
+            return Ok((children, cx.new_array_of(elems)));
         }
         loop {
-            elems.push(self.parse_value(cx)?);
+            let (rec, v) = self.parse_value_rec(cx)?;
+            elems.push(v);
+            children.push(rec);
             self.skip_ws();
             match self.peek() {
                 Some(',') => self.pos += 1,
                 Some(']') => {
                     self.pos += 1;
-                    return Ok(cx.new_array_of(elems));
+                    return Ok((children, cx.new_array_of(elems)));
                 }
                 None => return Err(self.err_here("Unexpected end of JSON input")),
                 Some(_) => return Err(self.err_here("Expected ',' or ']' after array element")),
@@ -355,8 +428,8 @@ fn json_parse(cx: &mut Context, _this: JSValue, args: &[JSValue], _f: JSObject) 
     for (off, c) in text.char_indices() {
         chars.push(Ch { c, off });
     }
-    let mut p = JP { s: &chars, pos: 0 };
-    let val = p.parse_value(cx)?;
+    let mut p = JP { s: &chars, pos: 0, text_len: text.len() };
+    let (rec, val) = p.parse_value_rec(cx)?;
     p.skip_ws();
     if p.pos != p.s.len() {
         let c = p.s[p.pos].c;
@@ -367,23 +440,33 @@ fn json_parse(cx: &mut Context, _this: JSValue, args: &[JSValue], _f: JSObject) 
         if cx.is_callable(rvo) {
             let wrapper = cx.new_plain();
             let k = PropKey::Atom(cx.intern(""));
-            cx.define_value(wrapper.as_object().unwrap(), k, val, PropFlags::DEFAULT);
-            return internalize(cx, JSValue::Object(rvo), wrapper, "");
+            cx.define_value(wrapper.as_object().unwrap(), k, val.clone(), PropFlags::DEFAULT);
+            let text_v = JSValue::Str(text);
+            // quickjs's root layout: the holder record maps "" -> the root
+            // record; internalize narrows by key at every level
+            let holder_rec = JRec::Node { val: val.clone(), children: vec![(String::new(), rec)] };
+            return internalize(cx, JSValue::Object(rvo), wrapper, "", Some(&holder_rec), &text_v);
         }
     }
     Ok(val)
 }
 
-/// InternalizeJSONProperty: children first, then `reviver(key, value)`.
-/// `undefined` removes the property; dense arrays get an undefined hole
-/// instead (the spine's array payload cannot punch a real hole).
-fn internalize(cx: &mut Context, reviver: JSValue, holder: JSValue, key: &str) -> JsResult<JSValue> {
+/// InternalizeJSONProperty: children first, then `reviver(key, value,
+/// context)`. `undefined` removes the property; dense arrays get an undefined
+/// hole instead (the spine's array payload cannot punch a real hole).
+/// `holder_rec` is the record of the HOLDER's own value (quickjs
+/// `pr`); the first act is narrowing it by `key` to this property's record,
+/// kept only while the slot still holds the parsed value. The `context`
+/// object carries `source` for primitives (the parsed source text).
+fn internalize(cx: &mut Context, reviver: JSValue, holder: JSValue, key: &str, holder_rec: Option<&JRec>, text_v: &JSValue) -> JsResult<JSValue> {
     let v = cx.get(holder.clone(), JSValue::from(key))?;
+    // narrow the holder's record by `key` (identity check inside)
+    let rec = holder_rec.and_then(|r| r.child(key, &v));
     if let Some(o) = v.as_object() {
         if matches!(cx.heap.get(o), Some(ObjectData::Array { .. })) {
             let len = cx.array_len(o);
             for i in 0..len {
-                internalize(cx, reviver.clone(), v.clone(), &i.to_string())?;
+                internalize(cx, reviver.clone(), v.clone(), &i.to_string(), rec, text_v)?;
             }
         } else {
             let keys: Vec<Rc<str>> = cx
@@ -395,11 +478,25 @@ fn internalize(cx: &mut Context, reviver: JSValue, holder: JSValue, key: &str) -
                 })
                 .collect();
             for ks in keys {
-                internalize(cx, reviver.clone(), v.clone(), &ks)?;
+                internalize(cx, reviver.clone(), v.clone(), &ks, rec, text_v)?;
             }
         }
     }
-    let nv = cx.call(reviver.clone(), holder.clone(), &[JSValue::from(key), v.clone()])?;
+    // context.source: only primitives whose slot still holds the parsed value
+    let ctx_o = cx.new_plain();
+    if let Some(JRec::Prim { start, len, .. }) = rec {
+        let b = match text_v {
+            JSValue::Str(s) => s.as_bytes(),
+            _ => &[],
+        };
+        let s = (*start).min(b.len());
+        let e = (*start + *len).min(b.len());
+        let src = String::from_utf8_lossy(&b[s..e]).to_string();
+        let co = ctx_o.as_object().unwrap();
+        let sk = PropKey::Atom(cx.intern("source"));
+        cx.define_value(co, sk, JSValue::from(Rc::<str>::from(src)), PropFlags::DEFAULT);
+    }
+    let nv = cx.call(reviver.clone(), holder.clone(), &[JSValue::from(key), v.clone(), ctx_o])?;
     if nv.is_undefined() {
         if let Some(o) = holder.as_object() {
             if matches!(cx.heap.get(o), Some(ObjectData::Array { .. })) {
