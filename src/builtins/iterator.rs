@@ -724,14 +724,93 @@ fn m_to_array(cx: &mut Context, this: JSValue, _args: &[JSValue], _f: JSObject) 
     Ok(cx.new_array_of(out))
 }
 
+/// `Iterator.from(iterable)` (spec/quickjs `js_iterator_from`). Observable
+/// order matters (bug1693): `@@iterator` is fetched and called, then
+/// `"next"` is fetched EAGERLY from the resulting iterator (a throwing or
+/// counting `next` getter is observable even on the passthrough path), then
+/// `instanceof %Iterator%` decides: iterate record in → returned unchanged;
+/// otherwise a fresh wrap object caching the iterator AND the fetched
+/// `next`, so stepping never re-consults the getter (bug1693 tallies
+/// `nextGets === 1`).
 fn it_from(cx: &mut Context, _this: JSValue, args: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
     let src = args.first().cloned().unwrap_or(JSValue::Undefined);
-    let inner = from_iterable(cx, src)?;
-    let mapper = args.get(1).cloned().unwrap_or(JSValue::Undefined);
-    if !mapper.is_undefined() && cx.typeof_value(mapper.clone()) != "function" {
-        return Err(JsError::type_err("mapFn is not a function"));
+    if !matches!(src, JSValue::Object(_) | JSValue::Str(_)) {
+        return Err(JsError::type_err("Iterator.from called on non-object"));
     }
-    Ok(wrap_iter(cx, JSValue::Object(inner), "map", mapper))
+    let m = cx.get(src.clone(), cx.realm().wks.iterator.clone())?;
+    let iter = if m.is_nullish() {
+        src.clone()
+    } else {
+        let it = cx.call(m, src.clone(), &[])?;
+        if !matches!(it, JSValue::Object(_)) {
+            return Err(JsError::type_err("Result of the Symbol.iterator method is not an object"));
+        }
+        it
+    };
+    let io = match iter.as_object() {
+        Some(o) => o,
+        None => return Err(JsError::type_err("value is not an object")),
+    };
+    let next = cx.get(iter.clone(), JSValue::from("next"))?;
+    if ordinary_is_iterator(cx, io) {
+        return Ok(iter);
+    }
+    Ok(wrap_obj(cx, iter, next))
+}
+
+/// quickjs `JS_OrdinaryIsInstanceOf(iter, %Iterator%)`: plain prototype-chain
+/// walk to `%IteratorPrototype%` (no `Symbol.hasInstance` indirection).
+fn ordinary_is_iterator(cx: &Context, o: JSObject) -> bool {
+    let target = cx.realm().iterator_proto;
+    let mut cur = cx.heap.proto_of(o).flatten();
+    while let Some(c) = cur {
+        if c == target {
+            return true;
+        }
+        cur = cx.heap.proto_of(c).flatten();
+    }
+    false
+}
+
+/// quickjs `JS_CLASS_ITERATOR_WRAP`: ordinary object on `%IteratorPrototype%`
+/// holding the wrapped iterator and its cached `next`; `next()` calls the
+/// cached method (the `next` getter already ran exactly once, at wrap time).
+fn wrap_obj(cx: &mut Context, iter: JSValue, next: JSValue) -> JSValue {
+    let w = cx.heap.alloc(ObjectData::Ordinary {
+        shape: Shape::new(ObjKind::Ordinary, Atom::from("Iterator Wrap")),
+        proto: Some(cx.realm().iterator_proto),
+        props: PropMap::new(),
+    });
+    hprop(cx, w, "$witer", iter);
+    hprop(cx, w, "$wnext", next);
+    let nf = cx.new_native_fn("next", 0, wrap_next, JSValue::Undefined);
+    cx.define_value(w, hkey("next"), nf, PropFlags::HIDDEN);
+    let rf = cx.new_native_fn("return", 0, wrap_return, JSValue::Undefined);
+    cx.define_value(w, hkey("return"), rf, PropFlags::HIDDEN);
+    JSValue::Object(w)
+}
+
+fn wrap_next(cx: &mut Context, this: JSValue, args: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
+    let th = cx.to_object(this)?;
+    let iter = read_hidden(cx, th, "$witer");
+    let next = read_hidden(cx, th, "$wnext");
+    let step = cx.call(next, iter, args)?;
+    let so = cx.to_object(step)?;
+    Ok(JSValue::Object(so))
+}
+
+/// wrap `return()`: forward to the wrapped iterator's `return` when present,
+/// report done otherwise (quickjs `js_iterator_wrap_next`, magic RETURN).
+fn wrap_return(cx: &mut Context, this: JSValue, args: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
+    let th = cx.to_object(this)?;
+    let iter = read_hidden(cx, th, "$witer");
+    let m = cx.get(iter.clone(), JSValue::from("return"))?;
+    if m.is_nullish() {
+        return Ok(iterator_result(cx, true, JSValue::Undefined));
+    }
+    let r = cx.call(m, iter, args)?;
+    let ro = cx.to_object(r)?;
+    Ok(JSValue::Object(ro))
 }
 
 fn it_concat(cx: &mut Context, _this: JSValue, args: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
