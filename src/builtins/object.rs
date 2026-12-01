@@ -354,17 +354,26 @@ fn define_from_descriptor(cx: &mut Context, o: JSObject, key: PropKey, desc: JSV
         } else {
             s = JSValue::Undefined;
         }
-        if let Some(Prop::Accessor { get: eg, set: es, flags }) = &existing {
-            if !flags.configurable {
-                if configurable {
-                    return Err(JsError::type_err(format!("Cannot redefine property: {}", key.display())));
+        // data → accessor switch is legal iff the existing slot is
+        // configurable (bug1296's bound-function `prototype`); a
+        // non-configurable slot may only keep the same getter/setter
+        match &existing {
+            Some(Prop::Accessor { get: eg, set: es, flags }) => {
+                if !flags.configurable {
+                    if configurable {
+                        return Err(JsError::type_err(format!("Cannot redefine property: {}", key.display())));
+                    }
+                    if !same_fn(cx, eg, &g) || !same_fn(cx, es, &s) {
+                        return Err(JsError::type_err(format!("Cannot redefine property: {}", key.display())));
+                    }
                 }
-                if !same_fn(cx, eg, &g) || !same_fn(cx, es, &s) {
+            }
+            Some(Prop::Data { flags, .. }) => {
+                if !flags.configurable {
                     return Err(JsError::type_err(format!("Cannot redefine property: {}", key.display())));
                 }
             }
-        } else if existing.is_some() {
-            return Err(JsError::type_err(format!("Cannot redefine property: {}", key.display())));
+            None => {}
         }
         Prop::accessor(g, s, PropFlags { writable: false, enumerable, configurable })
     } else {

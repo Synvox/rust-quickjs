@@ -157,7 +157,10 @@ fn bind(cx: &mut Context, this: JSValue, args: &[JSValue], _f: JSObject) -> JsRe
     cx.define_value(f, pk("name"), JSValue::from(name.as_str()), PropFlags { writable: false, enumerable: false, configurable: true });
     cx.define_value(f, pk("length"), JSValue::int(length as i32), PropFlags { writable: false, enumerable: false, configurable: true });
     if let Some(poo) = bound_proto {
-        cx.define_value(f, pk("prototype"), JSValue::Object(poo), PropFlags { writable: true, enumerable: false, configurable: false });
+        // bound-function `prototype` is configurable (spec 10.2.1), unlike a
+        // regular function's — `Object.defineProperty(bound, "prototype", …)`
+        // must succeed (bug1296)
+        cx.define_value(f, pk("prototype"), JSValue::Object(poo), PropFlags { writable: true, enumerable: false, configurable: true });
         cx.define_value(poo, pk("constructor"), JSValue::Object(f), PropFlags { writable: true, enumerable: false, configurable: true });
     }
     Ok(JSValue::Object(f))
