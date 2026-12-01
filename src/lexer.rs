@@ -155,7 +155,7 @@ impl<'a> Lexer<'a> {
                 self.bump_line_sep();
                 continue;
             }
-            if is_id_start(b) || b >= 0x80 {
+            if is_id_start(b) || b >= 0x80 || b == b'\\' {
                 self.identifier()?;
             } else if b.is_ascii_digit() || (b == b'.' && matches!(self.at(1), Some(d) if d.is_ascii_digit())) {
                 self.number()?;
@@ -231,38 +231,93 @@ impl<'a> Lexer<'a> {
     }
 
     fn identifier(&mut self) -> JsResult<()> {
-        let start = self.i;
-        if self.ch().map_or(false, |b| b < 0x80) {
-            while self.ch().map_or(false, is_id_part) {
+        // IdentifierName with UnicodeEscapeSequences (spec 12.6.2): `\u{6F}`
+        // is a legal start/part char; an escaped keyword is an identifier,
+        // not a keyword (`\u0069f` ≠ `if`).
+        let mut out: Vec<u16> = Vec::new();
+        let mut escaped = false;
+        match self.ch() {
+            Some(b'\\') => {
                 self.bump();
+                escaped = true;
+                let cp = self.ident_escape()?;
+                push_cp(&mut out, cp);
             }
-        } else {
-            let len = utf8_len(self.ch().unwrap());
-            for _ in 0..len {
-                self.bump();
-            }
-            while let Some(b) = self.ch() {
-                if b.is_ascii_digit() || is_id_start(b) {
+            Some(b) if b >= 0x80 => {
+                let (cp, l) = self.utf8_char()?;
+                for _ in 0..l {
                     self.bump();
-                } else if b >= 0x80 {
-                    let len = utf8_len(b);
-                    for _ in 0..len {
-                        self.bump();
-                    }
-                } else {
-                    break;
                 }
+                push_cp(&mut out, cp);
+            }
+            Some(b) if is_id_start(b) => {
+                out.push(self.bump() as u16);
+            }
+            _ => return Err(self.err("invalid identifier start")),
+        }
+        while let Some(b) = self.ch() {
+            if b == b'\\' {
+                self.bump();
+                escaped = true;
+                let cp = self.ident_escape()?;
+                push_cp(&mut out, cp);
+            } else if is_id_part(b) {
+                out.push(self.bump() as u16);
+            } else if b >= 0x80 {
+                let (cp, l) = self.utf8_char()?;
+                for _ in 0..l {
+                    self.bump();
+                }
+                push_cp(&mut out, cp);
+            } else {
+                break;
             }
         }
-        let text = std::str::from_utf8(&self.s[start..self.i]).map_err(|_| self.err("invalid utf-8 in identifier"))?;
-        match Keyword::from_ident(text) {
+        let text = String::from_utf16_lossy(&out);
+        self.finish_ident(&text, escaped);
+        Ok(())
+    }
+
+    fn finish_ident(&mut self, text: &str, escaped: bool) {
+        match if escaped { None } else { Keyword::from_ident(text) } {
             Some(kw) => self.mk(TokenKind::Keyword(kw)),
             None => {
                 let atom = crate::value::Atom(Rc::from(text));
                 self.mk(TokenKind::Ident(atom));
             }
         }
-        Ok(())
+    }
+
+    /// One `\uXXXX` / `\u{...}` identifier escape (spec 12.6.2.1): only
+    /// these two forms are legal in identifiers; pos is past the backslash.
+    fn ident_escape(&mut self) -> JsResult<u32> {
+        if self.ch() != Some(b'u') {
+            return Err(self.err("invalid identifier escape"));
+        }
+        self.bump();
+        if self.ch() == Some(b'{') {
+            self.bump();
+            let mut v: u32 = 0;
+            let mut n = 0u32;
+            while self.ch() != Some(b'}') {
+                let c = match self.ch() {
+                    None => return Err(self.err("invalid identifier escape")),
+                    Some(c) => self.bump(),
+                };
+                v = v * 16 + (c as char).to_digit(16).ok_or_else(|| self.err("invalid hex in \\u{}"))?;
+                n += 1;
+                if n > 6 || v > 0x10FFFF {
+                    return Err(self.err("invalid code point in \\u{}"));
+                }
+            }
+            if n == 0 {
+                return Err(self.err("invalid \\u{} escape"));
+            }
+            self.bump(); // }
+            Ok(v)
+        } else {
+            self.hex_digits(4)
+        }
     }
 
     fn number(&mut self) -> JsResult<()> {
@@ -651,15 +706,33 @@ impl<'a> Lexer<'a> {
             b',' => Some(TokenKind::Comma),
             b':' => Some(TokenKind::Colon),
             b'#' => {
-                let start = self.i;
-                while self.ch().map_or(false, is_id_part) {
+                // PrivateName: # IdentifierName — escapes and non-ASCII are
+                // legal (spec 12.2.7); reuse the identifier escape scanner
+                let mut name: Vec<u16> = Vec::new();
+                if self.ch() == Some(b'\\') {
                     self.bump();
+                    push_cp(&mut name, self.ident_escape()?);
                 }
-                if self.i == start {
+                while let Some(b) = self.ch() {
+                    if b == b'\\' {
+                        self.bump();
+                        push_cp(&mut name, self.ident_escape()?);
+                    } else if is_id_part(b) {
+                        name.push(self.bump() as u16);
+                    } else if b >= 0x80 {
+                        let (cp, l) = self.utf8_char()?;
+                        for _ in 0..l {
+                            self.bump();
+                        }
+                        push_cp(&mut name, cp);
+                    } else {
+                        break;
+                    }
+                }
+                if name.is_empty() {
                     return Err(self.err("invalid private name"));
                 }
-                let name = std::str::from_utf8(&self.s[start..self.i]).map_err(|_| self.err("invalid utf-8"))?;
-                Some(TokenKind::PrivateName(crate::value::Atom(Rc::from(name))))
+                Some(TokenKind::PrivateName(crate::value::Atom(Rc::from(String::from_utf16_lossy(&name).as_str()))))
             }
             b'?' => {
                 if self.ch() == Some(b'.') && !matches!(self.at(1), Some(c) if c.is_ascii_digit()) {

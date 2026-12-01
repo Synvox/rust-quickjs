@@ -1239,7 +1239,7 @@ fn store_target(cx: &mut Context, ec: &mut ExecCtx, target: &AssignTarget, v: JS
     match target {
         AssignTarget::Ident(a, _) => ec.env.set(cx, a, v, ec.in_strict),
         AssignTarget::Pattern(p, _) => bind_pattern(cx, ec, p, v, &var_scope(&ec.env), BindMode::Assign),
-        AssignTarget::Member { obj, prop, optional, .. } => {
+        AssignTarget::Member { obj, prop, optional, computed, .. } => {
             let base = eval_expr(cx, ec, obj)?;
             if base.is_nullish() {
                 if *optional {
@@ -1253,11 +1253,39 @@ fn store_target(cx: &mut Context, ec: &mut ExecCtx, target: &AssignTarget, v: JS
                 )));
             }
             let key = member_key(cx, ec, prop)?;
-            // `#name` writes stay hidden engine properties
+            // `#name` writes resolve through the class chain (spec 13.3.4.5):
+            // own/proto accessor ⇒ setter; writable data ⇒ own create/update
+            // on the receiver; non-writable data (a private method) ⇒ TypeError
             if let MemberProp::Private(a) = prop {
                 let oo = cx.to_object(base)?;
                 let hk = HeapKey::Atom(private_atom(cx, a));
-                cx.define(oo, hk, Prop::data(v, PropFlags::HIDDEN));
+                // brand-ADD (field initialization): create the own slot, no
+                // chain check, no setter (spec PrivateFieldAdd)
+                if *computed {
+                    cx.define(oo, hk, Prop::data(v, PropFlags { writable: true, enumerable: false, configurable: true }));
+                    return Ok(());
+                }
+                let found = private_lookup(cx, oo, &hk);
+                match found {
+                    Some((po, Prop::Accessor { set, .. })) => {
+                        if set.is_undefined() {
+                            return Err(JsError::type_err(format!("Cannot write private member #{} from an object whose class did not declare a setter function", a.as_str())));
+                        }
+                        let _ = po;
+                        cx.call(set, JSValue::Object(oo), &[v])?;
+                    }
+                    Some((_, Prop::Data { flags, .. })) => {
+                        if !flags.writable {
+                            return Err(JsError::type_err(format!("Cannot assign to read only private method #{}", a.as_str())));
+                        }
+                        cx.define(oo, hk, Prop::data(v, PropFlags { writable: true, enumerable: false, configurable: true }));
+                    }
+                    None => {
+                        // brand check fails: the receiver's class never
+                        // declared this private name (spec 13.3.4.5 step 5)
+                        return Err(JsError::type_err(format!("Cannot write private member #{} from an object whose class did not declare it", a.as_str())));
+                    }
+                }
                 return Ok(());
             }
             cx.set(base, key, v, ec.in_strict)
@@ -1746,7 +1774,15 @@ fn eval_class(cx: &mut Context, ec: &mut ExecCtx, c: &ClassDecl) -> JsResult<JSV
         match &el.kind {
             ClassElementKind::Method(m) => {
                 let f = make_method(cx, ec, m, target);
-                cx.define(target, key, Prop::data(f, PropFlags::HIDDEN));
+                // private methods are non-writable, non-enumerable,
+                // non-configurable (spec 15.7.1.3 RS AddNonEnumerableProperty);
+                // public methods are writable+configurable, hidden
+                let flags = if matches!(el.key, PropKey::Private(_)) {
+                    PropFlags { writable: false, enumerable: false, configurable: false }
+                } else {
+                    PropFlags::HIDDEN
+                };
+                cx.define(target, key, Prop::data(f, flags));
             }
             ClassElementKind::Getter(m) => {
                 let f = make_method(cx, ec, m, target);
@@ -1817,16 +1853,33 @@ fn field_initializers(c: &ClassDecl, loc: crate::ast::Loc) -> JsResult<Vec<Stmt>
         }
         if let ClassElementKind::Field(f) = &el.kind {
             let prop = member_prop_of(&el.key)?;
-            let init = f.init.clone().unwrap_or(Expr::Null(loc));
+            let is_private = matches!(&el.key, PropKey::Private(_));
+            // brand-ADD first (spec PrivateFieldAdd: undefined, own, hidden;
+            // `computed:true` on a Private target is the synthetic marker
+            // only this code path emits), then run the initializer through the
+            // ordinary private-set chain (an `undefined` brand means an
+            // initializer may read the field and see undefined)
             out.push(Stmt::Expr {
                 expr: Expr::Assign {
-                    target: Box::new(AssignTarget::Member { obj: Box::new(Expr::This(loc)), prop, computed: false, optional: false, loc }),
+                    target: Box::new(AssignTarget::Member { obj: Box::new(Expr::This(loc)), prop: prop.clone(), computed: is_private, optional: false, loc }),
                     op: AssignOp::Set,
-                    value: Box::new(init),
+                    // `this.undefined` binds the real undefined global
+                    value: Box::new(Expr::Ident(Atom::from("undefined"), loc)),
                     loc,
                 },
                 loc,
             });
+            if let Some(init) = &f.init {
+                out.push(Stmt::Expr {
+                    expr: Expr::Assign {
+                        target: Box::new(AssignTarget::Member { obj: Box::new(Expr::This(loc)), prop, computed: false, optional: false, loc }),
+                        op: AssignOp::Set,
+                        value: Box::new(init.clone()),
+                        loc,
+                    },
+                    loc,
+                });
+            }
         }
     }
     Ok(out)
@@ -1855,13 +1908,38 @@ fn private_atom(cx: &mut Context, a: &Atom) -> Atom {
     cx.intern(&s)
 }
 
+/// Resolve a `#name` through the object's chain: own first, then prototypes
+/// (private methods/accessors live on the class prototype).
+fn private_lookup(cx: &Context, oo: JSObject, hk: &HeapKey) -> Option<(JSObject, Prop)> {
+    if let Some(p) = cx.heap.own_prop(oo, hk) {
+        return Some((oo, p.clone()));
+    }
+    let mut cur = cx.heap.proto_of(oo).flatten();
+    while let Some(po) = cur {
+        if let Some(p) = cx.heap.own_prop(po, hk) {
+            return Some((po, p.clone()));
+        }
+        cur = cx.heap.proto_of(po).flatten();
+    }
+    None
+}
+
 fn private_get(cx: &mut Context, base: JSValue, name: &Atom) -> JsResult<JSValue> {
     let oo = cx.to_object(base)?;
     let a = private_atom(cx, name);
     let k = HeapKey::Atom(a);
-    match cx.heap.own_prop(oo, &k) {
-        Some(Prop::Data { value, .. }) => Ok(value.clone()),
-        _ => Err(JsError::type_err(format!("Cannot read private member #{} from an object that does not have it", name.as_str()))),
+    // spec PrivateField vs PrivateMethod: fields bind OWN on the instance;
+    // methods/accessors live on the (static) class prototype, found by the
+    // ordinary [[Get]] chain walk (spec 13.3.4.2)
+    match private_lookup(cx, oo, &k) {
+        Some((_, Prop::Data { value, .. })) => Ok(value),
+        Some((_, Prop::Accessor { get, .. })) => {
+            if get.is_undefined() {
+                return Err(JsError::type_err(format!("Cannot read private member #{} from an object that does not have an accessor with a [[Get]] method", name.as_str())));
+            }
+            cx.call(get, JSValue::Object(oo), &[])
+        }
+        None => Err(JsError::type_err(format!("Cannot read private member #{} from an object that does not have it", name.as_str()))),
     }
 }
 
