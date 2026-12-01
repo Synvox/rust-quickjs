@@ -135,6 +135,16 @@ pub struct Context {
     pub(crate) body_frame: bool,
     /// `Error.prepareStackTrace` (quickjs-ng `ctx->error_prepare_stack`).
     pub(crate) error_prepare_stack: JSValue,
+    /// `Error.stackTraceLimit` (quickjs-ng `ctx->error_stack_trace_limit`).
+    /// Holds the raw assigned value (default `10`; `Infinity`, `-0`, `NaN`
+    /// and objects are stored verbatim); reads coerce it to the row count
+    /// exactly like quickjs's `build_backtrace` (`JS_ToFloat64`, whose
+    /// failure is swallowed and yields `NaN` → zero rows).
+    pub(crate) error_stack_trace_limit: JSValue,
+    /// quickjs `rt->in_build_stack_trace`: while a backtrace is being
+    /// rendered (a user `prepareStackTrace` may throw and build another),
+    /// nested builds are skipped.
+    pub(crate) in_build_stack_trace: bool,
     /// iterators opened while a destructuring for-of head binds: quickjs
     /// closes the pattern's iterators at the loop's source_loc
     /// (`OP_iterator_close` behind `OP_source_loc`); the driver opens this
@@ -195,6 +205,8 @@ impl Context {
             pending_frame: None,
             body_frame: false,
             error_prepare_stack: JSValue::Undefined,
+            error_stack_trace_limit: JSValue::from(10.0),
+            in_build_stack_trace: false,
             iter_log: None,
             callsite_proto: None,
             module_cache: std::collections::HashMap::new(),
@@ -486,44 +498,81 @@ impl Context {
     /// plain header + rows.
     pub(crate) fn apply_stack_prepare(&mut self, e: JSValue, kind: &str, msg: &str, pinned: Option<crate::ast::Loc>, allow_prepare: bool) {
         let Some(o) = e.as_object() else { return };
+        // quickjs `rt->in_build_stack_trace`: a user `prepareStackTrace` may
+        // throw and build another stack; the nested build is skipped.
+        if self.in_build_stack_trace {
+            return;
+        }
+        self.in_build_stack_trace = true;
+        let r = self.apply_stack_inner(e, kind, msg, pinned, allow_prepare);
+        self.in_build_stack_trace = false;
+        r
+    }
+
+    /// The row count `Error.stackTraceLimit` allows (quickjs
+    /// `build_backtrace`): soft `JS_ToFloat64` (conversion failure is
+    /// swallowed → `NaN`), `NaN`/negative → 0 rows, `Infinity` and
+    /// everything above `INT32_MAX` clamp to `INT32_MAX`, then to the
+    /// 64-frame render cap.
+    fn stack_limit(&mut self) -> usize {
+        let d = match self.to_number(self.error_stack_trace_limit.clone()) {
+            Ok(d) => d,
+            Err(_) => f64::NAN,
+        };
+        let n = if d.is_nan() || d < 0.0 {
+            0.0
+        } else if d > i32::MAX as f64 {
+            i32::MAX as f64
+        } else {
+            d.abs()
+        };
+        (n as usize).min(64)
+    }
+
+    fn apply_stack_inner(&mut self, e: JSValue, kind: &str, msg: &str, pinned: Option<crate::ast::Loc>, allow_prepare: bool) {
+        let Some(o) = e.as_object() else { return };
+        let limit = self.stack_limit();
         let header = if msg.is_empty() { kind.to_string() } else { format!("{kind}: {msg}") };
         let prepare = self.error_prepare_stack.clone();
         let callable = allow_prepare && matches!(&prepare, JSValue::Object(po) if self.is_callable(*po));
-        let rows = self.snapshot_frames();
-        let render_plain = |cx: &mut Self, s: String| -> String {
-            let mut out = s;
-            if let Some(l) = pinned {
-                out.push('\n');
-                out.push_str(&format!("    at {}:{}:{}\n", cx.filename, l.line, l.col));
+        // quickjs emits the script/pinned head row first (`if (filename)`),
+        // then live frames newest first, truncating the combined list at the
+        // limit — so limit 0 means header only.
+        let mut rows: Vec<FrameRow> = Vec::new();
+        if let Some(l) = pinned {
+            rows.push(FrameRow { name: None, file: self.filename.clone(), line: l.line, col: l.col, native: false, ctor: false });
+        }
+        if rows.len() < limit {
+            let mut tail = self.snapshot_frames();
+            let take = (limit - rows.len()).min(tail.len());
+            rows.extend(tail.drain(..take));
+        }
+        let body = self.stack_rows_of(&rows);
+        let render = |s: &str| -> String {
+            if body.is_empty() {
+                s.to_string()
+            } else {
+                format!("{s}\n{body}")
             }
-            let body = cx.stack_rows_of(&rows);
-            if !body.is_empty() {
-                if pinned.is_none() {
-                    out.push('\n');
-                }
-                out.push_str(&body);
-            }
-            out
         };
         if !callable {
-            let v = JSValue::from(Rc::<str>::from(render_plain(self, header.clone()).as_str()));
+            let v = JSValue::from(Rc::<str>::from(render(&header).as_str()));
             self.define_value(o, PropKey::Atom(Atom::from("stack")), v, PropFlags::HIDDEN);
             return;
         }
-        let mut sites: Vec<JSValue> = Vec::with_capacity(rows.len() + 1);
-        if let Some(l) = pinned {
-            sites.push(self.make_callsite(FrameRow { name: None, file: self.filename.clone(), line: l.line, col: l.col, native: false, ctor: false }));
+        if limit == 0 {
+            let v = JSValue::from(Rc::<str>::from(header.as_str()));
+            self.define_value(o, PropKey::Atom(Atom::from("stack")), v, PropFlags::HIDDEN);
+            return;
         }
-        for r in rows.iter() {
-            sites.push(self.make_callsite(r.clone()));
-        }
+        let sites: Vec<JSValue> = rows.into_iter().map(|r| self.make_callsite(r)).collect();
         let arr = self.new_array_of(sites);
         let err = JSValue::Object(o);
         let msg_v = JSValue::from(Rc::<str>::from(header.as_str()));
         let v = match self.call(prepare, err, &[msg_v, arr]) {
             Ok(JSValue::Str(s)) => JSValue::from(Rc::<str>::from(s.as_ref())),
             Ok(v) => v,
-            Err(_) => JSValue::from(Rc::<str>::from(render_plain(self, header).as_str())),
+            Err(_) => JSValue::from(Rc::<str>::from(render(&header).as_str())),
         };
         self.define_value(o, PropKey::Atom(Atom::from("stack")), v, PropFlags::HIDDEN);
     }

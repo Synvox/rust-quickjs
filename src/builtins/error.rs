@@ -131,6 +131,23 @@ pub fn install_callsite(cx: &mut Context, realm: &mut Realm, error_ctor: JSValue
     let st = cx.new_native_fn("set prepareStackTrace", 1, cs_set_prepare, JSValue::Undefined);
     let k = PropKey::Atom(cx.intern("prepareStackTrace"));
     cx.define_accessor(error_ctor.as_object().unwrap(), k, g, st, PropFlags { writable: false, enumerable: false, configurable: true });
+
+    // Error.stackTraceLimit: get/set over the Context slot (quickjs
+    // js_error_get/set_stackTraceLimit): the raw value is stored verbatim —
+    // `Infinity`, `NaN`, `-0` and objects read back identically; the
+    // coercion to a row count happens when a stack is built.
+    let g = cx.new_native_fn("get stackTraceLimit", 0, cs_get_limit, JSValue::Undefined);
+    let st = cx.new_native_fn("set stackTraceLimit", 1, cs_set_limit, JSValue::Undefined);
+    let k = PropKey::Atom(cx.intern("stackTraceLimit"));
+    cx.define_accessor(error_ctor.as_object().unwrap(), k, g, st, PropFlags { writable: false, enumerable: false, configurable: true });
+}
+
+fn cs_get_limit(cx: &mut Context, _this: JSValue, _a: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
+    Ok(cx.error_stack_trace_limit.clone())
+}
+fn cs_set_limit(cx: &mut Context, _this: JSValue, args: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
+    cx.error_stack_trace_limit = args.first().cloned().unwrap_or(JSValue::Undefined);
+    Ok(JSValue::Undefined)
 }
 
 fn cs_slots(cx: &Context, this: JSValue) -> Option<(JSObject,)> {
