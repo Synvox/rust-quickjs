@@ -88,6 +88,15 @@ fn is_line_sep_at(s: &[u8], i: usize) -> bool {
 fn is_space(b: u8) -> bool {
     matches!(b, b' ' | b'\t' | 0x0b | 0x0c | 0x0d | 0xa0)
 }
+/// Non-ASCII Unicode whitespace the byte classifier cannot see: NBSP, the
+/// Zs block (U+2000..U+200A, U+202F, U+205F, U+3000), Ogham space and
+/// ZWNBSP (U+FEFF). (spec WhiteSpace, ES 12.2)
+#[inline]
+fn cp_nonascii_ws(cp: u32) -> bool {
+    matches!(cp, 0xA0 | 0x1680 | 0x2000..=0x200A | 0x202F | 0x205F | 0x3000 | 0xFEFF)
+        || cp == 0x2028
+        || cp == 0x2029
+}
 
 impl<'a> Lexer<'a> {
     #[inline]
@@ -203,6 +212,17 @@ impl<'a> Lexer<'a> {
                 Some(b) if is_space(b) || is_line_terminator(b) => {
                     self.bump();
                 }
+                Some(b) if b >= 0x80 => {
+                    // multi-byte WhiteSpace: NBSP (C2 A0), Zs block, ZWNBSP
+                    let (cp, l) = self.utf8_char()?;
+                    if cp_nonascii_ws(cp) {
+                        for _ in 0..l {
+                            self.bump();
+                        }
+                        continue;
+                    }
+                    return Ok(());
+                }
                 Some(b'/') if self.at(1) == Some(b'/') => {
                     while let Some(c) = self.ch() {
                         if is_line_terminator(c) || self.at_line_sep() {
@@ -270,6 +290,11 @@ impl<'a> Lexer<'a> {
                 out.push(self.bump() as u16);
             } else if b >= 0x80 {
                 let (cp, l) = self.utf8_char()?;
+                // non-ASCII WhiteSpace ends the identifier (it is trivia,
+                // not an IdentifierPart): `abc<NBSP>def` is two identifiers
+                if cp_nonascii_ws(cp) {
+                    break;
+                }
                 for _ in 0..l {
                     self.bump();
                 }
@@ -366,7 +391,7 @@ impl<'a> Lexer<'a> {
             // quickjs: an identifier glued to a number literal (`123bcd`) is
             // an "invalid number literal" SyntaxError at the token's start.
             // U+2028/2029 are line terminators, not glue.
-            if !self.at_line_sep() && matches!(self.ch(), Some(c) if is_id_part(c) || c >= 0x80) {
+            if !self.at_line_sep() && matches!(self.ch(), Some(c) if is_id_part(c) || (c >= 0x80 && !matches!(self.utf8_char(), Ok((cp, _)) if cp_nonascii_ws(cp)))) {
                 return Err(self.err("invalid number literal"));
             }
         }
@@ -735,6 +760,9 @@ impl<'a> Lexer<'a> {
                         name.push(self.bump() as u16);
                     } else if b >= 0x80 {
                         let (cp, l) = self.utf8_char()?;
+                        if cp_nonascii_ws(cp) {
+                            break;
+                        }
                         for _ in 0..l {
                             self.bump();
                         }
