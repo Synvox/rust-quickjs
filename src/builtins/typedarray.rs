@@ -1003,6 +1003,16 @@ fn ta_slice(cx: &mut Context, this: JSValue, args: &[JSValue], _f: JSObject) -> 
     let end = rel_index(cx, arg(args, 1), len, len as i64)?;
     let count = end.saturating_sub(start);
     let ctor = species_ctor(cx, &this)?;
+    // no species → construct the receiver's own ctor (the speciesCreate
+    // default for the receiver's element kind)
+    let ctor = if ctor.is_nullish() {
+        match cx.realm().ctors.get(elem.name()) {
+            Some(c) => JSValue::Object(*c),
+            None => JSValue::Undefined,
+        }
+    } else {
+        ctor
+    };
     let out = cx.construct(ctor, &[JSValue::from(count as f64)], None)?;
     if count == 0 {
         return Ok(out);

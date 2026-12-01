@@ -41,6 +41,7 @@ pub fn install(cx: &mut Context, realm: &mut Realm) {
     crate::builtins::def_method(cx, proto, "exec", 1, regexp_exec);
     crate::builtins::def_method(cx, proto, "test", 1, regexp_test);
     crate::builtins::def_method(cx, proto, "toString", 0, regexp_to_string);
+    crate::builtins::def_method(cx, proto, "compile", 2, regexp_compile);
 
     let wks: [(&JSValue, crate::context::NativeFn); 5] = [
         (&realm.wks.match_, regexp_match_method),
@@ -395,36 +396,62 @@ fn regexp_match_all_method(cx: &mut Context, this: JSValue, args: &[JSValue], f:
 
 /// @@replace(str, replaceValue): engine-driven; replacement string honors
 /// $1 $& $` $' $$; function replacers get (match, ...groups, offset, input).
+/// User code can swap the pattern mid-loop (a `lastIndex` `valueOf` may
+/// `compile` the receiver, bug1643-style), so the compiled program and the
+/// flags are read fresh from the object on every step, never cached.
 fn regexp_replace_method(cx: &mut Context, this: JSValue, args: &[JSValue], f: JSObject) -> JsResult<JSValue> {
     let o = as_regexp(cx, &this)?;
-    let (re, flags_s) = match cx.heap.get(o) {
-        Some(ObjectData::RegExp { re, flags, .. }) => (re.clone(), flags.clone()),
-        _ => return Err(JsError::type_err("not a RegExp")),
-    };
-    let re = match re {
-        Some(re) => re,
-        None => return Err(JsError::type_err("invalid RegExp")),
-    };
-    let flags = LreFlags::parse(&flags_s);
     let input = cx.to_string(args.first().cloned().unwrap_or(JSValue::Undefined))?;
     let rf = args.get(1).cloned().unwrap_or(JSValue::Undefined);
     let utf: Vec<u16> = input.encode_utf16().collect();
 
+    let step_flags = |cx: &mut Context| -> JsResult<LreFlags> {
+        let fs = flags_of(cx, &this)?;
+        Ok(LreFlags::parse(&fs))
+    };
+    let step_re = |cx: &mut Context| -> JsResult<Rc<RegExpData>> {
+        match cx.heap.get(o) {
+            Some(ObjectData::RegExp { re: Some(re), .. }) => Ok(re.clone()),
+            _ => Err(JsError::type_err("invalid RegExp")),
+        }
+    };
+
     let mut out = String::new();
     let mut last = 0usize;
-    let mut pos = if flags.global || flags.sticky { last_index(cx, o)? } else { 0 };
-    if flags.global {
+    let flags0 = step_flags(cx)?;
+    if flags0.global {
         set_last_index(cx, o, 0);
     }
+    // quickjs's empty-replacement fast path first asks `constructor`
+    // whether the receiver is a standard regexp — a user getter that plants
+    // an instrumented `lastIndex` (a recompile through its `valueOf`,
+    // regexp-delete-lastindex-recompile.js) is observable right here.
+    if flags0.global {
+        if matches!(&rf, JSValue::Str(s) if s.is_empty()) {
+            cx.get(this.clone(), JSValue::from("constructor"))?;
+        }
+    }
+    let mut pos = 0usize;
     loop {
-        if pos > utf.len() {
+        // JS_RegExpExec per iteration: the `exec` lookup, then the
+        // `lastIndex` coercion (side effects land between the two).
+        cx.get(this.clone(), JSValue::from("exec"))?;
+        let flags = step_flags(cx)?;
+        let at = if flags.global || flags.sticky { last_index(cx, o)? } else { pos };
+        // the program is fetched AFTER the coercion: a `lastIndex` valueOf
+        // may recompile the receiver (`compile`) in this window
+        let re = step_re(cx)?;
+        if at > utf.len() {
+            if flags.global || flags.sticky {
+                set_last_index(cx, o, 0);
+            }
             break;
         }
-        let matched = re.execute(&utf, if flags.global || flags.sticky { pos } else { pos });
+        let matched = re.execute(&utf, at);
         let Some(mi) = matched else { break };
-        let (ms, me) = mi.caps[0].map(|c| (c.start, c.end)).unwrap_or((pos, pos));
+        let (ms, me) = mi.caps[0].map(|c| (c.start, c.end)).unwrap_or((at, at));
+        pos = if me == ms { ms + 1 } else { me };
         if flags.global || flags.sticky {
-            pos = if me == ms { ms + 1 } else { me };
             set_last_index(cx, o, pos);
         }
         out.push_str(&String::from_utf16_lossy(&utf[last.min(utf.len())..ms.min(utf.len())]));
@@ -440,6 +467,61 @@ fn regexp_replace_method(cx: &mut Context, this: JSValue, args: &[JSValue], f: J
     }
     out.push_str(&String::from_utf16_lossy(&utf[last.min(utf.len())..]));
     Ok(JSValue::Str(Rc::from(out.as_str())))
+}
+
+/// `SpeciesConstructor` (quickjs `JS_SpeciesConstructor`): `constructor` →
+/// `@@species`; nullish → the constructor itself; non-callable → TypeError.
+/// The observable `constructor` read happens even when the species value is
+/// then discarded (the match methods only need the ordering).
+fn species_ctor(cx: &mut Context, this: &JSValue) -> JsResult<JSValue> {
+    let ctor = cx.get(this.clone(), JSValue::from("constructor"))?;
+    if !ctor.is_object() {
+        return Ok(ctor);
+    }
+    let sp = cx.get(ctor.clone(), cx.realm().wks.species.clone())?;
+    if sp.is_nullish() {
+        return Ok(ctor);
+    }
+    if sp.as_object().map(|o| cx.is_callable(o)).unwrap_or(false) {
+        Ok(sp)
+    } else {
+        Err(JsError::type_err("not a function"))
+    }
+}
+
+/// `RegExp.prototype.compile(pattern, flags)` (Annex B, quickjs
+/// `js_regexp_compile`): recompile in place, reset `lastIndex` through the
+/// **property setter**, return the receiver. A regexp pattern copies its
+/// source/flags (explicit flags are a TypeError); otherwise `pattern` and
+/// `flags` are stringified and compiled.
+fn regexp_compile(cx: &mut Context, this: JSValue, args: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
+    let o = as_regexp(cx, &this)?;
+    let pat_v = args.first().cloned().unwrap_or(JSValue::Undefined);
+    let flags_v = args.get(1).cloned().unwrap_or(JSValue::Undefined);
+    let (src, flags): (Rc<str>, Rc<str>) = if let Some(ro) = pat_v.as_object() {
+        if let Some(ObjectData::RegExp { source, flags, .. }) = cx.heap.get(ro) {
+            if !flags_v.is_undefined() {
+                return Err(JsError::type_err("flags must be undefined"));
+            }
+            (source.clone(), flags.clone())
+        } else {
+            (cx.to_string(pat_v)?, str_of_flags(cx, flags_v)?)
+        }
+    } else {
+        (str_of_pat(cx, pat_v)?, str_of_flags(cx, flags_v)?)
+    };
+    let re = match regexp::compile(&src, LreFlags::parse(&flags)) {
+        Ok(re) => Rc::new(re),
+        Err(e) => return Err(JsError::syntax(&e.message, crate::ast::Loc::UNKNOWN)),
+    };
+    if let Some(ObjectData::RegExp { source, flags: fl, re: rx, .. }) = cx.heap.get_mut(o) {
+        *source = src;
+        *fl = flags;
+        *rx = Some(re);
+    }
+    let lk = cx.intern("lastIndex");
+    cx.set_obj(o, JSValue::Str(lk.0.clone()), JSValue::number(0.0), false)?;
+    Ok(this)
 }
 
 fn build_replacement(cx: &mut Context, re: &Rc<RegExpData>, mi: &MatchInfo, utf: &[u16], input: &str, rf: JSValue) -> JsResult<String> {
