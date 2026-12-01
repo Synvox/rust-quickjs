@@ -651,12 +651,19 @@ impl<'a> Parser<'a> {
             }
         } else {
             let e = self.assign()?;
-            if self.eat_kw(Keyword::In) {
-                enumerate = Some((to_assign_target(e)?, self.expression()?));
-            } else if self.at_word("of") {
-                self.p += 1;
-                is_of = true;
-                enumerate = Some((to_assign_target(e)?, self.expression()?));
+            let was_in = self.at_kw(Keyword::In);
+            if was_in || self.at_word("of") {
+                // for-in/of loop targets are binding patterns: strict rejects
+                // eval/arguments (spec 14.7.5 + 13.2.4)
+                if !was_in {
+                    self.p += 1;
+                    is_of = true;
+                } else {
+                    self.p += 1;
+                }
+                let at = to_assign_target(e)?;
+                self.check_restricted_assign(&at, loc)?;
+                enumerate = Some((at, self.expression()?));
             } else {
                 init = Some(ForInit::Expr(e));
             }
@@ -746,6 +753,10 @@ impl<'a> Parser<'a> {
         let catch = if self.eat_kw(Keyword::Catch) {
             let target = if self.eat(TokenKind::LParen) {
                 let t = self.bind_target()?;
+               // strict: a catch binding may not be eval/arguments
+               if let AssignTarget::Pattern(ref p, _) = t {
+                   self.check_restricted_pattern(p, loc)?;
+               }
                 self.expect(TokenKind::RParen)?;
                 Some(t)
             } else {
@@ -984,6 +995,8 @@ impl<'a> Parser<'a> {
             let lhs_paren = lhs_start_paren;
             let loc = self.bump().loc;
             let target = to_assign_target(lhs)?;
+            // strict: eval/arguments may not be assigned (spec 13.15.1)
+            self.check_restricted_assign(&target, loc)?;
             let value = self.assign()?;
             self.no_in = saved_no_in;
             return Ok(Expr::Assign { target: Box::new(target), op, value: Box::new(value), loc, lhs_paren });
@@ -1359,7 +1372,13 @@ impl<'a> Parser<'a> {
             }
             TokenKind::Inc | TokenKind::Dec => {
                 self.p += 1;
-                Ok(Expr::Update { prefix: true, inc: tk.kind == TokenKind::Inc, arg: Box::new(self.unary()?), loc: tk.loc })
+                let arg = self.unary()?;
+                if let Expr::Ident(a, _) = &arg {
+                    if self.ident_restricted(a) {
+                        return Err(self.restricted_err(tk.loc));
+                    }
+                }
+                Ok(Expr::Update { prefix: true, inc: tk.kind == TokenKind::Inc, arg: Box::new(arg), loc: tk.loc })
             }
             TokenKind::Keyword(Keyword::Await) => {
                 // bare `await` is a contextual identifier when not followed by an operand
@@ -1400,6 +1419,11 @@ impl<'a> Parser<'a> {
             let loc = tk.loc;
             let inc = tk.kind == TokenKind::Inc;
             self.p += 1;
+            if let Expr::Ident(a, _) = &lhs {
+                if self.ident_restricted(a) {
+                    return Err(self.restricted_err(loc));
+                }
+            }
             return Ok(Expr::Update { prefix: false, inc, arg: Box::new(lhs), loc });
         }
         Ok(lhs)
@@ -1937,6 +1961,117 @@ impl<'a> Parser<'a> {
         }
         let scope = scope_of(&[], &mdefs, self.strict, false);
         Ok(ClassDecl { name, super_class, elements, scope, loc, span: (start_off, self.end_of_prev()) })
+    }
+
+    /// Restricted names (spec 13.2.4, 13.15.1 + Annex C): in strict code
+    /// `eval`/`arguments` may not be assigned to nor bound by a destructuring
+    /// pattern (node-verified across all assignment/pattern forms).
+    #[inline]
+    fn ident_restricted(&self, a: &Atom) -> bool {
+        self.strict && matches!(a.as_str(), "eval" | "arguments")
+    }
+
+    fn restricted_err(&self, loc: crate::ast::Loc) -> JsError {
+        self.syn_at("unexpected eval or arguments in strict mode", loc)
+    }
+
+    fn check_restricted_assign(&self, t: &AssignTarget, loc: crate::ast::Loc) -> JsResult<()> {
+        match t {
+            AssignTarget::Ident(a, _) => {
+                if self.ident_restricted(a) {
+                    return Err(self.restricted_err(loc));
+                }
+                Ok(())
+            }
+            AssignTarget::Pattern(p, _) => self.check_restricted_pattern(p, loc),
+            AssignTarget::Member { .. } => Ok(()),
+        }
+    }
+
+    fn check_restricted_pattern(&self, p: &Pattern, loc: crate::ast::Loc) -> JsResult<()> {
+        match p {
+            Pattern::Ident(a) => {
+                if self.ident_restricted(a) {
+                    return Err(self.restricted_err(loc));
+                }
+                Ok(())
+            }
+            Pattern::Array { items, rest } => {
+                for it in items {
+                    match it {
+                        PatternItem::Pat(inner) => self.check_restricted_pattern(inner, loc)?,
+                        // the default VALUE may read eval/arguments freely;
+                        // only the bound target is restricted
+                        PatternItem::Default { target, .. } => self.check_restricted_pattern(target, loc)?,
+                        PatternItem::Hole => {}
+                    }
+                }
+                if let Some(r) = rest {
+                    self.check_restricted_pattern(r, loc)?;
+                }
+                Ok(())
+            }
+            Pattern::Object { props, rest } => {
+                for pp in props {
+                    match &pp.value {
+                        // { eval: v } — the KEY is a plain property name and
+                        // stays legal; only the bound target matters
+                        Some(v) => self.check_restricted_cover(v, loc)?,
+                        // shorthand { eval } binds the name itself
+                        None => {
+                            if let PropKey::Ident(a) = &pp.key {
+                                if self.ident_restricted(a) {
+                                    return Err(self.restricted_err(loc));
+                                }
+                            }
+                        }
+                    }
+                }
+                if let Some(r) = rest {
+                    self.check_restricted_pattern(r, loc)?;
+                }
+                Ok(())
+            }
+        }
+    }
+
+    /// A destructuring position that is still stored as a coverExpr
+    /// (`{k: eval}`, `{k: [eval]}`, `{k: eval = 1}`): the inner names are
+    /// BindingIdentities.
+    fn check_restricted_cover(&self, e: &Expr, loc: crate::ast::Loc) -> JsResult<()> {
+        match e {
+            Expr::Ident(a, _) => {
+                if self.ident_restricted(a) {
+                    return Err(self.restricted_err(loc));
+                }
+                Ok(())
+            }
+            Expr::Array { items, .. } => {
+                for it in items {
+                    match it {
+                        ArrayItem::Expr(inner) | ArrayItem::Spread(inner) => self.check_restricted_cover(inner, loc)?,
+                        ArrayItem::Hole => {}
+                    }
+                }
+                Ok(())
+            }
+            Expr::Object { props, .. } => {
+                for op in props {
+                    match &op.kind {
+                        ObjectPropKind::Value(inner) => self.check_restricted_cover(inner, loc)?,
+                        ObjectPropKind::Shorthand(a) => {
+                            if self.ident_restricted(a) {
+                                return Err(self.restricted_err(loc));
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                Ok(())
+            }
+            Expr::Assign { target, .. } => self.check_restricted_assign(target, loc),
+            _ => Ok(()),
+        }
     }
 
     /// extends expression: no class-body / argument lookahead traps.
