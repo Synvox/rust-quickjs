@@ -1320,7 +1320,23 @@ impl<'a> Parser<'a> {
             }
             TokenKind::Keyword(Keyword::Delete) => {
                 self.p += 1;
-                Ok(Expr::Unary { op: UnaryOp::Delete, arg: Box::new(self.unary()?), loc: tk.loc })
+                let arg: Expr = self.unary()?;
+                // Early errors (spec 13.5.1.3):
+                // - strict code may not `delete` a bare identifier
+                // - `delete` of a PrivateName is always illegal (class bodies
+                //   are implicitly strict, spec 15.7.1)
+                match &arg {
+                    Expr::Ident(a, _) => {
+                        if self.strict {
+                            return Err(self.syn_at(&format!("must not call delete: '{}'", a.as_str()), tk.loc));
+                        }
+                    }
+                    Expr::Member { prop: MemberProp::Private(_), .. } => {
+                        return Err(self.syn_at("Private identifiers are not allowed in delete expressions", tk.loc));
+                    }
+                    _ => {}
+                }
+                Ok(Expr::Unary { op: UnaryOp::Delete, arg: Box::new(arg), loc: tk.loc })
             }
             TokenKind::Inc | TokenKind::Dec => {
                 self.p += 1;
@@ -1852,6 +1868,11 @@ impl<'a> Parser<'a> {
         };
         let super_class = if self.eat_kw(Keyword::Extends) { Some(self.lhs_no_class_body()?) } else { None };
         self.expect(TokenKind::LBrace)?;
+        // class bodies are ALWAYS strict code (spec 15.7.1): early errors
+        // like `delete x` / octal literals / `\0` fire inside them regardless
+        // of the surrounding script mode
+        let saved_strict_class = self.strict;
+        self.strict = true;
         let mut elements: Vec<ClassElement> = Vec::new();
         while !self.at(TokenKind::RBrace) && !self.at_eof() {
             if self.eat(TokenKind::Semi) {
@@ -1859,6 +1880,7 @@ impl<'a> Parser<'a> {
             }
             elements.push(self.class_element()?);
         }
+        self.strict = saved_strict_class;
         self.expect(TokenKind::RBrace)?;
         let mut mdefs: Vec<Stmt> = Vec::new();
         for el in &elements {
