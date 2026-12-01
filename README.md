@@ -22,7 +22,7 @@ Validated continuously against the upstream `quickjs/tests/*.js` corpus
 | TypedArrays / ArrayBuffer (resizable + growable) / DataView / `Atomics` | ✅ |
 | Promise + microtask queue (`then`/`catch`/`finally`/`all`/`allSettled`/`race`/`any`) | ✅ |
 | Explicit Resource Management (`DisposableStack`/`AsyncDisposableStack`/`SuppressedError` runtime API) | ✅ |
-| RegExp engine (backtracking VM, named groups, sticky/unicode; lookbehind + `v`-mode honest `SyntaxError`) | 🚧 |
+| RegExp engine (backtracking VM, named groups, sticky/unicode; `v`-mode basics: `\q{…}` + escape legality — set operators/nested classes/lookbehind honest `SyntaxError`) | ✅ |
 | Proxy (get/set/has/deleteProperty/ownKeys/getOwnPropertyDescriptor/isExtensible traps + `Reflect` dispatch + invariant checks; apply/construct traps simplified) | 🚧 |
 | `new Function` constructor (sloppy/strict body parse, `[[HasOwnProperty]]`-clean result) | ✅ |
 | `Function.prototype.bind` exotic semantics | ✅ |
@@ -37,9 +37,11 @@ Validated continuously against the upstream `quickjs/tests/*.js` corpus
 - **BigInt**: no `BigInt` literal support at runtime (`12n` survives as a
   string marker in the AST); `BigInt64Array`/`BigUint64Array` ctors throw
   `TypeError`.
-- **RegExp**: `v`-mode (set notation `&&`/`--`/`\q{}`), lookbehind and
-  possessive quantifiers raise `SyntaxError` rather than mis-matching.
-  `\p{…}` covers general categories via generated unicode tables.
+- **RegExp**: `v`-mode string sets `\q{…}` work for single code points and
+  the spec's escape legality is enforced (`\q{ab}` multi-code-point strings,
+  set operators `&&`/`--`/`~~`, nested classes, lookbehind and possessive
+  quantifiers raise `SyntaxError` rather than mis-matching). `\p{…}` covers
+  general categories via generated unicode tables.
 - **Proxy `apply`/`construct` traps and revocable proxies** are not
   implemented (property traps + invariants are).
 - **Not implemented**: `WeakRef` / `FinalizationRegistry` /
