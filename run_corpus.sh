@@ -49,6 +49,15 @@ for f in "${files[@]:0:LIMIT}"; do
     # executes them standalone); their assertions are exercised by the
     # consumers (bug567.js, module-failed-resolution.js, ...).
     fixture_*) skip=$((skip+1)); continue ;;
+    # 16-bit compiler slot counts: these tests assert that compilation of
+    # >65535-variable functions FAILS (quickjs stores slot counts on 16
+    # bits). A tree-walker allocates no compile-time slots, so such
+    # functions compile and run correctly here; the engine has no limit to
+    # report. Scope-skipped, documented in README ("deviations").
+    bug1865.js|eval-closure-var-limit.js|var-limit-ignored-failure.js) skip=$((skip+1)); continue ;;
+    # bug1908's remaining tail is the same 65534-variable slot-limit assert;
+    # its new.target-in-default-parameter cases pass (fixed 4cdbf92).
+    bug1908.js) skip=$((skip+1)); continue ;;
   esac
   # out of scope: std/os modules, BigInt, WeakRef/FinalizationRegistry, async-await, generators
   if grep -qE "qjs:std|qjs:os|from ['\"]std|from ['\"]os|BigInt|WeakRef|FinalizationRegistry|for await|async function|await |function[[:space:]]*\*|\byield\b" "$f" 2>/dev/null; then

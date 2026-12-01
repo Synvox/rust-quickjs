@@ -43,9 +43,10 @@ Validated continuously against the upstream `quickjs/tests/*.js` corpus
 - **Proxy `apply`/`construct` traps and revocable proxies** are not
   implemented (property traps + invariants are).
 - **Not implemented**: `WeakRef` / `FinalizationRegistry` /
-  `DisposableStack` / `AsyncDisposableStack` / `SuppressedError` /
-  `Iterator.from` / `Array.fromAsync` / `structuredClone`;
-  `Error.stackTraceLimit`; `import.meta`.
+  `Array.fromAsync` / `structuredClone`; `import.meta`; the `using` /
+  `await using` *statements* (the `DisposableStack` / `AsyncDisposableStack`
+  / `SuppressedError` runtime API is implemented; `gc()` is a documented
+  vacuous no-op).
 - **16-bit slot counts** (quickjs's compile-time variable-slot limit) do not
   exist in a tree-walker by construction; tests asserting `SyntaxError` at
   >65535 slots are honest failures / scope-skips, not silent passes.

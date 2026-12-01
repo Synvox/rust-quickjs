@@ -975,32 +975,124 @@ fn ta_sort(cx: &mut Context, this: JSValue, args: &[JSValue], _f: JSObject) -> J
 
 // ———————————————————————————— new-array methods ———
 
+/// `TypedArraySpeciesCreate` (quickjs `js_typed_array___speciesCreate`):
+/// `constructor` → `@@species`; nullish falls back to the receiver's own
+/// constructor, a non-callable species is a TypeError. The species is then
+/// `Construct`ed with the raw arguments — no validation here, the
+/// constructor owns it (a detached buffer must throw *there*).
+fn species_ctor(cx: &mut Context, this: &JSValue) -> JsResult<JSValue> {
+    let ctor = cx.get(this.clone(), JSValue::from("constructor"))?;
+    if !ctor.is_object() {
+        return Ok(ctor);
+    }
+    let sp = cx.get(ctor.clone(), cx.realm().wks.species.clone())?;
+    if sp.is_nullish() {
+        return Ok(ctor);
+    }
+    if sp.as_object().map(|o| cx.is_callable(o)).unwrap_or(false) {
+        Ok(sp)
+    } else {
+        Err(JsError::type_err("species is not a constructor"))
+    }
+}
+
 fn ta_slice(cx: &mut Context, this: JSValue, args: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
-    let (bytes, _, len, elem) = ta_bytes(cx, &this)?;
+    let (_snap, _off, len, elem) = ta_bytes(cx, &this)?;
     let es = elem.size();
     let start = rel_index(cx, arg(args, 0), len, 0)?;
     let end = rel_index(cx, arg(args, 1), len, len as i64)?;
     let count = end.saturating_sub(start);
-    let proto = recv_proto(cx, &this);
-    let out = new_ta(cx, proto, elem, count);
-    let obuf = ta_view(cx, &out)?.0;
-    if let Some(ObjectData::ArrayBuffer { data, .. }) = cx.heap.get_mut(obuf) {
-        data.bytes[..count * es].copy_from_slice(&bytes[start * es..start * es + count * es]);
+    let ctor = species_ctor(cx, &this)?;
+    let out = cx.construct(ctor, &[JSValue::from(count as f64)], None)?;
+    if count == 0 {
+        return Ok(out);
+    }
+    // copy from the LIVE source after the species ctor ran (its code may
+    // have touched the buffer); element-wise forward, byte by byte
+    // (spec 14.g), observable when the result overlaps the source ahead
+    let mut copied = false;
+    let v0 = ta_raw_view(cx, &this)?;
+    let live_ok = cur_view_len(cx, &v0) == len;
+    let o1 = out.as_object();
+    let mut plan: Option<(JSObject, usize, usize, bool)> = None;
+    if let Some(o1) = o1 {
+        if let Ok(v1) = ta_raw_view(cx, &out) {
+            if live_ok && v1.elem == elem && cur_view_len(cx, &v1) >= count {
+                let same = v1.buffer == v0.buffer;
+                plan = Some((v1.buffer, v1.byte_offset, v0.byte_offset + start * es, same));
+            }
+        }
+    }
+    if let Some((buf1, dst, src, same)) = plan {
+        let nbytes = count * es;
+        if same {
+            // byte by byte, increasing order (spec 14.g / quickjs overlap path)
+            if let Some(ObjectData::ArrayBuffer { data, .. }) = cx.heap.get_mut(buf1) {
+                if !data.detached && src + nbytes <= data.bytes.len() && dst + nbytes <= data.bytes.len() {
+                    for n in 0..nbytes {
+                        data.bytes[dst + n] = data.bytes[src + n];
+                    }
+                    copied = true;
+                }
+            }
+        } else {
+            let snap: Option<Vec<u8>> = match cx.heap.get(v0.buffer) {
+                Some(ObjectData::ArrayBuffer { data, .. }) if !data.detached && src + nbytes <= data.bytes.len() => Some(data.bytes[src..src + nbytes].to_vec()),
+                _ => None,
+            };
+            if let Some(b) = snap {
+                if let Some(ObjectData::ArrayBuffer { data, .. }) = cx.heap.get_mut(buf1) {
+                    if !data.detached && dst + nbytes <= data.bytes.len() {
+                        data.bytes[dst..dst + nbytes].copy_from_slice(&b);
+                        copied = true;
+                    }
+                }
+            }
+        }
+    }
+    if !copied {
+        // slow path (quickjs): per-element Get/Set through the accessors
+        let live = ta_len(cx, &this)?;
+        let n = count.min(live.saturating_sub(start));
+        for k in 0..n {
+            let v = cx.get(this.clone(), JSValue::from((start + k) as f64))?;
+            cx.set(out.clone(), JSValue::from(k as f64), v, false)?;
+        }
     }
     Ok(out)
 }
 
 fn ta_subarray(cx: &mut Context, this: JSValue, args: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
-    let (buffer, off, len, elem) = ta_view(cx, &this)?;
+    let (_, off, len, elem) = ta_view(cx, &this)?;
     let es = elem.size();
     let start = rel_index(cx, arg(args, 0), len, 0)?;
-    let end = rel_index(cx, arg(args, 1), len, len as i64)?;
-    let count = end.saturating_sub(start);
-    let proto = recv_proto(cx, &this);
-    // a length-tracking source with no explicit `end` yields a length-tracking
-    // result; the window is not revalidated here (the constructor validates).
+    let final_ = if arg(args, 1).is_undefined() { len } else { rel_index(cx, arg(args, 1), len, len as i64)? };
+    let count = final_.saturating_sub(start);
+    // [[ByteOffset]] is read from the slot AFTER the coercions (an evil
+    // `end.valueOf` may detach or resize the buffer): it keeps its value,
+    // validation is left to the constructor (quickjs comment verbatim).
+    let buffer = ta_view(cx, &this)?.0;
+    let byte_offset = off + start * es;
+    // length-tracking source + no explicit end → NO length argument, so the
+    // species-built result tracks the buffer too
     let auto = ta_raw_view(cx, &this)?.auto && arg(args, 1).is_undefined();
-    Ok(new_ta_view(cx, proto, elem, buffer, off + start * es, count, auto))
+    let ctor_args: Vec<JSValue> = if auto {
+        vec![JSValue::Object(buffer), JSValue::from(byte_offset as f64)]
+    } else {
+        vec![JSValue::Object(buffer), JSValue::from(byte_offset as f64), JSValue::from(count as f64)]
+    };
+    let ctor = species_ctor(cx, &this)?;
+    // no species → construct the receiver's own ctor (`ta_ctor` validates
+    // the window and throws on a detached buffer)
+    let ctor = if ctor.is_nullish() {
+        match cx.realm().ctors.get(elem.name()) {
+            Some(c) => JSValue::Object(*c),
+            None => JSValue::Undefined,
+        }
+    } else {
+        ctor
+    };
+    cx.construct(ctor, &ctor_args, None)
 }
 
 /// `%TypedArray%.prototype.at(index)`: the length is captured before `index`
