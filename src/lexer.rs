@@ -85,13 +85,6 @@ fn is_line_terminator(b: u8) -> bool {
 fn is_line_sep_at(s: &[u8], i: usize) -> bool {
     s.len() >= i + 3 && s[i] == 0xE2 && s[i + 1] == 0x80 && (s[i + 2] == 0xA8 || s[i + 2] == 0xA9)
 }
-/// contextual keywords: legal IdentifierNames today; an escaped spelling is
-/// ALWAYS the identifier (never a syntactic marker). Reserved words (if/
-/// return/var/…) escape to the keyword itself; these do not (node-verified:
-/// `{ g\u0065t x(){} }` is a value property "get x", not a getter).
-fn is_contextual_kw(kw: Keyword) -> bool {
-    matches!(kw, Keyword::Let | Keyword::Static | Keyword::Async | Keyword::Yield | Keyword::Await | Keyword::Of | Keyword::Get | Keyword::Set | Keyword::Implements | Keyword::Interface | Keyword::Package | Keyword::Private | Keyword::Protected | Keyword::Public | Keyword::Using)
-}
 fn is_space(b: u8) -> bool {
     matches!(b, b' ' | b'\t' | 0x0b | 0x0c | 0x0d | 0xa0)
 }
@@ -290,16 +283,19 @@ impl<'a> Lexer<'a> {
         Ok(())
     }
 
-    /// An escaped spelling resolves before classification (spec 12.2.2.1,
-    /// node-verified): an escaped RESERVED word IS the keyword (`\u0069f` is
-    /// `if`: rejected wherever an IdentifierName is required, legal as a
-    /// property name); an escaped CONTEXTUAL keyword is a plain
-    /// IdentifierName and never acts as a marker (`g\u0065t` is the field
-    /// named "get", never a getter — the ASI tests pin this).
+    /// An escaped spelling resolves to the SAME token class as the plain
+    /// word (spec 12.2.2.1): `\u0069f` is `if`, `g\u0065t` is `get`. The
+    /// `escaped` flag then drives position-sensitive rules in the parser —
+    /// a marker (`static m()`, `get x(){}`… ) requires an UNescaped keyword
+    /// (node-verified: `class C { g\u0065t x(){} }` is a field named `get`,
+    /// the ASI tests' `g\u0065t\n a(){}` two-field shape proves it), while
+    /// binding/shorthand positions reject keywords by reservedness+strictness
+    /// regardless of escaping.
     fn finish_ident(&mut self, text: &str, escaped: bool) {
+        self.start_escaped = escaped;
         match Keyword::from_ident(text) {
-            Some(kw) if !escaped || !is_contextual_kw(kw) => self.mk(TokenKind::Keyword(kw)),
-            _ => {
+            Some(kw) => self.mk(TokenKind::Keyword(kw)),
+            None => {
                 let atom = crate::value::Atom(Rc::from(text));
                 self.mk(TokenKind::Ident(atom));
             }

@@ -125,6 +125,13 @@ impl<'a> Parser<'a> {
     fn at_kw(&self, kw: Keyword) -> bool {
         matches!(self.cur().kind, TokenKind::Keyword(k) if k == kw)
     }
+    /// contextual keyword acting as a MARKER (get/set/async/static prefix):
+    /// an escaped spelling is the plain IdentifierName, never the marker
+    /// (spec 12.2.2.1 + 10.1/15.7: `g\u0065t x(){}` is a field/method named
+    /// "get" or a value property, node-verified against the ASI suites)
+    fn at_kw_lit(&self, kw: Keyword) -> bool {
+        matches!(self.cur(), Token { kind: TokenKind::Keyword(k), escaped: false, .. } if *k == kw)
+    }
     /// contextual keyword token with this exact spelling (ident or contextual kw)
     fn at_word(&self, w: &str) -> bool {
         match &self.cur().kind {
@@ -328,7 +335,7 @@ impl<'a> Parser<'a> {
                     }
                     Ok(Stmt::FunctionDef(Rc::new(f)))
                 }
-                Keyword::Async if self.ahead(1).kind == TokenKind::Keyword(Keyword::Function) && !self.ahead(1).lf => {
+                Keyword::Async if !self.cur().escaped && self.ahead(1).kind == TokenKind::Keyword(Keyword::Function) && !self.ahead(1).lf => {
                     let start_off = self.start_at(self.p);
                     self.p += 1;
                     let mut f = self.function(Some(true), false, start_off)?;
@@ -553,10 +560,10 @@ impl<'a> Parser<'a> {
                 default = Some(self.assign()?);
             } else if !matches!(key, PropKey::Ident(_)) {
                 return Err(self.syn_at("shorthand property requires an identifier", kloc));
-            } else if matches!(kkind, TokenKind::Keyword(kw) if contextual(kw).is_none()) {
-                // shorthand is an IdentifierReference: a reserved word
-                // (`{ if }`) may not appear, though contextual keywords
-                // (`{ get }`) and escaped contextual spellings can
+            } else if matches!(kkind, TokenKind::Keyword(kw) if reserved_kw(kw, self.strict)) {
+                // shorthand is an IdentifierReference: a word reserved in the
+                // current mode may not appear (`{ if }` always, `{ static }`
+                // only in strict); escaping never changes this
                 return Err(self.syn_at("invalid shorthand binding pattern", kloc));
             }
             props.push(ObjectPatProp { key, value, default });
@@ -878,7 +885,7 @@ impl<'a> Parser<'a> {
         if self.eat_kw(Keyword::Default) {
             decl = if self.at_kw(Keyword::Function) {
                 ExportDecl::DefaultFunc(Rc::new(self.function(Some(false), false, self.start_at(self.p))?))
-            } else if self.at_kw(Keyword::Async) && self.ahead(1).kind == TokenKind::Keyword(Keyword::Function) && !self.ahead(1).lf {
+            } else if self.at_kw_lit(Keyword::Async) && self.ahead(1).kind == TokenKind::Keyword(Keyword::Function) && !self.ahead(1).lf {
                 let start_off = self.start_at(self.p);
                 self.p += 1;
                 ExportDecl::DefaultFunc(Rc::new(self.function(Some(true), false, start_off)?))
@@ -923,7 +930,7 @@ impl<'a> Parser<'a> {
             decl = ExportDecl::Var { decls, kind };
         } else if self.at_kw(Keyword::Function) {
             decl = ExportDecl::Func(Rc::new(self.function(Some(false), false, self.start_at(self.p))?));
-        } else if self.at_kw(Keyword::Async) && self.ahead(1).kind == TokenKind::Keyword(Keyword::Function) && !self.ahead(1).lf {
+        } else if self.at_kw_lit(Keyword::Async) && self.ahead(1).kind == TokenKind::Keyword(Keyword::Function) && !self.ahead(1).lf {
             let start_off = self.start_at(self.p);
             self.p += 1;
             decl = ExportDecl::Func(Rc::new(self.function(Some(true), false, start_off)?));
@@ -985,7 +992,9 @@ impl<'a> Parser<'a> {
         let loc = self.loc();
         let mut is_async = false;
         let mut j = self.p;
-        if self.at_kw(Keyword::Async) {
+        // `async` is an arrow marker ONLY unescaped: `\u0061sync x => x`
+        // makes `async` a plain IdentifierName (two idents ⇒ SyntaxError)
+        if self.at_kw_lit(Keyword::Async) {
             let n = self.ahead(1);
             if n.lf {
                 return Ok(None);
@@ -1083,7 +1092,7 @@ impl<'a> Parser<'a> {
         self.strict = saved_strict;
         self.no_in = saved_no_in;
         self.depth.set(saved_depth);
-        check_arrow_params(&params, strict, loc)?;
+        check_param_dupes(&params, true, false, strict, loc)?;
         let scope = scope_of(&params, &body.stmts, strict, false);
         Ok(Expr::Arrow(
             Rc::new(FunctionDef {
@@ -1487,12 +1496,18 @@ impl<'a> Parser<'a> {
 
     fn new_expr(&mut self) -> JsResult<Expr> {
         let _d = self.enter()?;
+        let new_escaped = self.cur().escaped;
         let loc = self.expect_kw(Keyword::New)?;
         if self.at(TokenKind::Dot) {
-            if let TokenKind::Ident(a) = &self.ahead(1).kind {
-                if a.as_str() == "target" {
-                    self.p += 2;
-                    return Ok(Expr::NewTarget(loc));
+            // `new.target` is a literal punctuator pair: BOTH keywords must
+            // be spelt out (`\u006eew.target` / `new.t\u0061rget` are
+            // SyntaxError — each escapes to a plain IdentifierName)
+            if !new_escaped {
+                if let Token { kind: TokenKind::Ident(a), escaped: false, .. } = self.ahead(1) {
+                    if a.as_str() == "target" {
+                        self.p += 2;
+                        return Ok(Expr::NewTarget(loc));
+                    }
                 }
             }
             return Err(self.syn_at("invalid new expression", loc));
@@ -1598,7 +1613,7 @@ impl<'a> Parser<'a> {
             }
             TokenKind::LBrace => self.object_literal(),
             TokenKind::Keyword(Keyword::Function) => Ok(Expr::Function(Rc::new(self.function(None, false, tk.start)?), tk.loc)),
-            TokenKind::Keyword(Keyword::Async) if self.ahead(1).kind == TokenKind::Keyword(Keyword::Function) && !self.ahead(1).lf => {
+            TokenKind::Keyword(Keyword::Async) if !tk.escaped && self.ahead(1).kind == TokenKind::Keyword(Keyword::Function) && !self.ahead(1).lf => {
                 self.p += 1;
                 Ok(Expr::Function(Rc::new(self.function(Some(true), false, tk.start)?), tk.loc))
             }
@@ -1653,14 +1668,14 @@ impl<'a> Parser<'a> {
             if self.at(TokenKind::Bin(BinOpTok::Mul)) {
                 self.p += 1;
                 is_gen = true;
-            } else if self.at_kw(Keyword::Get) && self.name_follows(1) {
+            } else if self.at_kw_lit(Keyword::Get) && self.name_follows(1) {
 
                 self.p += 1;
                 getset = Some(true);
-            } else if self.at_kw(Keyword::Set) && self.name_follows(1) {
+            } else if self.at_kw_lit(Keyword::Set) && self.name_follows(1) {
                 self.p += 1;
                 getset = Some(false);
-            } else if self.at_kw(Keyword::Async) && self.name_follows(1) && !self.ahead(1).lf {
+            } else if self.at_kw_lit(Keyword::Async) && self.name_follows(1) && !self.ahead(1).lf {
                 self.p += 1;
                 is_async = true;
             }
@@ -1696,10 +1711,10 @@ impl<'a> Parser<'a> {
                 match &key {
                     PropKey::Ident(a) => {
                         // shorthand requires an IdentifierReference (spec
-                        // 13.2.5-1): a reserved word key cannot be shorthand
-                        // (`{ if }` ⇒ SyntaxError); contextual keywords are
-                        // legal IdentifierNames (`{ get }`, `{ \u006c\u0065t }`)
-                        if matches!(tk.kind, TokenKind::Keyword(kw) if contextual(kw).is_none()) {
+                        // 13.2.5-1): a word reserved in the current mode
+                        // cannot be shorthand (`{ if }` always, `{ static }`
+                        // strict); contextual keywords (`{ get }`) are legal
+                        if matches!(tk.kind, TokenKind::Keyword(kw) if reserved_kw(kw, self.strict)) {
                             return Err(self.syn_at(&format!("invalid shorthand property: '{}'", a.as_str()), tk.loc));
                         }
                         props.push(ObjectProp { key: key.clone(), kind: ObjectPropKind::Shorthand(a.clone()) })
@@ -1827,8 +1842,8 @@ impl<'a> Parser<'a> {
                     return Err(self.syn_at("invalid function name in strict mode", loc));
                 }
             }
-            check_params_strict(&params, loc)?;
         }
+        check_param_dupes(&params, false, is_gen, strict, loc)?;
         let scope = scope_of(&params, &body.stmts, strict, false);
         Ok(FunctionDef { name, params, body, is_arrow: false, is_async, is_generator: is_gen, is_expr_body: false, is_strict: strict, scope, loc, span: (start_off, self.end_of_prev()) })
     }
@@ -1840,9 +1855,7 @@ impl<'a> Parser<'a> {
         let params = self.formals()?;
         let body = self.block_body()?;
         let strict = self.strict || prologue_strict(&body);
-        if strict {
-            check_params_strict(&params, loc)?;
-        }
+        check_param_dupes(&params, false, is_gen, strict, loc)?;
         let scope = scope_of(&params, &body.stmts, strict, false);
         Ok(FunctionDef { name: None, params, body, is_arrow: false, is_async, is_generator: is_gen, is_expr_body: false, is_strict: strict, scope, loc, span: (start_off, self.end_of_prev()) })
     }
@@ -1874,12 +1887,27 @@ impl<'a> Parser<'a> {
         let _d = self.enter()?;
         let loc = self.expect_kw(Keyword::Class)?;
         let start_off = self.start_at(self.p.wrapping_sub(1));
-        let name = match self.ident() {
-            Some((a, _)) => {
+        // BindingIdentifier for a class: IdentifierName but not a ReservedWord
+        // (spec 16.1). A contextual keyword that is reserved in any mode
+        // (let/yield/static/public/…) cannot name a class even sloppy;
+        // get/set/of/async/await can. Escaping never relaxes this.
+        let name = match &self.cur().kind {
+            TokenKind::Ident(a) => {
+                let a = a.clone();
                 self.p += 1;
                 Some(a)
             }
-            None => None,
+            TokenKind::Keyword(kw) => {
+                let kw = *kw;
+                if reserved_kw(kw, true) {
+                    None
+                } else {
+                    let a = self.intern(kw.as_str());
+                    self.p += 1;
+                    Some(a)
+                }
+            }
+            _ => None,
         };
         let super_class = if self.eat_kw(Keyword::Extends) { Some(self.lhs_no_class_body()?) } else { None };
         self.expect(TokenKind::LBrace)?;
@@ -1956,7 +1984,10 @@ impl<'a> Parser<'a> {
         let mut is_gen = false;
         let mut is_async = false;
         let mut getset: Option<bool> = None;
-        if self.at_kw(Keyword::Static) {
+        // markers require UNescaped keywords (escaped spellings are plain
+        // IdentifierNames: `st\u0061tic m(){}` / `g\u0065t x(){}` are field
+        // names followed by an illegal method, i.e. SyntaxError — node pins)
+        if self.at_kw_lit(Keyword::Static) {
             if self.ahead(1).kind == TokenKind::LBrace {
                 self.p += 1;
                 let block = self.block_body()?;
@@ -1970,15 +2001,15 @@ impl<'a> Parser<'a> {
                 self.p += 1;
                 is_gen = true;
             }
-            TokenKind::Keyword(Keyword::Get) if self.name_follows(1) => {
+            TokenKind::Keyword(Keyword::Get) if !self.cur().escaped && self.name_follows(1) => {
                 self.p += 1;
                 getset = Some(true);
             }
-            TokenKind::Keyword(Keyword::Set) if self.name_follows(1) => {
+            TokenKind::Keyword(Keyword::Set) if !self.cur().escaped && self.name_follows(1) => {
                 self.p += 1;
                 getset = Some(false);
             }
-            TokenKind::Keyword(Keyword::Async) if self.name_follows(1) && !self.ahead(1).lf => {
+            TokenKind::Keyword(Keyword::Async) if !self.cur().escaped && self.name_follows(1) && !self.ahead(1).lf => {
                 self.p += 1;
                 is_async = true;
             }
@@ -2074,6 +2105,19 @@ fn contextual(kw: Keyword) -> Option<&'static str> {
 
 fn is_strict_reserved(s: &str) -> bool {
     matches!(s, "implements" | "interface" | "package" | "private" | "protected" | "public" | "enum" | "static" | "yield" | "eval" | "arguments")
+}
+
+/// Is this keyword RESERVED in the current mode, i.e. cannot be an
+/// IdentifierReference/BindingIdentifier? Escaping never changes this
+/// (node-verified: strict `{ st\u0061tic }` and `{ static }` both throw).
+/// Contextual keywords (get/set/of/async/await) are never reserved; the
+/// future-reserved set (static/public/private/…) binds only in strict.
+fn reserved_kw(kw: Keyword, strict: bool) -> bool {
+    match kw {
+        Keyword::Await | Keyword::Async | Keyword::Get | Keyword::Set | Keyword::Of => false,
+        Keyword::Let | Keyword::Yield | Keyword::Implements | Keyword::Interface | Keyword::Package | Keyword::Private | Keyword::Protected | Keyword::Public | Keyword::Static | Keyword::Using => strict,
+        _ => true,
+    }
 }
 
 fn decl_kind(k: &TokenKind) -> VarKind {
@@ -2390,36 +2434,43 @@ fn prologue_strict(b: &Block) -> bool {
     matches!(b.stmts.first(), Some(Stmt::Expr { expr: Expr::Str(s, _), .. }) if s.as_ref() == "use strict")
 }
 
-fn check_params_strict(params: &[FormalParam], loc: Loc) -> JsResult<()> {
+/// Early error `UniqueFormalParameters` (spec 15.1.1/13.1 RS, node-verified):
+/// duplicate parameter names are a SyntaxError —
+///  * ALWAYS for arrows (and generators);
+///  * for functions/methods only when the parameter list is NOT "simple"
+///    (any default value, rest element, or destructuring pattern) or the
+///    function is strict. A plain `(a, a)` is legal only in sloppy functions.
+/// Duplicate *binding* inside a destructuring/rest is always an error
+/// (they're lexically-scoped bindings, not re-declarable parameters).
+fn check_param_dupes(params: &[FormalParam], is_arrow: bool, is_gen: bool, strict: bool, loc: Loc) -> JsResult<()> {
+    // non-simple if any param has a default, is rest, or destructures
+    let simple = params.iter().all(|p| p.default.is_none() && !p.rest && matches!(p.pattern, ParamPattern::Ident(_)));
+    // binding patterns / rest always enforce uniqueness; plain idents only
+    // when strict, arrow, generator, or a non-simple list forces uniqueness
+    let enforce_dupes = strict || is_arrow || is_gen || !simple;
     let mut seen: Vec<String> = Vec::new();
-    check_bind(params, &mut seen)?;
-    let _ = loc;
-    Ok(())
-}
-
-fn check_arrow_params(params: &[FormalParam], strict: bool, loc: Loc) -> JsResult<()> {
-    if !strict {
-        return Ok(());
-    }
-    check_params_strict(params, loc)
-}
-
-fn check_bind(params: &[FormalParam], seen: &mut Vec<String>) -> JsResult<()> {
     for p in params {
-        bind_names_pat(&p.pattern, seen)?;
-    }
-    Ok(())
-}
-
-fn bind_names_pat(p: &ParamPattern, seen: &mut Vec<String>) -> JsResult<()> {
-    match p {
-        ParamPattern::Ident(a) => {
-            if seen.iter().any(|s| s == a.as_str()) {
-                return Err(JsError::syntax("duplicate parameter name in strict mode", Loc::UNKNOWN));
+        match &p.pattern {
+            ParamPattern::Ident(a) => {
+                if enforce_dupes && seen.iter().any(|s| s == a.as_str()) {
+                    return Err(JsError::syntax("duplicate parameter name", loc));
+                }
+                seen.push(a.as_str().to_string());
             }
-            seen.push(a.as_str().to_string());
+            ParamPattern::Destruct(pat) => {
+                // duplicates inside a pattern bind lexically ⇒ always error
+                let mut names = Vec::new();
+                pat_names(pat, &mut names);
+                // a destructuring param also poisons the whole list: any name
+                // already seen (plain ident earlier) is now a collision
+                for n in names {
+                    if seen.iter().any(|s| *s == n) {
+                        return Err(JsError::syntax("duplicate parameter name", loc));
+                    }
+                    seen.push(n);
+                }
+            }
         }
-        ParamPattern::Destruct(pat) => pat_names(pat, seen),
     }
     Ok(())
 }
