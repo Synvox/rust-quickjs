@@ -102,7 +102,7 @@ struct Parser<'a> {
 impl<'a> Parser<'a> {
     fn new(cx: &'a mut Context, mut t: Vec<Token>) -> Parser<'a> {
         if t.is_empty() {
-            t.push(Token { kind: TokenKind::EOF, loc: Loc::UNKNOWN, lf: false, start: 0, end: 0 });
+            t.push(Token { kind: TokenKind::EOF, loc: Loc::UNKNOWN, lf: false, escaped: false, start: 0, end: 0 });
         }
         Parser { cx, t, p: 0, strict: false, depth: Rc::new(std::cell::Cell::new(0)), no_in: false, has_with: false }
     }
@@ -539,6 +539,7 @@ impl<'a> Parser<'a> {
                 break;
             }
             let kloc = self.loc();
+            let kkind = self.cur().kind.clone();
             let key = self.prop_key()?;
             let mut value = None;
             let mut default = None;
@@ -552,6 +553,11 @@ impl<'a> Parser<'a> {
                 default = Some(self.assign()?);
             } else if !matches!(key, PropKey::Ident(_)) {
                 return Err(self.syn_at("shorthand property requires an identifier", kloc));
+            } else if matches!(kkind, TokenKind::Keyword(kw) if contextual(kw).is_none()) {
+                // shorthand is an IdentifierReference: a reserved word
+                // (`{ if }`) may not appear, though contextual keywords
+                // (`{ get }`) and escaped contextual spellings can
+                return Err(self.syn_at("invalid shorthand binding pattern", kloc));
             }
             props.push(ObjectPatProp { key, value, default });
             if !self.eat(TokenKind::Comma) {
@@ -1688,7 +1694,16 @@ impl<'a> Parser<'a> {
                 props.push(ObjectProp { key, kind: ObjectPropKind::Value(v) });
             } else {
                 match &key {
-                    PropKey::Ident(a) => props.push(ObjectProp { key: key.clone(), kind: ObjectPropKind::Shorthand(a.clone()) }),
+                    PropKey::Ident(a) => {
+                        // shorthand requires an IdentifierReference (spec
+                        // 13.2.5-1): a reserved word key cannot be shorthand
+                        // (`{ if }` ⇒ SyntaxError); contextual keywords are
+                        // legal IdentifierNames (`{ get }`, `{ \u006c\u0065t }`)
+                        if matches!(tk.kind, TokenKind::Keyword(kw) if contextual(kw).is_none()) {
+                            return Err(self.syn_at(&format!("invalid shorthand property: '{}'", a.as_str()), tk.loc));
+                        }
+                        props.push(ObjectProp { key: key.clone(), kind: ObjectPropKind::Shorthand(a.clone()) })
+                    }
                     _ => return Err(self.syn_at("invalid shorthand property", tk.loc)),
                 }
             }
@@ -1998,6 +2013,16 @@ impl<'a> Parser<'a> {
             return Err(self.syn_at("invalid class field", loc));
         }
         let init = if self.eat(TokenKind::Assign) { Some(self.assign()?) } else { None };
+        if let Some(e) = &init {
+            // Early errors for FieldDefinition (spec 15.7.7 + 10.2.1.3):
+            // field initializers are anonymous functions that may not contain
+            // `arguments` or a `super` *reference* — `typeof super.x` is the
+            // only exception (typeof guards it); nested arrow functions bind
+            // their own `arguments`, but `super` stays lexically the class.
+            if mentions_forbidden_field(e, false) {
+                return Err(self.syn_at("`arguments` or `super` is not allowed in a class field initializer", loc));
+            }
+        }
         self.semi()?;
         Ok(ClassElement { key, kind: ClassElementKind::Field(ClassField { init }), is_static })
     }
@@ -2080,6 +2105,96 @@ fn assign_op_of(k: &TokenKind) -> Option<AssignOp> {
         TokenKind::Assign => Some(AssignOp::Set),
         TokenKind::OpAssign(op) => Some(*op),
         _ => None,
+    }
+}
+
+/// Early-error walker for class field initializers (spec 15.7.7 RS
+/// FieldDefinition + 10.2.1.3, node-verified): the initializer is an
+/// anonymous function body — a bare `arguments` identifier is illegal (until
+/// a nested non-arrow function binds its own), any bare `super` or
+/// `super()` call is illegal, but `super.x` (computed) is legal.
+/// `in_fn` = deeper than the initializer's own scope via a non-arrow
+/// function (which owns `arguments` but not `super`).
+fn mentions_forbidden_field(e: &Expr, in_fn: bool) -> bool {
+    match e {
+        Expr::Ident(a, _) => !in_fn && a.as_str() == "arguments",
+        Expr::Super(_) => true,
+        Expr::This(_) | Expr::NewTarget(_) | Expr::Bool(..) | Expr::Number(..) | Expr::Str(..) | Expr::Null(_) | Expr::RegExp { .. } => false,
+        Expr::Yield { arg, .. } => arg.as_ref().map_or(false, |x| mentions_forbidden_field(x, in_fn)),
+        Expr::Await(x, _) => mentions_forbidden_field(x, in_fn),
+        Expr::Array { items, .. } => items.iter().any(|it| match it {
+            ArrayItem::Expr(x) | ArrayItem::Spread(x) => mentions_forbidden_field(x, in_fn),
+            ArrayItem::Hole => false,
+        }),
+        Expr::Object { props, .. } => props.iter().any(|p| match &p.kind {
+            ObjectPropKind::Value(x) | ObjectPropKind::Spread(x) => mentions_forbidden_field(x, in_fn),
+            ObjectPropKind::Shorthand(_) => false,
+            ObjectPropKind::Getter(f) | ObjectPropKind::Setter(f) => fn_forbidden(f, true),
+            ObjectPropKind::Method(f) => fn_forbidden(f, true),
+        }),
+        Expr::Seq(v, _) => v.iter().any(|x| mentions_forbidden_field(x, in_fn)),
+        Expr::Unary { arg, .. } | Expr::Update { arg, .. } => mentions_forbidden_field(arg, in_fn),
+        Expr::Binary { lhs, rhs, .. } | Expr::Logical { lhs, rhs, .. } => mentions_forbidden_field(lhs, in_fn) || mentions_forbidden_field(rhs, in_fn),
+        Expr::Assign { target, value, .. } => assign_target_forbidden(target, in_fn) || mentions_forbidden_field(value, in_fn),
+        Expr::Cond { cond, cons, alt, .. } => mentions_forbidden_field(cond, in_fn) || mentions_forbidden_field(cons, in_fn) || mentions_forbidden_field(alt, in_fn),
+        Expr::Call { callee, args, .. } => mentions_forbidden_field(callee, in_fn) || args.iter().any(|a| match a {
+            CallArg::Expr(x) | CallArg::Spread(x) => mentions_forbidden_field(x, in_fn),
+        }),
+        Expr::New { callee, args, .. } => mentions_forbidden_field(callee, in_fn) || args.iter().any(|a| match a {
+            CallArg::Expr(x) | CallArg::Spread(x) => mentions_forbidden_field(x, in_fn),
+        }),
+        // super as a member BASE is the legal form; the base itself is a
+        // bare `super` token and NOT descended
+        Expr::Member { obj, prop, .. } => {
+            if matches!(**obj, Expr::Super(_)) {
+                matches!(prop, MemberProp::Expr(boxed) if mentions_forbidden_field(boxed, in_fn))
+            } else {
+                mentions_forbidden_field(obj, in_fn) || matches!(prop, MemberProp::Expr(boxed) if mentions_forbidden_field(boxed, in_fn))
+            }
+        }
+        Expr::Template { exprs, tag, .. } => exprs.iter().any(|x| mentions_forbidden_field(x, in_fn)) || tag.as_ref().map_or(false, |t| mentions_forbidden_field(t, in_fn)),
+        Expr::ImportCall(spec, opts, _) => mentions_forbidden_field(spec, in_fn) || opts.as_ref().map_or(false, |o| mentions_forbidden_field(o, in_fn)),
+        // arrow keeps the enclosing scope (arguments still forbidden); a
+        // non-arrow function binds its own `arguments` but has no home for
+        // `super`, so bare `super` stays illegal inside it
+        Expr::Arrow(f, _) => fn_forbidden(f, false),
+        Expr::Function(f, _) => fn_forbidden(f, true),
+        // a nested class has its own element scoping: not descended (deep)
+        Expr::Class(_, _) => false,
+    }
+}
+
+fn fn_forbidden(f: &FunctionDef, in_fn: bool) -> bool {
+    // defaults are evaluated in the enclosing scope; params bind names, so
+    // `arguments` in an arrow's default is still illegal only if the arrow
+    // is the initializer itself (spec: initializer is one anonymous fn)
+    if f.params.iter().any(|p| match &p.default {
+        Some(d) => mentions_forbidden_field(d, false),
+        None => false,
+    }) {
+        return true;
+    }
+    f.body.stmts.iter().any(|s| stmt_forbidden(s, in_fn))
+}
+
+fn stmt_forbidden(s: &Stmt, in_fn: bool) -> bool {
+    match s {
+        Stmt::Expr { expr, .. } | Stmt::Return { arg: Some(expr), .. } => mentions_forbidden_field(expr, in_fn),
+        Stmt::Throw { arg, .. } => mentions_forbidden_field(arg, in_fn),
+        _ => false,
+    }
+}
+
+fn assign_target_forbidden(t: &AssignTarget, in_fn: bool) -> bool {
+    match t {
+        AssignTarget::Ident(a, _) => !in_fn && a.as_str() == "arguments",
+        AssignTarget::Member { obj, prop, .. } => {
+            if matches!(prop, MemberProp::Private(_)) {
+                return false;
+            }
+            mentions_forbidden_field(obj, in_fn)
+        }
+        AssignTarget::Pattern(_, _) => false,
     }
 }
 

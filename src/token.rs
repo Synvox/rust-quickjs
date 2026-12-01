@@ -318,6 +318,8 @@ pub struct Token {
     pub loc: Loc,
     /// `on new line` flag for ASI.
     pub lf: bool,
+    /// token text contains a `\u` escape (spec 12.6.2.1)
+    pub escaped: bool,
     /// first byte offset of the token in its source (inclusive).
     pub start: u32,
     /// one past the last byte of the token (exclusive).

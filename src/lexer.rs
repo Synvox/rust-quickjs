@@ -15,7 +15,7 @@ use std::rc::Rc;
 
 /// Tokenize a full source into tokens (contract used by the parser).
 pub fn tokenize(src: &str) -> JsResult<Vec<Token>> {
-    Lexer { s: src.as_bytes(), i: 0, line: 1, col: 1, lf: false, toks: Vec::new(), start_line: 1, start_col: 1, start_i: 0, tmpl_head: true, interp: 0, brace_depth: 0, brace_stack: Vec::new() }.run()
+    Lexer { s: src.as_bytes(), i: 0, line: 1, col: 1, lf: false, toks: Vec::new(), start_line: 1, start_col: 1, start_i: 0, start_escaped: false, tmpl_head: true, interp: 0, brace_depth: 0, brace_stack: Vec::new() }.run()
 }
 
 pub fn keyword_of(s: &str) -> Option<Keyword> {
@@ -53,6 +53,8 @@ struct Lexer<'a> {
     start_line: u32,
     start_col: u32,
     start_i: usize,
+    /// identifier text for the token about to be emitted carried a `\u` escape
+    start_escaped: bool,
     /// next template chunk starts a literal (head:true)
     tmpl_head: bool,
     /// number of open `${ ... }` interpolations (nesting-aware)
@@ -82,6 +84,13 @@ fn is_line_terminator(b: u8) -> bool {
 #[inline]
 fn is_line_sep_at(s: &[u8], i: usize) -> bool {
     s.len() >= i + 3 && s[i] == 0xE2 && s[i + 1] == 0x80 && (s[i + 2] == 0xA8 || s[i + 2] == 0xA9)
+}
+/// contextual keywords: legal IdentifierNames today; an escaped spelling is
+/// ALWAYS the identifier (never a syntactic marker). Reserved words (if/
+/// return/var/…) escape to the keyword itself; these do not (node-verified:
+/// `{ g\u0065t x(){} }` is a value property "get x", not a getter).
+fn is_contextual_kw(kw: Keyword) -> bool {
+    matches!(kw, Keyword::Let | Keyword::Static | Keyword::Async | Keyword::Yield | Keyword::Await | Keyword::Of | Keyword::Get | Keyword::Set | Keyword::Implements | Keyword::Interface | Keyword::Package | Keyword::Private | Keyword::Protected | Keyword::Public | Keyword::Using)
 }
 fn is_space(b: u8) -> bool {
     matches!(b, b' ' | b'\t' | 0x0b | 0x0c | 0x0d | 0xa0)
@@ -127,10 +136,13 @@ impl<'a> Lexer<'a> {
     }
     #[inline]
     fn mk(&mut self, kind: TokenKind) {
+        let escaped = self.start_escaped;
+        self.start_escaped = false;
         self.toks.push(Token {
             kind,
             loc: Loc { line: self.start_line, col: self.start_col },
             lf: self.lf,
+            escaped,
             start: self.start_i as u32,
             end: self.i as u32,
         });
@@ -278,10 +290,16 @@ impl<'a> Lexer<'a> {
         Ok(())
     }
 
+    /// An escaped spelling resolves before classification (spec 12.2.2.1,
+    /// node-verified): an escaped RESERVED word IS the keyword (`\u0069f` is
+    /// `if`: rejected wherever an IdentifierName is required, legal as a
+    /// property name); an escaped CONTEXTUAL keyword is a plain
+    /// IdentifierName and never acts as a marker (`g\u0065t` is the field
+    /// named "get", never a getter — the ASI tests pin this).
     fn finish_ident(&mut self, text: &str, escaped: bool) {
-        match if escaped { None } else { Keyword::from_ident(text) } {
-            Some(kw) => self.mk(TokenKind::Keyword(kw)),
-            None => {
+        match Keyword::from_ident(text) {
+            Some(kw) if !escaped || !is_contextual_kw(kw) => self.mk(TokenKind::Keyword(kw)),
+            _ => {
                 let atom = crate::value::Atom(Rc::from(text));
                 self.mk(TokenKind::Ident(atom));
             }
