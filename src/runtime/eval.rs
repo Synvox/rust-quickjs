@@ -189,10 +189,12 @@ pub fn eval_stmt(cx: &mut Context, ec: &mut ExecCtx, st: &Stmt) -> JsResult<JSVa
             let mut child = ec.clone();
             match eval_stmt(cx, &mut child, body) {
                 Ok(v) => Ok(v),
-                // unlabeled `break` targets this label when the body is no loop
-                Err(JsError::Flow(Flow::Break(t))) if t.is_none() || t.as_ref() == Some(label) => Ok(JSValue::Undefined),
+                // only `break <label>` targets the label; an unlabeled `break`
+                // belongs to the innermost enclosing loop and bubbles up
+                // (bug741: `while (i < 3) label: { break }` exits the loop)
+                Err(JsError::Flow(Flow::Break(t))) if t.as_ref() == Some(label) => Ok(JSValue::Undefined),
                 Err(JsError::Flow(f)) => Err(JsError::Flow(f)),
-                Err(e) => Err(e),
+                Err(e) => return Err(e),
             }
         }
         // hoisted into the var scope when the scope is entered

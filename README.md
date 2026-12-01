@@ -21,6 +21,7 @@ Validated continuously against the upstream `quickjs/tests/*.js` corpus
 | JSON / Date | ✅ |
 | TypedArrays / ArrayBuffer (resizable + growable) / DataView / `Atomics` | ✅ |
 | Promise + microtask queue (`then`/`catch`/`finally`/`all`/`allSettled`/`race`/`any`) | ✅ |
+| Explicit Resource Management (`DisposableStack`/`AsyncDisposableStack`/`SuppressedError` runtime API) | ✅ |
 | RegExp engine (backtracking VM, named groups, sticky/unicode; lookbehind + `v`-mode honest `SyntaxError`) | 🚧 |
 | Proxy (get/set/has/deleteProperty/ownKeys/getOwnPropertyDescriptor/isExtensible traps + `Reflect` dispatch + invariant checks; apply/construct traps simplified) | 🚧 |
 | `new Function` constructor (sloppy/strict body parse, `[[HasOwnProperty]]`-clean result) | ✅ |
