@@ -48,6 +48,8 @@ for f in "${files[@]:0:LIMIT}"; do
     # fixtures are support modules for other tests (upstream's runner never
     # executes them standalone); their assertions are exercised by the
     # consumers (bug567.js, module-failed-resolution.js, ...).
+    # (fixture_cyclic_import.js is link-correct even standalone: the loader
+    # binds namespaces at LINK time, before any body evaluates.)
     fixture_*) skip=$((skip+1)); continue ;;
     # 16-bit compiler slot counts: these tests assert that compilation of
     # >65535-variable functions FAILS (quickjs stores slot counts on 16

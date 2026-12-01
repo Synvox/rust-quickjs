@@ -159,6 +159,12 @@ pub struct Context {
     pub module_stack: Vec<Rc<str>>,
     /// live envs of modules currently being instantiated (cycles share it).
     pub(crate) module_envs: std::collections::HashMap<Rc<str>, Rc<crate::runtime::Environment>>,
+    /// parsed programs recorded at LINK time (body evaluation reuses them).
+    pub(crate) module_progs: std::collections::HashMap<Rc<str>, Rc<crate::ast::Program>>,
+    /// modules whose bodies have run (post-order evaluation bookkeeping).
+    pub(crate) module_evaluated: std::collections::HashSet<Rc<str>>,
+    /// stack of modules currently LINKING (link cycle detection).
+    pub(crate) link_stack: Vec<Rc<str>>,
 }
 
 /// One live call frame: name of the callee (`None` when anonymous),
@@ -212,6 +218,9 @@ impl Context {
             module_cache: std::collections::HashMap::new(),
             module_stack: Vec::new(),
             module_envs: std::collections::HashMap::new(),
+            module_progs: std::collections::HashMap::new(),
+            module_evaluated: std::collections::HashSet::new(),
+            link_stack: Vec::new(),
         };
         cx.realm = crate::builtins::create_realm(&mut cx);
         cx

@@ -338,7 +338,7 @@ fn make_namespace(cx: &mut Context, program: &Program, env: &Rc<Environment>) ->
     if let Some(src) = star_source {
         let fname = cx.filename.clone();
         let path = resolve_module_path(cx, &fname, &src);
-        let src_ns = match load_module(cx, &path) {
+        let src_ns = match link_namespace(cx, &path) {
             Ok(v) => v,
             Err(e) => {
                 eprintln!("warning: export * from \"{}\": {}", src, e);
@@ -393,15 +393,15 @@ pub fn resolve_module_path(_cx: &Context, from: &str, spec: &str) -> Rc<str> {
     }
 }
 
-/// Instantiate + evaluate a module program (imports first, depth-first),
-/// returning its live namespace object. Cached by path.
-pub fn eval_module(cx: &mut Context, program: &Program, filename: &str) -> JsResult<JSValue> {
+/// Instantiate a module at LINK time: env with hoisted exports, live
+/// namespace, imports bound — no body evaluation. Spec's bind-before-evaluate
+/// order, so a cyclic partner's body may read this module's namespace.
+fn instantiate_module(cx: &mut Context, program: &Program, filename: &str) -> JsResult<JSValue> {
     if let Some(ns) = cx.module_cache.get(filename) {
         return Ok(ns.clone());
     }
-    if cx.module_stack.iter().any(|f| &**f == filename) {
-        // dependency cycle: return a namespace bound to the live env of the
-        // in-flight instantiation (bindings resolve when initialized)
+    if cx.link_stack.iter().any(|f| &**f == filename) {
+        // cycle: the in-flight instantiation owns the live env
         let env = cx.module_envs.get(filename).cloned().unwrap_or_else(|| {
             let fresh = Environment::new(None, true);
             hoist_var_scope(cx, &program.stmts, &fresh);
@@ -413,12 +413,10 @@ pub fn eval_module(cx: &mut Context, program: &Program, filename: &str) -> JsRes
     let prev_strict = cx.strict;
     cx.filename = Rc::from(filename);
     cx.strict = true;
-    cx.module_stack.push(Rc::from(filename));
-    let body = (|cx: &mut Context| -> JsResult<JSValue> {
+    let r = (|cx: &mut Context| -> JsResult<JSValue> {
         let env = Environment::new(None, true);
         hoist_var_scope(cx, &program.stmts, &env);
-        // module instantiation hoists exported function declarations to the
-        // top (visible through import cycles before body evaluation)
+        // exported function declarations hoist at instantiation (cycles see them)
         for st in &program.stmts {
             if let Stmt::Export { decl, .. } = st {
                 if let ExportDecl::Func(f) = decl {
@@ -430,9 +428,10 @@ pub fn eval_module(cx: &mut Context, program: &Program, filename: &str) -> JsRes
             }
         }
         cx.module_envs.insert(Rc::from(filename), env.clone());
+        cx.link_stack.push(Rc::from(filename));
         for imp in &program.imports {
             let path = resolve_module_path(cx, filename, &imp.source);
-            let ns = load_module(cx, &path)?;
+            let ns = link_namespace(cx, &path)?;
             if let Some(dl) = &imp.default_local {
                 env.define_forward(dl, ns.clone(), Atom::from("default"));
             }
@@ -443,55 +442,115 @@ pub fn eval_module(cx: &mut Context, program: &Program, filename: &str) -> JsRes
                 env.define_forward(local, ns.clone(), imported.clone());
             }
         }
+        cx.link_stack.pop();
         let ns = make_namespace(cx, program, &env);
+        cx.module_cache.insert(Rc::from(filename), ns.clone());
+        Ok(ns)
+    })(cx);
+    cx.strict = prev_strict;
+    cx.filename = prev_file;
+    r
+}
+
+/// Link-only: read + parse + instantiate the module at `path`; the live
+/// namespace may still hold uninitialized bindings until bodies run.
+pub fn link_namespace(cx: &mut Context, path: &str) -> JsResult<JSValue> {
+    if let Some(ns) = cx.module_cache.get(path) {
+        return Ok(ns.clone());
+    }
+    let prog = match cx.module_progs.get(path) {
+        Some(p) => p.clone(),
+        None => {
+            let src = std::fs::read_to_string(path)
+                .map_err(|e| JsError::type_err(format!("cannot open module {}: {}", path, e)))?;
+            let p = Rc::new(crate::parser::parse_script(cx, &src)?);
+            cx.module_progs.insert(Rc::from(path), p.clone());
+            p
+        }
+    };
+    instantiate_module(cx, &prog, path)
+}
+
+/// Evaluate the linked graph rooted at `filename` post-order: a module's
+/// body runs only after every dependency's. Cycles skip (body already on
+/// the stack); failures leave the module un-evaluated so a later load
+/// retries it (upstream stores the error once — documented simplification).
+/// `owned` marks dependency bodies: they get their own `begin_src` window
+/// (the entry file's window is already open from `eval_script`), which is
+/// what scopes the body frame materialized by `tick_frame`.
+fn eval_module_body(cx: &mut Context, filename: &str, owned: bool) -> JsResult<()> {
+    if cx.module_evaluated.contains(filename) {
+        return Ok(());
+    }
+    if cx.module_stack.iter().any(|f| &**f == filename) {
+        return Ok(()); // cycle: body already running
+    }
+    let prog = cx
+        .module_progs
+        .get(filename)
+        .cloned()
+        .ok_or_else(|| JsError::type_err(format!("module not linked: {}", filename)))?;
+    let env = cx
+        .module_envs
+        .get(filename)
+        .cloned()
+        .ok_or_else(|| JsError::type_err(format!("module not linked: {}", filename)))?;
+    if owned {
+        let src = std::fs::read_to_string(filename)
+            .map_err(|e| JsError::type_err(format!("cannot open module {}: {}", filename, e)))?;
+        cx.begin_src(Rc::from(src.as_str()), Rc::from(filename));
+    }
+    let prev_strict = cx.strict;
+    cx.filename = Rc::from(filename);
+    cx.strict = true;
+    cx.module_stack.push(Rc::from(filename));
+    let r = (|cx: &mut Context| -> JsResult<()> {
+        for imp in &prog.imports {
+            let path = resolve_module_path(cx, filename, &imp.source);
+            eval_module_body(cx, &path, true)?;
+        }
         let mut ec = ExecCtx::new(env.clone(), JSValue::Object(cx.realm().global));
         ec.in_strict = true;
-        for st in &program.stmts {
+        for st in &prog.stmts {
             match eval_stmt(cx, &mut ec, st) {
                 Ok(_) => {}
                 Err(JsError::Flow(Flow::Throw(v))) => return Err(JsError::Throw(crate::error::Thrown(v))),
                 Err(e) => return Err(e),
             }
         }
-        Ok(ns)
+        Ok(())
     })(cx);
     cx.module_stack.pop();
-    cx.module_envs.remove(filename);
     cx.strict = prev_strict;
-    cx.filename = prev_file;
-    let ns = body?;
-    cx.module_cache.insert(Rc::from(filename), ns.clone());
-    Ok(ns)
-}
-
-/// Load, instantiate, and evaluate the module at `path`; cached namespace.
-pub fn load_module(cx: &mut Context, path: &str) -> JsResult<JSValue> {
-    if let Some(ns) = cx.module_cache.get(path) {
-        return Ok(ns.clone());
+    if owned {
+        cx.end_src();
     }
-    if cx.module_stack.iter().any(|f| &**f == path) {
-        // cycle through a bare load: read source, parse, return live namespace
-        let src = std::fs::read_to_string(path)
-            .map_err(|e| JsError::type_err(format!("cannot open module {}: {}", path, e)))?;
-        let prog = crate::parser::parse_script(cx, &src)?;
-        let env = cx.module_envs.get(path).cloned().unwrap_or_else(|| {
-            let fresh = Environment::new(None, true);
-            hoist_var_scope(cx, &prog.stmts, &fresh);
-            fresh
-        });
-        let ns = make_namespace(cx, &prog, &env);
-        cx.module_cache.insert(Rc::from(path), ns.clone());
-        return Ok(ns);
+    if r.is_ok() {
+        cx.module_evaluated.insert(Rc::from(filename));
     }
-    let src = std::fs::read_to_string(path)
-        .map_err(|e| JsError::type_err(format!("cannot open module {}: {}", path, e)))?;
-    let prog = crate::parser::parse_script(cx, &src)?;
-    cx.begin_src(Rc::from(""), Rc::from(path));
-    let r = eval_module(cx, &prog, path);
-    cx.end_src();
     r
 }
 
+/// Link + evaluate a module program, returning its live namespace. The
+/// entry's `begin_src` window is the caller's (`eval_script`).
+pub fn eval_module(cx: &mut Context, program: &Program, filename: &str) -> JsResult<JSValue> {
+    cx.module_progs.insert(Rc::from(filename), Rc::new(program.clone()));
+    let ns = instantiate_module(cx, program, filename)?;
+    eval_module_body(cx, filename, false)?;
+    Ok(ns)
+}
+
+/// Load, link, and evaluate the module at `path`; cached namespace.
+pub fn load_module(cx: &mut Context, path: &str) -> JsResult<JSValue> {
+    if cx.module_evaluated.contains(path) {
+        if let Some(ns) = cx.module_cache.get(path) {
+            return Ok(ns.clone());
+        }
+    }
+    link_namespace(cx, path)?;
+    eval_module_body(cx, path, true)?;
+    Ok(cx.module_cache.get(path).cloned().unwrap_or(JSValue::Undefined))
+}
 
 /// Location carried by a statement, for frame ticks / stack rows.
 fn st_loc(st: &crate::ast::Stmt) -> crate::ast::Loc {

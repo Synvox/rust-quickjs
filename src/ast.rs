@@ -14,7 +14,7 @@ impl Loc {
 }
 
 /// A parsed script: top-level statements + global var scope info.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Program {
     pub stmts: Vec<Stmt>,
     pub scope: Rc<FunctionScope>,
