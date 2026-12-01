@@ -77,6 +77,13 @@ struct Parser<'a> {
     names: Vec<Option<String>>,
     nodes: Vec<Node>,
     _src: &'a str,
+    /// quickjs `group_name_scope`: one name may repeat only across
+    /// different alternatives; each `|` bumps the scope, and a named
+    /// capture past scope 255 is "too many named groups" (the same
+    /// 8-bit artifact upstream exposes).
+    scope: usize,
+    named: Vec<(String, usize)>,
+    has_named: bool,
 }
 
 type Pid = u32;
@@ -92,6 +99,9 @@ impl<'a> Parser<'a> {
             names: vec![None],
             nodes: Vec::new(),
             _src: pattern,
+            scope: 0,
+            named: Vec::new(),
+            has_named: false,
         }
     }
 
@@ -136,6 +146,13 @@ impl<'a> Parser<'a> {
     fn parse_disjunction(&mut self) -> Result<Pid, CompileError> {
         let mut branches = vec![self.parse_alternative()?];
         while self.eat('|') {
+            // quickjs re_parse_disjunction: the scope bumps before each
+            // alternative; once it hits the 255 byte cap and anything
+            // named has been seen, compilation stops
+            if self.has_named && self.scope >= 255 {
+                return Err(self.err("too many named groups"));
+            }
+            self.scope += 1;
             branches.push(self.parse_alternative()?);
         }
         if branches.len() == 1 {
@@ -183,10 +200,16 @@ impl<'a> Parser<'a> {
             }
             if self.eat('<') {
                 if self.peek() == Some('=') || self.peek() == Some('!') {
-                    return Err(self.err("invalid capture group name"));
+                    // lookbehind — rejected for parity with QuickJS libregexp
+                    return Err(self.err("lookbehind assertions are not supported"));
                 }
-                // lookbehind — rejected for parity with QuickJS libregexp
-                return Err(self.err("lookbehind assertions are not supported"));
+                // named capture group `(?<name>...)`
+                let name = self.parse_name()?;
+                self.expect('>')?;
+                let idx = self.new_named_group(name)?;
+                let b = self.parse_disjunction()?;
+                self.expect(')')?;
+                return Ok(self.add(NodeKind::Capt { idx, body: b }));
             }
             // inline flags (?imsuy) or (?imsuy:...)
             let mut add = String::new();
@@ -259,6 +282,23 @@ impl<'a> Parser<'a> {
         let idx = self.ncaps;
         self.ncaps += 1;
         self.names.push(name);
+        Ok(idx as u32)
+    }
+
+    /// quickjs `re_parse_disjunction`: alternatives carry increasing name
+    /// scopes — the same name may appear once per alternative, never twice
+    /// inside one. Past scope 255 (the byte-wide counter upstream uses) a
+    /// named capture reports "too many named groups"; before the first `|`
+    /// the scope is 0, so `(?<g>a)(?<g>b)` (same alternative) collides.
+    fn new_named_group(&mut self, name: String) -> Result<u32, CompileError> {
+        if self.named.iter().any(|(n, s)| *s == self.scope && *n == name) {
+            return Err(self.err("duplicate group name"));
+        }
+        self.named.push((name.clone(), self.scope));
+        self.has_named = true;
+        let idx = self.ncaps;
+        self.ncaps += 1;
+        self.names.push(Some(name));
         Ok(idx as u32)
     }
 
