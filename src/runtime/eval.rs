@@ -278,9 +278,43 @@ fn eval_var(cx: &mut Context, ec: &mut ExecCtx, decls: &[VarDeclarator], kind: V
             Some(e) => eval_expr(cx, ec, e)?,
             None => JSValue::Undefined,
         };
+        // NamedEvaluation (spec 10.2.1.3, quickjs-ng OP_set_name): an
+        // anonymous function/class/arrow assigned to a bare Identifier
+        // adopts that name
+        if let (Some(e), AssignTarget::Ident(a, _)) = (&d.init, &d.target) {
+            name_init(cx, e, &v, a.as_str());
+        }
         bind_target(cx, ec, &d.target, v, &scope, mode)?;
     }
     Ok(())
+}
+
+/// NamedEvaluation: if `init` *directly* produces a fresh anonymous
+/// function/arrow/class (spec 10.2.1.3 RS; quickjs-ng emits `OP_set_name`
+/// only for `OP_fclosure`/`OP_define_class`), give it `name`. A comma
+/// expression, conditional, call, etc. never names (the produced object was
+/// created elsewhere or the node is opaque) — pinned by test262's `xCover`
+/// assertions. Non-functions and already-named functions are untouched.
+pub(crate) fn name_init(cx: &mut Context, init: &Expr, v: &JSValue, name: &str) {
+    let nameable = match init {
+        Expr::Function(f, _) => f.name.is_none(),
+        Expr::Arrow(f, _) => f.name.is_none(),
+        Expr::Class(c, _) => c.name.is_none(),
+        _ => false,
+    };
+    if nameable {
+        cx.set_anon_name(v.clone(), name);
+    }
+}
+
+/// Property key rendered for NamedEvaluation / SetFunctionName (spec
+/// 7.11.5.3): a symbol becomes `"[desc]"` (empty when description-less),
+/// everything else stringifies normally.
+pub(crate) fn key_display(cx: &mut Context, key: &JSValue) -> String {
+    if key.as_symbol().is_some() {
+        return format!("[{}]", cx.symbol_desc(key.clone()).unwrap_or(""));
+    }
+    cx.to_string(key.clone()).map(|s| s.to_string()).unwrap_or_default()
 }
 
 /// Bind an [`AssignTarget`] in declaration context (`env` receives slots).
@@ -722,7 +756,7 @@ pub fn eval_expr_link(cx: &mut Context, ec: &mut ExecCtx, e: &Expr) -> JsResult<
                 }
             }
         }
-        Expr::Assign { target, op, value, .. } => eval_assign(cx, ec, target, *op, value),
+        Expr::Assign { target, op, value, lhs_paren, .. } => eval_assign(cx, ec, target, *op, value, *lhs_paren),
         Expr::Cond { cond, cons, alt, .. } => {
             let c = eval_expr_link(cx, ec, cond)?;
             take_bail();
@@ -869,8 +903,12 @@ fn eval_object_literal(cx: &mut Context, ec: &mut ExecCtx, props: &[ObjectProp])
             }
             ObjectPropKind::Value(e) => {
                 let key = obj_key_value(cx, ec, &p.key)?;
-                let hk = cx.to_property_key(key)?;
+                let hk = cx.to_property_key(key.clone())?;
                 let v = eval_expr(cx, ec, e)?;
+                // NamedEvaluation: `{ foo: function(){} }` names from the
+                // key (spec 10.2.1.3); `__proto__` is a proto slot, unnamed
+                let nm = key_display(cx, &key);
+                name_init(cx, e, &v, &nm);
                 cx.define(oo, hk, Prop::data(v, PropFlags::DEFAULT));
             }
             ObjectPropKind::Spread(e) => {
@@ -891,20 +929,28 @@ fn eval_object_literal(cx: &mut Context, ec: &mut ExecCtx, props: &[ObjectProp])
             }
             ObjectPropKind::Getter(def) => {
                 let key = obj_key_value(cx, ec, &p.key)?;
-                let hk = cx.to_property_key(key)?;
+                let hk = cx.to_property_key(key.clone())?;
                 let g = make_method(cx, ec, def, oo);
+                // accessor names carry the mode prefix (spec 10.2.1.3 RS
+                // AnonymousFunctionDefinitions: "get x" / "set x")
+                let nm = format!("get {}", key_display(cx, &key));
+                cx.set_anon_name(g.clone(), &nm);
                 acc.push((hk, g, JSValue::Undefined));
             }
             ObjectPropKind::Setter(def) => {
                 let key = obj_key_value(cx, ec, &p.key)?;
-                let hk = cx.to_property_key(key)?;
+                let hk = cx.to_property_key(key.clone())?;
                 let s = make_method(cx, ec, def, oo);
+                let nm = format!("set {}", key_display(cx, &key));
+                cx.set_anon_name(s.clone(), &nm);
                 acc.push((hk, JSValue::Undefined, s));
             }
             ObjectPropKind::Method(def) => {
                 let key = obj_key_value(cx, ec, &p.key)?;
-                let hk = cx.to_property_key(key)?;
+                let hk = cx.to_property_key(key.clone())?;
                 let f = make_method(cx, ec, def, oo);
+                let nm = key_display(cx, &key);
+                cx.set_anon_name(f.clone(), &nm);
                 cx.define(oo, hk, Prop::data(f, PropFlags::DEFAULT));
             }
         }
@@ -1170,7 +1216,7 @@ fn strict_eq(l: &JSValue, r: &JSValue) -> bool {
 
 // ——— assignment ———
 
-fn eval_assign(cx: &mut Context, ec: &mut ExecCtx, target: &AssignTarget, op: AssignOp, value: &Expr) -> JsResult<JSValue> {
+fn eval_assign(cx: &mut Context, ec: &mut ExecCtx, target: &AssignTarget, op: AssignOp, value: &Expr, lhs_paren: bool) -> JsResult<JSValue> {
     // logical assignment short-circuits before the rhs is evaluated
     match op {
         AssignOp::And | AssignOp::Or | AssignOp::Coalesce => {
@@ -1187,6 +1233,15 @@ fn eval_assign(cx: &mut Context, ec: &mut ExecCtx, target: &AssignTarget, op: As
         _ => {}
     }
     let rv = eval_expr(cx, ec, value)?;
+    // NamedEvaluation (spec 10.2.1.3): `x = function(){}` and the logical
+    // assignments name an anonymous function from a bare Identifier target.
+    // A MemberExpression target names only its setter, never the function
+    // (`o.foo = function(){}` stays anonymous), so naming is Ident-only.
+    if !lhs_paren {
+        if let AssignTarget::Ident(a, _) = target {
+            name_init(cx, value, &rv, a.as_str());
+        }
+    }
     if op == AssignOp::Set {
         return store_target(cx, ec, target, rv.clone()).map(|()| rv);
     }
@@ -1764,16 +1819,21 @@ fn eval_class(cx: &mut Context, ec: &mut ExecCtx, c: &ClassDecl) -> JsResult<JSV
             continue;
         }
         let target = if el.is_static { ctor_o } else { proto_o };
-        let key = match &el.key {
-            PropKey::Private(a) => HeapKey::Atom(private_atom(cx, a)),
+        let (key, disp) = match &el.key {
+            PropKey::Private(a) => (HeapKey::Atom(private_atom(cx, a)), format!("#{}", a.as_str())),
             k => {
                 let kv = obj_key_value(cx, ec, k)?;
-                cx.to_property_key(kv)?
+                let s = key_display(cx, &kv);
+                (cx.to_property_key(kv)?, s)
             }
         };
         match &el.kind {
             ClassElementKind::Method(m) => {
                 let f = make_method(cx, ec, m, target);
+                // method names adopt the key (spec 10.2.1.3 RS
+                // AnonymousFunctionDefinitions): literal names are already
+                // baked by the parser, computed/private/symbol here
+                cx.set_anon_name(f.clone(), &disp);
                 // private methods are non-writable, non-enumerable,
                 // non-configurable (spec 15.7.1.3 RS AddNonEnumerableProperty);
                 // public methods are writable+configurable, hidden
@@ -1786,6 +1846,8 @@ fn eval_class(cx: &mut Context, ec: &mut ExecCtx, c: &ClassDecl) -> JsResult<JSV
             }
             ClassElementKind::Getter(m) => {
                 let f = make_method(cx, ec, m, target);
+                let nm = format!("get {}", disp);
+                cx.set_anon_name(f.clone(), &nm);
                 if el.is_static {
                     stat_acc.push((key, f, JSValue::Undefined));
                 } else {
@@ -1794,6 +1856,8 @@ fn eval_class(cx: &mut Context, ec: &mut ExecCtx, c: &ClassDecl) -> JsResult<JSV
             }
             ClassElementKind::Setter(m) => {
                 let f = make_method(cx, ec, m, target);
+                let nm = format!("set {}", disp);
+                cx.set_anon_name(f.clone(), &nm);
                 if el.is_static {
                     stat_acc.push((key, JSValue::Undefined, f));
                 } else {
@@ -1817,18 +1881,23 @@ fn eval_class(cx: &mut Context, ec: &mut ExecCtx, c: &ClassDecl) -> JsResult<JSV
         }
         match &el.kind {
             ClassElementKind::Field(f) => {
-                let key = match &el.key {
-                    PropKey::Private(a) => HeapKey::Atom(private_atom(cx, a)),
+                let (key, disp) = match &el.key {
+                    PropKey::Private(a) => (HeapKey::Atom(private_atom(cx, a)), format!("#{}", a.as_str())),
                     k => {
                         let kv = obj_key_value(cx, ec, k)?;
-                        cx.to_property_key(kv)?
+                        let s = key_display(cx, &kv);
+                        (cx.to_property_key(kv)?, s)
                     }
                 };
                 let v = match &f.init {
                     Some(e) => {
                         let mut child = ec.clone();
                         child.this = ctor.clone();
-                        eval_expr(cx, &mut child, e)?
+                        let vv = eval_expr(cx, &mut child, e)?;
+                        // field NamedEvaluation (spec 10.2.1.3): the anonymous
+                        // initializer adopts the field key
+                        name_init(cx, e, &vv, &disp);
+                        vv
                     }
                     None => JSValue::Undefined,
                 };
@@ -1866,6 +1935,7 @@ fn field_initializers(c: &ClassDecl, loc: crate::ast::Loc) -> JsResult<Vec<Stmt>
                     // `this.undefined` binds the real undefined global
                     value: Box::new(Expr::Ident(Atom::from("undefined"), loc)),
                     loc,
+                    lhs_paren: false,
                 },
                 loc,
             });
@@ -1876,6 +1946,7 @@ fn field_initializers(c: &ClassDecl, loc: crate::ast::Loc) -> JsResult<Vec<Stmt>
                         op: AssignOp::Set,
                         value: Box::new(init.clone()),
                         loc,
+                        lhs_paren: false,
                     },
                     loc,
                 });
@@ -2140,7 +2211,7 @@ mod tests {
         assign(AssignOp::Set, name, v)
     }
     fn assign(op: AssignOp, name: &str, v: Expr) -> Expr {
-        Expr::Assign { target: Box::new(AssignTarget::Ident(Atom::from(name), L)), op, value: Box::new(v), loc: L }
+        Expr::Assign { target: Box::new(AssignTarget::Ident(Atom::from(name), L)), op, value: Box::new(v), loc: L, lhs_paren: false }
     }
     fn set_mem(obj: Expr, prop: &str, v: Expr) -> Expr {
         Expr::Assign {
@@ -2148,10 +2219,11 @@ mod tests {
             op: AssignOp::Set,
             value: Box::new(v),
             loc: L,
+            lhs_paren: false,
         }
     }
     fn assign_pat(p: Pattern, v: Expr) -> Expr {
-        Expr::Assign { target: Box::new(AssignTarget::Pattern(p, L)), op: AssignOp::Set, value: Box::new(v), loc: L }
+        Expr::Assign { target: Box::new(AssignTarget::Pattern(p, L)), op: AssignOp::Set, value: Box::new(v), loc: L, lhs_paren: false }
     }
     fn arr(items: Vec<ArrayItem>) -> Expr {
         Expr::Array { items, loc: L }

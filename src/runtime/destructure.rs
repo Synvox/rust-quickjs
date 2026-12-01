@@ -146,7 +146,17 @@ fn bind_item(cx: &mut Context, ec: &mut ExecCtx, item: &PatternItem, v: JSValue,
         PatternItem::Hole => Ok(()),
         PatternItem::Pat(p) => bind_pattern(cx, ec, p, v, env, mode),
         PatternItem::Default { target, default } => {
-            let v = if v.is_undefined() { ev(cx, ec, default)? } else { v };
+            let dflt = v.is_undefined();
+            let v = if dflt { ev(cx, ec, default)? } else { v };
+            // NamedEvaluation (spec 10.2.1.3): `[x = function(){}]` names
+            // the anonymous initializer from its SingleNameBinding target —
+            // only when the default actually ran (the object was freshly
+            // created in that position)
+            if dflt {
+                if let Pattern::Ident(a) = target {
+                    crate::runtime::eval::name_init(cx, default, &v, a.as_str());
+                }
+            }
             bind_pattern(cx, ec, target, v, env, mode)
         }
     }
@@ -158,11 +168,29 @@ fn bind_obj_prop(cx: &mut Context, ec: &mut ExecCtx, pp: &ObjectPatProp, obj: JS
     let hk = cx.to_property_key(key.clone())?;
     used.retain(|u| *u != hk);
     used.push(hk);
-    let v = cx.get(obj, key)?;
+    let got = cx.get(obj, key)?;
+    let used_default = got.is_undefined() && pp.default.is_some();
     let v = match &pp.default {
-        Some(d) if v.is_undefined() => ev(cx, ec, d)?,
-        _ => v,
+        Some(d) if got.is_undefined() => ev(cx, ec, d)?,
+        _ => got,
     };
+    // NamedEvaluation (spec 10.2.1.3): a default that *runs* and yields a
+    // fresh anonymous function names it after its SingleNameBinding — the
+    // target identifier (`{k: x = fn}` → "x") or, for shorthand
+    // `{x = fn}`, the key itself
+    if used_default {
+        if let Some(d) = &pp.default {
+            match &pp.value {
+                Some(Expr::Ident(a, _)) => crate::runtime::eval::name_init(cx, d, &v, a.as_str()),
+                Some(_) => {}
+                None => {
+                    if let PropKey::Ident(a) = &pp.key {
+                        crate::runtime::eval::name_init(cx, d, &v, a.as_str());
+                    }
+                }
+            }
+        }
+    }
     match &pp.value {
         Some(inner) => bind_expr_pat(cx, ec, inner, v, env, mode),
         None => match &pp.key {

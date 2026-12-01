@@ -1130,6 +1130,29 @@ impl Context {
         self.define(o, k, Prop::data(value, flags));
     }
 
+    /// NamedEvaluation of anonymous functions (spec 10.2.1.3 RS
+    /// AnonymousFunctionDefinitions): an anonymous function created in an
+    /// inferring position (`var x = function(){}`, `{ foo: function(){} }`,
+    /// `{ foo(){} }`, `class { foo = function(){} }`, `{foo = fn}` in
+    /// destructuring/params, …) receives `name` as its `name` own property
+    /// (non-enumerable, configurable, non-writable — matching the slot the
+    /// creation site wrote). Non-functions and already-named functions are
+    /// left untouched.
+    pub fn set_anon_name(&mut self, v: JSValue, name: &str) {
+        let Some(o) = v.as_object() else { return };
+        if !matches!(self.heap.get(o), Some(ObjectData::Function { .. })) {
+            return;
+        }
+        let nk = PropKey::Atom(self.intern("name"));
+        let anon = match self.get_own_prop_with(o, &nk) {
+            Some(Prop::Data { value: JSValue::Str(s), .. }) => s.is_empty(),
+            _ => false,
+        };
+        if anon {
+            self.define(o, nk, Prop::data(JSValue::Str(Rc::from(name)), PropFlags { writable: false, enumerable: false, configurable: true }));
+        }
+    }
+
     pub fn define_accessor(&mut self, o: JSObject, k: PropKey, get: JSValue, set: JSValue, flags: PropFlags) {
         self.define(o, k, Prop::accessor(get, set, flags));
     }

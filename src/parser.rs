@@ -976,13 +976,17 @@ impl<'a> Parser<'a> {
             return Ok(arrow);
         }
         let saved_no_in = self.no_in;
+        let lhs_start_paren = self.at(TokenKind::LParen);
         let lhs = self.conditional()?;
         if let Some(op) = assign_op_of(&self.cur().kind) {
+            // a parenthesized LHS disables NamedEvaluation (spec 13.15.1 RS,
+            // node-verified: `(fn) = function(){}` leaves fn.name === "")
+            let lhs_paren = lhs_start_paren;
             let loc = self.bump().loc;
             let target = to_assign_target(lhs)?;
             let value = self.assign()?;
             self.no_in = saved_no_in;
-            return Ok(Expr::Assign { target: Box::new(target), op, value: Box::new(value), loc });
+            return Ok(Expr::Assign { target: Box::new(target), op, value: Box::new(value), loc, lhs_paren });
         }
         Ok(lhs)
     }
@@ -2282,6 +2286,7 @@ fn pattern_as_expr(p: &Pattern, loc: Loc) -> Expr {
                         op: AssignOp::Set,
                         value: Box::new(default.clone()),
                         loc,
+                        lhs_paren: false,
                     })),
                     PatternItem::Hole => out.push(ArrayItem::Hole),
                 }
@@ -2302,6 +2307,7 @@ fn pattern_as_expr(p: &Pattern, loc: Loc) -> Expr {
                                 op: AssignOp::Set,
                                 value: Box::new(d.clone()),
                                 loc,
+                                lhs_paren: false,
                             }),
                             None => ObjectPropKind::Value(v.clone()),
                         };
@@ -2315,6 +2321,7 @@ fn pattern_as_expr(p: &Pattern, loc: Loc) -> Expr {
                                     op: AssignOp::Set,
                                     value: Box::new(d.clone()),
                                     loc,
+                                    lhs_paren: false,
                                 }),
                                 None => ObjectPropKind::Shorthand(a.clone()),
                             };

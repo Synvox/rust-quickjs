@@ -47,7 +47,11 @@ pub enum Expr {
     Update { prefix: bool, inc: bool, arg: Box<Expr>, loc: Loc },
     Binary { op: BinaryOp, lhs: Box<Expr>, rhs: Box<Expr>, loc: Loc },
     Logical { op: LogicalOp, lhs: Box<Expr>, rhs: Box<Expr>, loc: Loc },
-    Assign { target: Box<AssignTarget>, op: AssignOp, value: Box<Expr>, loc: Loc },
+    /// `lhs_paren` records a parenthesized target (`(fn) = function(){}`),
+    /// which DISABLES NamedEvaluation for a fresh anonymous function
+    /// (spec 13.15.1 RS, node-verified); the parens stay transparent
+    /// everywhere else.
+    Assign { target: Box<AssignTarget>, op: AssignOp, value: Box<Expr>, loc: Loc, lhs_paren: bool },
     Cond { cond: Box<Expr>, cons: Box<Expr>, alt: Box<Expr>, loc: Loc },
     Call { callee: Box<Expr>, args: Vec<CallArg>, optional: bool, loc: Loc },
     New { callee: Box<Expr>, args: Vec<CallArg>, loc: Loc },
