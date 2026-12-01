@@ -45,6 +45,10 @@ for f in "${files[@]:0:LIMIT}"; do
   name="$(basename "$f")"
   case "$name" in
     assert.js|microbench.js) continue ;;
+    # fixtures are support modules for other tests (upstream's runner never
+    # executes them standalone); their assertions are exercised by the
+    # consumers (bug567.js, module-failed-resolution.js, ...).
+    fixture_*) skip=$((skip+1)); continue ;;
   esac
   # out of scope: std/os modules, BigInt, WeakRef/FinalizationRegistry, async-await, generators
   if grep -qE "qjs:std|qjs:os|from ['\"]std|from ['\"]os|BigInt|WeakRef|FinalizationRegistry|for await|async function|await |function[[:space:]]*\*|\byield\b" "$f" 2>/dev/null; then

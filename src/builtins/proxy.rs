@@ -9,11 +9,17 @@
 //! route through [`trapped_keys`] so a failing `ownKeys` trap surfaces as a
 //! TypeError instead of an empty list.
 //!
-//! Deviations (untested by bug1305/bug1628, left unimplemented): `apply`/
-//! `construct` traps (a function-target proxy is not callable/constructible
-//! through the proxy), revocable proxies, and the full invariant checks on
-//! `ownKeys`/`getOwnPropertyDescriptor` results (duplicate keys,
-//! non-configurable target keys, non-extensible targets).
+//! Every invariant check runs against the *observable* target: target
+//! descriptor reads go through the target's own `getOwnPropertyDescriptor`
+//! trap and extensibility through `IsExtensible` (bug1626) — a proxy target
+//! is seen exactly as ES2020 10.5 prescribes. A present-but-non-callable
+//! trap is not silently skipped: it is called, and calling a non-function
+//! raises the spec TypeError.
+//!
+//! Deviations (untested by bug1305/bug1626/bug1628, left unimplemented):
+//! `apply`/`construct` traps (a function-target proxy is not
+//! callable/constructible through the proxy), revocable proxies, and
+//! `getPrototypeOf`/`setPrototypeOf`/`preventExtensions` trap dispatch.
 
 use crate::builtins::attach_ctor;
 use crate::context::{Context, Realm};
@@ -63,27 +69,439 @@ pub(crate) fn key_value(k: &PropKey) -> JSValue {
     }
 }
 
-/// `handler[name]` → `Some(fn)` when callable; absent/null/any non-callable
-/// value → `None` (trap skipped, ordinary target behavior — per engine
-/// contract, non-callable traps do not throw).
-pub(crate) fn get_trap(cx: &mut Context, proxy: JSObject, name: &str) -> JsResult<Option<JSObject>> {
+/// `handler[name]` → `Some(value)` when a trap is *present*; absent or
+/// `null` → `None` (ordinary target behavior, per quickjs-ng: `null` reads
+/// as no trap). A present-but-non-callable value stays `Some`: it is
+/// passed to `Context::call`, which raises the spec TypeError — a lying
+/// handler cannot be silently ignored (bug1626).
+pub(crate) fn get_trap(cx: &mut Context, proxy: JSObject, name: &str) -> JsResult<Option<JSValue>> {
     let (_, handler) = match parts(cx, proxy) {
         Some(p) => p,
         None => return Ok(None),
     };
     let m = cx.get(JSValue::Object(handler), JSValue::from(name))?;
-    match m.as_object() {
-        Some(fo) if cx.is_callable(fo) => Ok(Some(fo)),
-        _ => Ok(None),
+    if m.is_undefined() || m.is_null() {
+        return Ok(None);
+    }
+    Ok(Some(m))
+}
+
+/// Attrs of a materialized descriptor, for invariant checks.
+pub(crate) struct Desc {
+    pub configurable: bool,
+    pub enumerable: bool,
+    pub writable: bool,
+    pub getset: bool,
+    pub getter: JSValue,
+    pub setter: JSValue,
+    pub value: JSValue,
+}
+
+/// The own descriptor attrs of `o` (trap-aware: `cx.get_own_descriptor` runs
+/// a proxy target's `getOwnPropertyDescriptor` trap, exactly as the spec's
+/// invariant checks demand). `None` = absent.
+pub(crate) fn desc_of(cx: &mut Context, o: JSObject, k: &PropKey) -> JsResult<Option<Desc>> {
+    let d = cx.get_own_descriptor(o, key_value(k))?;
+    let ro = match d.as_object() {
+        Some(ro) => ro,
+        None => return Ok(None),
+    };
+    let rv = JSValue::Object(ro);
+    let b = |cx: &mut Context, n: &str| -> JsResult<bool> {
+        Ok(Context::to_boolean(cx.get(rv.clone(), JSValue::from(n))?))
+    };
+    let getter = cx.get(rv.clone(), JSValue::from("get"))?;
+    let setter = cx.get(rv.clone(), JSValue::from("set"))?;
+    Ok(Some(Desc {
+        configurable: b(cx, "configurable")?,
+        enumerable: b(cx, "enumerable")?,
+        writable: b(cx, "writable")?,
+        getset: !(getter.is_undefined() && setter.is_undefined()),
+        getter,
+        setter,
+        value: cx.get(rv, JSValue::from("value"))?,
+    }))
+}
+
+/// `IsExtensible(target)` (ES2020 7.3.11): dispatched through the target's
+/// own `isExtensible` trap — the target may itself be a proxy whose trap is
+/// observable, lies (`proxy: inconsistent isExtensible`) or throws (bug1626).
+pub(crate) fn is_extensible_trapped(cx: &mut Context, o: JSObject) -> JsResult<bool> {
+    match parts(cx, o) {
+        None => Ok(cx.raw_extensible(o)),
+        Some((t, h)) => match get_trap(cx, o, "isExtensible")? {
+            None => is_extensible_trapped(cx, t),
+            Some(f) => {
+                let res = Context::to_boolean(cx.call(f, JSValue::Object(h), &[JSValue::Object(t)])?);
+                let actual = is_extensible_trapped(cx, t)?;
+                if res != actual {
+                    return Err(JsError::type_err("proxy: inconsistent isExtensible"));
+                }
+                Ok(res)
+            }
+        },
     }
 }
+
+/// quickjs-ng `check_define_prop_flags`: a non-configurable target property
+/// cannot become configurable, change enumerability, switch between data and
+/// accessor, or turn non-writable into writable.
+fn check_desc_compat(t: &Desc, r: &Desc) -> bool {
+    if !t.configurable {
+        if r.configurable || r.enumerable != t.enumerable || r.getset != t.getset {
+            return false;
+        }
+        if !r.getset && !t.writable && r.writable {
+            return false;
+        }
+    }
+    true
+}
+
+/// [[Get]] with post-trap invariants (quickjs-ng `js_proxy_get`).
+pub(crate) fn trapped_get(cx: &mut Context, o: JSObject, k: &PropKey, receiver: JSValue) -> JsResult<JSValue> {
+    let (t, h) = match parts(cx, o) {
+        Some(p) => p,
+        None => return cx.get_obj(o, key_value(k)),
+    };
+    match get_trap(cx, o, "get")? {
+        None => cx.get_obj(t, key_value(k)),
+        Some(f) => {
+            let ret = cx.call(f, JSValue::Object(h), &[JSValue::Object(t), key_value(k), receiver])?;
+            if let Some(d) = desc_of(cx, t, k)? {
+                if !d.getset && !d.configurable && !d.writable && !ret.same_value(&d.value) {
+                    return Err(JsError::type_err("proxy: inconsistent get"));
+                }
+                if d.getset && !d.configurable && d.getter.is_undefined() && !ret.is_undefined() {
+                    return Err(JsError::type_err("proxy: inconsistent get"));
+                }
+            }
+            Ok(ret)
+        }
+    }
+}
+
+/// [[Set]] with post-trap invariants and quickjs-ng's falsish message.
+fn trapped_set_inner(cx: &mut Context, o: JSObject, k: &PropKey, value: JSValue, receiver: JSValue, strict: bool) -> JsResult<bool> {
+    let (t, h) = match parts(cx, o) {
+        Some(p) => p,
+        None => {
+            cx.set_obj(o, key_value(k), value, strict)?;
+            return Ok(true);
+        }
+    };
+
+    match get_trap(cx, o, "set")? {
+        None => {
+            cx.set_obj(t, key_value(k), value, strict)?;
+            Ok(true)
+        }
+        Some(f) => {
+            let r = cx.call(f, JSValue::Object(h), &[JSValue::Object(t), key_value(k), value.clone(), receiver])?;
+            if !Context::to_boolean(r) {
+                if strict {
+                    return Err(JsError::type_err("proxy: cannot set property"));
+                }
+                return Ok(false);
+            }
+            if let Some(d) = desc_of(cx, t, k)? {
+                if !d.getset && !d.configurable && !d.writable && !value.same_value(&d.value) {
+                    return Err(JsError::type_err("proxy: inconsistent set"));
+                }
+                if d.getset && !d.configurable && d.setter.is_undefined() {
+                    return Err(JsError::type_err("proxy: inconsistent set"));
+                }
+            }
+            Ok(true)
+        }
+    }
+}
+
+/// [[Set]] for `set_obj` (assignment semantics: falsish trap throws strict).
+pub(crate) fn trapped_set(cx: &mut Context, o: JSObject, k: &PropKey, value: JSValue, receiver: JSValue, strict: bool) -> JsResult<()> {
+    trapped_set_inner(cx, o, k, value, receiver, strict).map(|_| ())
+}
+
+/// [[Set]] for `Reflect.set` (returns success; falsish trap never throws).
+pub(crate) fn trapped_set_v(cx: &mut Context, o: JSObject, k: &PropKey, value: JSValue, receiver: JSValue) -> JsResult<bool> {
+    trapped_set_inner(cx, o, k, value, receiver, false)
+}
+
+/// [[HasProperty]] with post-trap invariants: a falsy trap may not hide a
+/// non-configurable target property, and a non-extensible target may not
+/// deny a key it has. Target checks run through the trap-aware descriptor
+/// read and `IsExtensible` (bug1626's prescribed trap order).
+pub(crate) fn trapped_has(cx: &mut Context, o: JSObject, k: &PropKey) -> JsResult<bool> {
+    let (t, h) = match parts(cx, o) {
+        Some(p) => p,
+        None => return cx.has(JSValue::Object(o), key_value(k)),
+    };
+    match get_trap(cx, o, "has")? {
+        None => cx.has(JSValue::Object(t), key_value(k)),
+        Some(f) => {
+            let ret = Context::to_boolean(cx.call(f, JSValue::Object(h), &[JSValue::Object(t), key_value(k)])?);
+            if ret {
+                return Ok(true);
+            }
+            if let Some(d) = desc_of(cx, t, k)? {
+                if !d.configurable {
+                    return Err(JsError::type_err("proxy: inconsistent has"));
+                }
+                if !is_extensible_trapped(cx, t)? {
+                    return Err(JsError::type_err("proxy: inconsistent has"));
+                }
+            }
+            Ok(false)
+        }
+    }
+}
+
+/// [[Delete]] with post-trap invariants (quickjs-ng order: target flags,
+/// then `IsExtensible`, only when the trap said yes and the key exists).
+pub(crate) fn trapped_delete(cx: &mut Context, o: JSObject, k: &PropKey, strict: bool) -> JsResult<bool> {
+    let (t, h) = match parts(cx, o) {
+        Some(p) => p,
+        None => return cx.delete(o, key_value(k), strict),
+    };
+    match get_trap(cx, o, "deleteProperty")? {
+        None => cx.delete(t, key_value(k), strict),
+        Some(f) => {
+            let ok = Context::to_boolean(cx.call(f, JSValue::Object(h), &[JSValue::Object(t), key_value(k)])?);
+            if !ok {
+                if strict {
+                    return Err(JsError::type_err("'deleteProperty' on proxy: trap returned falsish for property"));
+                }
+                return Ok(false);
+            }
+            if let Some(d) = desc_of(cx, t, k)? {
+                if !d.configurable {
+                    return Err(JsError::type_err("proxy: inconsistent deleteProperty"));
+                }
+                if !is_extensible_trapped(cx, t)? {
+                    return Err(JsError::type_err("proxy: inconsistent deleteProperty"));
+                }
+            }
+            Ok(true)
+        }
+    }
+}
+
+/// [[GetOwnProperty]] with quickjs-ng's invariant suite: primitive trap
+/// results throw; `undefined` may not hide a non-configurable key nor a key
+/// of a non-extensible target; the normalized result must be compatible with
+/// the target descriptor — or the target extensible when the key is absent.
+pub(crate) fn trapped_gopd(cx: &mut Context, o: JSObject, k: &PropKey) -> JsResult<JSValue> {
+    let (t, h) = match parts(cx, o) {
+        Some(p) => p,
+        None => return cx.get_own_descriptor(o, key_value(k)),
+    };
+    match get_trap(cx, o, "getOwnPropertyDescriptor")? {
+        None => cx.get_own_descriptor(t, key_value(k)),
+        Some(f) => {
+            let r = cx.call(f, JSValue::Object(h), &[JSValue::Object(t), key_value(k)])?;
+            if !(r.is_undefined() || r.is_object()) {
+                return Err(JsError::type_err("proxy: inconsistent getOwnPropertyDescriptor"));
+            }
+            let td = desc_of(cx, t, k)?;
+            if r.is_undefined() {
+                if let Some(d) = &td {
+                    if !d.configurable {
+                        return Err(JsError::type_err("proxy: inconsistent getOwnPropertyDescriptor"));
+                    }
+                    if !is_extensible_trapped(cx, t)? {
+                        return Err(JsError::type_err("proxy: inconsistent getOwnPropertyDescriptor"));
+                    }
+                }
+                return Ok(JSValue::Undefined);
+            }
+            let nd = normalize_descriptor(cx, r)?;
+            let no = nd.as_object().unwrap();
+            let nv = JSValue::Object(no);
+            let b = |cx: &mut Context, n: &str| -> JsResult<bool> {
+                Ok(Context::to_boolean(cx.get(nv.clone(), JSValue::from(n))?))
+            };
+            let getter = cx.get(nv.clone(), JSValue::from("get"))?;
+            let setter = cx.get(nv.clone(), JSValue::from("set"))?;
+            let rd = Desc {
+                configurable: b(cx, "configurable")?,
+                enumerable: b(cx, "enumerable")?,
+                writable: b(cx, "writable")?,
+                getset: !(getter.is_undefined() && setter.is_undefined()),
+                getter,
+                setter,
+                value: cx.get(nv, JSValue::from("value"))?,
+            };
+            match &td {
+                Some(d) => {
+                    // the normalized result always reports C/E attrs (quickjs
+                    // flags them HAS_CONFIGURABLE|HAS_ENUMERABLE here)
+                    if !check_desc_compat(d, &rd) {
+                        return Err(JsError::type_err("proxy: inconsistent getOwnPropertyDescriptor"));
+                    }
+                }
+                None => {
+                    if !is_extensible_trapped(cx, t)? {
+                        return Err(JsError::type_err("proxy: inconsistent getOwnPropertyDescriptor"));
+                    }
+                }
+            }
+            if !rd.configurable {
+                match &td {
+                    Some(d) if !d.configurable => {
+                        if !(rd.getset || rd.writable) && d.writable {
+                            return Err(JsError::type_err("proxy: inconsistent getOwnPropertyDescriptor"));
+                        }
+                    }
+                    _ => {
+                        return Err(JsError::type_err("proxy: inconsistent getOwnPropertyDescriptor"));
+                    }
+                }
+            }
+            Ok(nd)
+        }
+    }
+}
+
+/// [[DefineOwnProperty]] with quickjs-ng's invariant suite: a falsish trap
+/// result throws (`Reflect.defineProperty` is strict); truthy results are
+/// checked against the *trap-aware* target descriptor plus `IsExtensible`
+/// (bug1626). The trap itself owns the write — the engine never touches the
+/// target after the trap said yes.
+pub(crate) fn trapped_define(cx: &mut Context, o: JSObject, k: &PropKey, desc: JSValue) -> JsResult<bool> {
+    let (t, h) = match parts(cx, o) {
+        Some(p) => p,
+        None => {
+            cx.define_property_js(o, key_value(k), desc)?;
+            return Ok(true);
+        }
+    };
+    match get_trap(cx, o, "defineProperty")? {
+        None => {
+            cx.define_property_js(t, key_value(k), desc)?;
+            Ok(true)
+        }
+        Some(f) => {
+            let r = cx.call(f, JSValue::Object(h), &[JSValue::Object(t), key_value(k), desc.clone()])?;
+            if !Context::to_boolean(r) {
+                return Err(JsError::type_err("proxy: defineProperty exception"));
+            }
+            let td = desc_of(cx, t, k)?;
+            let ext = is_extensible_trapped(cx, t)?;
+            let dobj = cx.to_object(desc)?;
+            let rv = JSValue::Object(dobj);
+            let hv = |cx: &mut Context, n: &str| -> JsResult<(bool, bool)> {
+                let h = cx.has(rv.clone(), JSValue::from(n))?;
+                let b = Context::to_boolean(cx.get(rv.clone(), JSValue::from(n))?);
+                Ok((h, b))
+            };
+            let (has_cnf, cnf) = hv(cx, "configurable")?;
+            let (has_enu, enu) = hv(cx, "enumerable")?;
+            let (has_val, val) = hv(cx, "value")?;
+            let (has_wri, wri) = hv(cx, "writable")?;
+            let has_get = cx.has(rv.clone(), JSValue::from("get"))?;
+            let has_set = cx.has(rv, JSValue::from("set"))?;
+            let setting_not_configurable = has_cnf && !cnf;
+            match &td {
+                None => {
+                    if !ext || setting_not_configurable {
+                        return Err(JsError::type_err("proxy: inconsistent defineProperty"));
+                    }
+                }
+                Some(d) => {
+                    let getter = cx.get(JSValue::Object(dobj), JSValue::from("get"))?;
+                    let setter = cx.get(JSValue::Object(dobj), JSValue::from("set"))?;
+                    let rd = Desc {
+                        configurable: if has_cnf { cnf } else { d.configurable },
+                        enumerable: if has_enu { enu } else { d.enumerable },
+                        writable: if has_wri { wri } else { d.writable },
+                        getset: has_get || has_set,
+                        getter,
+                        setter,
+                        value: cx.get(JSValue::Object(dobj), JSValue::from("value"))?,
+                    };
+                    if !check_desc_compat(d, &rd) || (d.configurable && setting_not_configurable) {
+                        return Err(JsError::type_err("proxy: inconsistent defineProperty"));
+                    }
+                    if has_get || has_set {
+                        if d.getset && !d.configurable {
+                            if has_get && !rd.getter.same_value(&d.getter) {
+                                return Err(JsError::type_err("proxy: inconsistent defineProperty"));
+                            }
+                            if has_set && !rd.setter.same_value(&d.setter) {
+                                return Err(JsError::type_err("proxy: inconsistent defineProperty"));
+                            }
+                        }
+                    } else if has_val {
+                        if d.writable && !d.configurable && !wri {
+                            return Err(JsError::type_err("proxy: inconsistent defineProperty"));
+                        }
+                        if !d.configurable && !d.writable && !cx.get(JSValue::Object(dobj), JSValue::from("value"))?.same_value(&d.value) {
+                            return Err(JsError::type_err("proxy: inconsistent defineProperty"));
+                        }
+                    }
+                }
+            }
+            Ok(true)
+        }
+    }
+}
+
+/// Run an ownKeys result through the invariant suite (bug1628 + bug1626):
+/// duplicates throw; every non-configurable target key — and, on a
+/// non-extensible target, every listed key — must line up with the target.
+fn own_keys_checked(cx: &mut Context, o: JSObject, list: Vec<JSValue>) -> JsResult<Vec<JSValue>> {
+    for i in 1..list.len() {
+        if list[..i].iter().any(|x| same_key(cx, x, &list[i])) {
+            return Err(JsError::type_err("proxy: duplicate property"));
+        }
+    }
+    let (t, _) = parts(cx, o).unwrap();
+    let ext = is_extensible_trapped(cx, t)?;
+    let target_keys = trapped_keys(cx, t, false)?;
+    for tk in &target_keys {
+        let tkk = cx.to_property_key(tk.clone())?;
+        let must_appear = match desc_of(cx, t, &tkk)? {
+            Some(d) => !d.configurable || !ext,
+            None => false,
+        };
+        if must_appear && !list.iter().any(|x| same_key(cx, x, tk)) {
+            return Err(JsError::type_err("proxy: target property must be present in proxy ownKeys"));
+        }
+    }
+    if !ext {
+        for lk in &list {
+            if !target_keys.iter().any(|x| same_key(cx, x, lk)) {
+                return Err(JsError::type_err("proxy: property not present in target were returned by non extensible proxy"));
+            }
+        }
+    }
+    Ok(list)
+}
+
+/// [[OwnPropertyKeys]] with full invariants: trap result via
+/// CreateListFromArrayLike strict, then [`own_keys_checked`]; absent trap →
+/// the target's keys (recursively trap-aware).
+pub(crate) fn trapped_own_keys(cx: &mut Context, o: JSObject) -> JsResult<Vec<JSValue>> {
+    let (t, h) = match parts(cx, o) {
+        Some(p) => p,
+        None => return Ok(cx.own_property_names(o)),
+    };
+    match get_trap(cx, o, "ownKeys")? {
+        None => trapped_keys(cx, t, false),
+        Some(f) => {
+            let list = create_list_from_array_like(cx, f, h, t)?;
+            own_keys_checked(cx, o, list)
+        }
+    }
+}
+
 
 /// Invoke the `ownKeys` trap with `(target)` and run its result through
 /// CreateListFromArrayLike **strict**: any primitive result — numbers, NaN,
 /// strings, booleans, symbols, undefined/null — throws TypeError; elements
 /// must be strings or symbols.
-pub(crate) fn create_list_from_array_like(cx: &mut Context, trap: JSObject, handler: JSObject, target: JSObject) -> JsResult<Vec<JSValue>> {
-    let res = cx.call(JSValue::Object(trap), JSValue::Object(handler), &[JSValue::Object(target)])?;
+pub(crate) fn create_list_from_array_like(cx: &mut Context, trap: JSValue, handler: JSObject, target: JSObject) -> JsResult<Vec<JSValue>> {
+    let res = cx.call(trap, JSValue::Object(handler), &[JSValue::Object(target)])?;
     let ro = match res.as_object() {
         Some(ro) => ro,
         None => return Err(JsError::type_err("proxy: ownKeys must return an object")),
@@ -119,7 +537,13 @@ pub(crate) fn trapped_keys(cx: &mut Context, o: JSObject, enumerable_only: bool)
         return trapped_keys(cx, t, enumerable_only);
     }
     let all = match keys_trap {
-        Some(f) => create_list_from_array_like(cx, f, h, t)?,
+        // a trap that returns a key list is bound by the full invariant
+        // suite, whichever consumer asks (Reflect.ownKeys, Object.keys,
+        // spread, JSON.stringify, for-in)
+        Some(f) => {
+            let list = create_list_from_array_like(cx, f, h, t)?;
+            own_keys_checked(cx, o, list)?
+        }
         None => trapped_keys(cx, t, false)?,
     };
     if !enumerable_only {

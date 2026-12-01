@@ -82,8 +82,11 @@ fn r_define(cx: &mut Context, _t: JSValue, a: &[JSValue], _f: JSObject) -> JsRes
     let k = a.get(1).cloned().unwrap_or(JSValue::Undefined);
     let desc = a.get(2).cloned().unwrap_or(JSValue::Undefined);
     let dobj = cx.to_object(desc)?;
+    // [[DefineOwnProperty]]: on a proxy the trap owns the write and the
+    // invariants run against the trap-aware target (dispatch lives in
+    // Context::define_property_js); Reflect is strict and answers `true`.
     cx.define_property_js(o, k, JSValue::Object(dobj))?;
-    Ok(JSValue::Object(o))
+    Ok(JSValue::Bool(true))
 }
 
 fn r_get_proto(cx: &mut Context, _t: JSValue, a: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
@@ -107,7 +110,7 @@ fn r_set_proto(cx: &mut Context, _t: JSValue, a: &[JSValue], _f: JSObject) -> Js
 
 fn r_is_ext(cx: &mut Context, _t: JSValue, a: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
     let o = obj(cx, a.first().unwrap_or(&JSValue::Undefined))?;
-    Ok(JSValue::Bool(cx.is_extensible(o)))
+    Ok(JSValue::Bool(cx.is_extensible(o)?))
 }
 
 fn r_prevent(cx: &mut Context, _t: JSValue, a: &[JSValue], _f: JSObject) -> JsResult<JSValue> {

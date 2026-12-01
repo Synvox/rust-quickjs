@@ -689,6 +689,11 @@ fn get_own_property_descriptor(cx: &mut Context, _this: JSValue, args: &[JSValue
 fn define_property(cx: &mut Context, _this: JSValue, args: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
     let o = arg_obj(cx, arg(args, 0))?;
     let key = cx.to_property_key(arg(args, 1))?;
+    // proxy: [[DefineOwnProperty]] — the trap owns the write (bug1626)
+    if crate::builtins::proxy::parts(cx, o).is_some() {
+        crate::builtins::proxy::trapped_define(cx, o, &key, arg(args, 2))?;
+        return Ok(JSValue::Object(o));
+    }
     define_from_descriptor(cx, o, key, arg(args, 2))
 }
 
@@ -830,7 +835,15 @@ fn is_sealed(cx: &mut Context, _this: JSValue, args: &[JSValue], _f: JSObject) -
 }
 
 fn is_extensible(cx: &mut Context, _this: JSValue, args: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
-    Ok(bool_v(extensible_of(cx, arg(args, 0)).unwrap_or(false)))
+    let v = arg(args, 0);
+    // a proxy answers through its `isExtensible` trap (bug1626 parity with
+    // Reflect.isExtensible); ordinary objects answer from their shape.
+    if let Some(o) = v.as_object() {
+        if crate::builtins::proxy::parts(cx, o).is_some() {
+            return Ok(bool_v(cx.is_extensible(o)?));
+        }
+    }
+    Ok(bool_v(extensible_of(cx, v).unwrap_or(false)))
 }
 
 fn from_entries(cx: &mut Context, _this: JSValue, args: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
