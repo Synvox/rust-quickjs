@@ -1217,41 +1217,105 @@ fn strict_eq(l: &JSValue, r: &JSValue) -> bool {
 // ——— assignment ———
 
 fn eval_assign(cx: &mut Context, ec: &mut ExecCtx, target: &AssignTarget, op: AssignOp, value: &Expr, lhs_paren: bool) -> JsResult<JSValue> {
-    // logical assignment short-circuits before the rhs is evaluated
-    match op {
-        AssignOp::And | AssignOp::Or | AssignOp::Coalesce => {
-            let old = load_target(cx, ec, target)?;
-            let keep = match op {
-                AssignOp::And => !Context::to_boolean(old.clone()),
-                AssignOp::Or => Context::to_boolean(old.clone()),
-                _ => !old.is_nullish(),
-            };
-            if keep {
-                return Ok(old);
+    // Logical assignment short-circuits before the rhs is evaluated; a plain
+    // `=` stores immediately. Both resolve the target only when they write,
+    // so the general reference machinery is reserved for compound operators.
+    if matches!(op, AssignOp::And | AssignOp::Or | AssignOp::Coalesce) {
+        let old = load_target(cx, ec, target)?;
+        let keep = match op {
+            AssignOp::And => !Context::to_boolean(old.clone()),
+            AssignOp::Or => Context::to_boolean(old.clone()),
+            _ => !old.is_nullish(),
+        };
+        if keep {
+            return Ok(old);
+        }
+        let rv = eval_expr(cx, ec, value)?;
+        if !lhs_paren {
+            if let AssignTarget::Ident(a, _) = target {
+                name_init(cx, value, &rv, a.as_str());
             }
         }
-        _ => {}
-    }
-    let rv = eval_expr(cx, ec, value)?;
-    // NamedEvaluation (spec 10.2.1.3): `x = function(){}` and the logical
-    // assignments name an anonymous function from a bare Identifier target.
-    // A MemberExpression target names only its setter, never the function
-    // (`o.foo = function(){}` stays anonymous), so naming is Ident-only.
-    if !lhs_paren {
-        if let AssignTarget::Ident(a, _) = target {
-            name_init(cx, value, &rv, a.as_str());
-        }
+        return store_target(cx, ec, target, rv.clone()).map(|()| rv);
     }
     if op == AssignOp::Set {
+        let rv = eval_expr(cx, ec, value)?;
+        if !lhs_paren {
+            if let AssignTarget::Ident(a, _) = target {
+                name_init(cx, value, &rv, a.as_str());
+            }
+        }
         return store_target(cx, ec, target, rv.clone()).map(|()| rv);
     }
-    // logical assignment: the right side is already evaluated; store it and
-    // complete with its value (no arithmetic happens here)
-    if matches!(op, AssignOp::And | AssignOp::Or | AssignOp::Coalesce) {
-        return store_target(cx, ec, target, rv.clone()).map(|()| rv);
+    // Compound assignment (spec 13.15.2): the target reference — base object
+    // and property key (whose `toString`/getter side effects live here) —
+    // resolves *before* the right-hand side is evaluated; the old value is
+    // read from the resolved reference first too (so `x += (x = 1)` adds the
+    // pre-assignment value), and the resolved base+key drive the final store
+    // so obj-eval and ToPropertyKey happen exactly once.
+    match target {
+        AssignTarget::Ident(a, _) => {
+            let old = ec.env.get(cx, a)?;
+            let rv = eval_expr(cx, ec, value)?;
+            let nv = binary_op(cx, compound_bop(op)?, old, rv)?;
+            ec.env.set(cx, a, nv.clone(), ec.in_strict)?;
+            Ok(nv)
+        }
+        AssignTarget::Pattern(_, _) => Err(JsError::syntax("invalid destructuring assignment target", loc_of(target))),
+        AssignTarget::Member { obj, prop, optional, .. } => {
+            let base = eval_expr(cx, ec, obj)?;
+            let key = match prop {
+                MemberProp::Private(a) => RefKey::Private(a.clone()),
+                // the RAW key (canonical round-trips would run the key
+                // object's toString twice) resolved to a property key exactly
+                // once; the same key drives get + put below (spec 13.15.2)
+                MemberProp::Ident(a) => RefKey::Key(HeapKey::Atom(a.clone())),
+                MemberProp::Expr(e) => {
+                    let raw = eval_expr(cx, ec, e)?;
+                    RefKey::Key(cx.to_property_key(raw)?)
+                }
+            };
+            let old = match &key {
+                RefKey::Private(a) => private_get(cx, base.clone(), a)?,
+                RefKey::Key(k) => {
+                    if base.is_nullish() {
+                        if *optional {
+                            return Ok(JSValue::Undefined);
+                        }
+                        return Err(JsError::type_err(if base.is_null() { "cannot set property of null" } else { "cannot set property of undefined" }));
+                    }
+                    cx.get_key(base.clone(), k)?
+                }
+            };
+            let rv = eval_expr(cx, ec, value)?;
+            let nv = binary_op(cx, compound_bop(op)?, old, rv)?;
+            match &key {
+                RefKey::Private(a) => private_set_chain(cx, base, a, nv.clone())?,
+                RefKey::Key(k) => cx.set_key(base, k, nv.clone(), ec.in_strict)?,
+            }
+            Ok(nv)
+        }
     }
-    let old = load_target(cx, ec, target)?;
-    let bop = match op {
+}
+
+/// A resolved member-reference key: an ordinary property key, or a private
+/// name that must travel as an Atom (the "#"-prefixed heap key stays a
+/// lexical marker, never stringified back).
+enum RefKey {
+    Key(HeapKey),
+    Private(Atom),
+}
+
+fn loc_of(target: &AssignTarget) -> crate::ast::Loc {
+    match target {
+        AssignTarget::Ident(_, l) | AssignTarget::Pattern(_, l) => *l,
+        AssignTarget::Member { loc, .. } => *loc,
+    }
+}
+
+#[inline]
+fn compound_bop(op: AssignOp) -> JsResult<BinaryOp> {
+    Ok(match op {
         AssignOp::Add => BinaryOp::Add,
         AssignOp::Sub => BinaryOp::Sub,
         AssignOp::Mul => BinaryOp::Mul,
@@ -1264,11 +1328,32 @@ fn eval_assign(cx: &mut Context, ec: &mut ExecCtx, target: &AssignTarget, op: As
         AssignOp::BitAnd => BinaryOp::BitAnd,
         AssignOp::BitXor => BinaryOp::BitXor,
         AssignOp::BitOr => BinaryOp::BitOr,
-        _ => unreachable!(),
-    };
-    let nv = binary_op(cx, bop, old, rv)?;
-    store_target(cx, ec, target, nv.clone())?;
-    Ok(nv)
+        _ => return Err(JsError::syntax("not a compound assignment", crate::ast::Loc::UNKNOWN)),
+    })
+}
+
+/// Write a `#name` through the class chain (accessor ⇒ setter; writable data
+/// ⇒ define). NOT the brand-add path — field initialization has its own
+/// synthetic marker in store_target (spec PrivateFieldAdd vs [[Set]]).
+fn private_set_chain(cx: &mut Context, base: JSValue, name: &Atom, v: JSValue) -> JsResult<()> {
+    let oo = cx.to_object(base)?;
+    let hk = HeapKey::Atom(private_atom(cx, name));
+    match private_lookup(cx, oo, &hk) {
+        Some((_, Prop::Accessor { set, .. })) => {
+            if set.is_undefined() {
+                return Err(JsError::type_err(format!("Cannot write private member #{} from an object whose class did not declare a setter function", name.as_str())));
+            }
+            cx.call(set, JSValue::Object(oo), &[v])?;
+        }
+        Some((_, Prop::Data { flags, .. })) => {
+            if !flags.writable {
+                return Err(JsError::type_err(format!("Cannot assign to read only private method #{}", name.as_str())));
+            }
+            cx.define(oo, hk, Prop::data(v, PropFlags { writable: true, enumerable: false, configurable: true }));
+        }
+        None => return Err(JsError::type_err(format!("Cannot write private member #{} from an object whose class did not declare it", name.as_str()))),
+    }
+    Ok(())
 }
 
 fn load_target(cx: &mut Context, ec: &mut ExecCtx, target: &AssignTarget) -> JsResult<JSValue> {

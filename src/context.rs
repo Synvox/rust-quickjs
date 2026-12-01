@@ -867,41 +867,58 @@ impl Context {
             JSValue::Null => Err(JsError::type_err(format!("cannot read property '{}' of null", key_hint(self, &key)))),
             JSValue::Object(o) => self.get_obj(o, key),
             prim => {
-                let proto = match prim {
-                    JSValue::Str(_) => Some(self.realm.string_proto),
-                    JSValue::Number(_) => Some(self.realm.number_proto),
-                    JSValue::Bool(_) => Some(self.realm.boolean_proto),
-                    JSValue::Symbol(_) => Some(self.realm.symbol_proto),
-                    _ => None,
-                };
-                let proto = match proto {
-                    Some(p) => p,
-                    None => return Ok(JSValue::Undefined),
-                };
                 let k = self.to_property_key(key)?;
-                if let JSValue::Str(ref s) = prim {
-                    if let PropKey::Index(i) = k {
-                        return match utf16_char_at(s, i as usize) {
-                            Some(c) => Ok(JSValue::from(Rc::<str>::from(c.to_string().as_str()))),
-                            None => Ok(JSValue::Undefined),
-                        };
-                    }
-                    if let PropKey::Atom(ref a) = k {
-                        if a.as_str() == "length" {
-                            return Ok(JSValue::uint(utf16_len(s) as u32));
-                        }
-                    }
-                }
-                match self.find_own(proto, &k) {
+                self.get_prim_key(prim, &k)
+            }
+        }
+    }
+
+    /// `v[k]` with the property key ALREADY resolved. A compound assignment
+    /// converts ToPropertyKey once for its reference and reuses the key for
+    /// both the [[Get]] and the [[Set]] (spec 13.15.2), so the key's
+    /// `toString`/`Symbol.toPrimitive` side effects run exactly once.
+    pub fn get_key(&mut self, v: JSValue, k: &PropKey) -> JsResult<JSValue> {
+        match v {
+            JSValue::Undefined => Err(JsError::type_err("cannot read property of undefined")),
+            JSValue::Null => Err(JsError::type_err("cannot read property of null")),
+            JSValue::Object(o) => self.get_obj_key(o, k),
+            prim => self.get_prim_key(prim, k),
+        }
+    }
+
+    fn get_prim_key(&mut self, prim: JSValue, k: &PropKey) -> JsResult<JSValue> {
+        let proto = match prim {
+            JSValue::Str(_) => Some(self.realm.string_proto),
+            JSValue::Number(_) => Some(self.realm.number_proto),
+            JSValue::Bool(_) => Some(self.realm.boolean_proto),
+            JSValue::Symbol(_) => Some(self.realm.symbol_proto),
+            _ => None,
+        };
+        let proto = match proto {
+            Some(p) => p,
+            None => return Ok(JSValue::Undefined),
+        };
+        if let JSValue::Str(ref s) = prim {
+            if let PropKey::Index(i) = k {
+                return match utf16_char_at(s, *i as usize) {
+                    Some(c) => Ok(JSValue::from(Rc::<str>::from(c.to_string().as_str()))),
                     None => Ok(JSValue::Undefined),
-                    Some((_, Prop::Data { value, .. })) => Ok(value),
-                    Some((_, Prop::Accessor { get, .. })) => {
-                        if get.is_undefined() {
-                            Ok(JSValue::Undefined)
-                        } else {
-                            self.call(get, prim, &[])
-                        }
-                    }
+                };
+            }
+            if let PropKey::Atom(ref a) = k {
+                if a.as_str() == "length" {
+                    return Ok(JSValue::uint(utf16_len(s) as u32));
+                }
+            }
+        }
+        match self.find_own(proto, k) {
+            None => Ok(JSValue::Undefined),
+            Some((_, Prop::Data { value, .. })) => Ok(value),
+            Some((_, Prop::Accessor { get, .. })) => {
+                if get.is_undefined() {
+                    Ok(JSValue::Undefined)
+                } else {
+                    self.call(get, prim, &[])
                 }
             }
         }
@@ -909,33 +926,37 @@ impl Context {
 
     pub fn get_obj(&mut self, o: JSObject, key: JSValue) -> JsResult<JSValue> {
         let k = self.to_property_key(key)?;
+        self.get_obj_key(o, &k)
+    }
+
+    pub fn get_obj_key(&mut self, o: JSObject, k: &PropKey) -> JsResult<JSValue> {
         // Proxy: [[Get]] — trap (this=handler, receiver=proxy) plus the
         // post-trap invariants; absent trap → the target's own [[Get]]
         // (exotic targets included).
         if crate::builtins::proxy::parts(self, o).is_some() {
-            return crate::builtins::proxy::trapped_get(self, o, &k, JSValue::Object(o));
+            return crate::builtins::proxy::trapped_get(self, o, k, JSValue::Object(o));
         }
         if let Some(ObjectData::Array { data, .. }) = self.heap.get(o) {
-            if let PropKey::Index(i) = &k {
+            if let PropKey::Index(i) = k {
                 return Ok(data.elems.get(*i as usize).cloned().unwrap_or(JSValue::Undefined));
             }
-            if let PropKey::Atom(a) = &k {
+            if let PropKey::Atom(a) = k {
                 if a.as_str() == "length" {
                     return Ok(JSValue::uint(data.length));
                 }
             }
         }
         if let Some(ObjectData::TypedArray { view, .. }) = self.heap.get(o) {
-            if let PropKey::Index(i) = &k {
+            if let PropKey::Index(i) = k {
                 return self.ta_get(o, *i);
             }
-            if let PropKey::Atom(a) = &k {
+            if let PropKey::Atom(a) = k {
                 if a.as_str() == "length" {
                     return Ok(JSValue::uint(view.length as u32));
                 }
             }
         }
-        match self.find_own(o, &k) {
+        match self.find_own(o, k) {
             None => Ok(JSValue::Undefined),
             Some((_rec, Prop::Data { value, .. })) => Ok(value),
             Some((_, Prop::Accessor { get, .. })) => {
@@ -978,6 +999,20 @@ impl Context {
     }
 
     /// OrdinarySet incl. dense arrays, length, strict rules.
+    /// [[Set]] with the key ALREADY resolved (see `get_key`).
+    pub fn set_key(&mut self, v: JSValue, k: &PropKey, value: JSValue, strict: bool) -> JsResult<()> {
+        match v {
+            JSValue::Undefined | JSValue::Null => Err(JsError::type_err("cannot set property of nullish")),
+            JSValue::Object(o) => self.set_obj_key(o, k, value, strict),
+            // primitive base: ToObject wrapper, then [[Set]] (prototype chain
+            // consulted; expandos land on the throwaway wrapper)
+            _ => {
+                let o = self.to_object(v)?;
+                self.set_obj_key(o, k, value, strict)
+            }
+        }
+    }
+
     pub fn set(&mut self, v: JSValue, key: JSValue, value: JSValue, strict: bool) -> JsResult<()> {
         match v {
             JSValue::Undefined => Err(JsError::type_err(format!("cannot set property '{}' of undefined", key_hint(self, &key)))),
@@ -996,16 +1031,20 @@ impl Context {
 
     pub fn set_obj(&mut self, o: JSObject, key: JSValue, value: JSValue, strict: bool) -> JsResult<()> {
         let k = self.to_property_key(key)?;
+        self.set_obj_key(o, &k, value, strict)
+    }
+
+    pub fn set_obj_key(&mut self, o: JSObject, k: &PropKey, value: JSValue, strict: bool) -> JsResult<()> {
         // Proxy: [[Set]] — trap plus invariants; falsish throws strict
         // ("proxy: cannot set property"); the trap owns the write.
         if crate::builtins::proxy::parts(self, o).is_some() {
-            return crate::builtins::proxy::trapped_set(self, o, &k, value, JSValue::Object(o), strict);
+            return crate::builtins::proxy::trapped_set(self, o, k, value, JSValue::Object(o), strict);
         }
         // TypedArray: index writes go to the backing buffer (`ta_set`
         // no-ops out-of-range and detached), `length` is read-only; other
         // keys stay ordinary expandos.
         if matches!(self.heap.get(o), Some(ObjectData::TypedArray { .. })) {
-            match &k {
+            match k {
                 PropKey::Index(i) => return self.ta_set(o, *i, value),
                 PropKey::Atom(a) if a.as_str() == "length" => return Ok(()),
                 _ => {}
@@ -1013,7 +1052,7 @@ impl Context {
         }
         let is_array = matches!(self.heap.get(o), Some(ObjectData::Array { .. }));
         if is_array {
-            match &k {
+            match k {
                 PropKey::Index(i) => {
                     if let Some(ObjectData::Array { data, .. }) = self.heap.get_mut(o) {
                         let i = *i as usize;
@@ -1035,12 +1074,12 @@ impl Context {
                 _ => {}
             }
         }
-        let own = self.heap.own_prop(o, &k).cloned();
+        let own = self.heap.own_prop(o, k).cloned();
         if let Some(Prop::Data { flags, .. }) = &own {
             if !flags.writable {
                 return if strict { Err(JsError::type_err("Cannot assign to read only property")) } else { Ok(()) };
             }
-            self.define(o, k, Prop::data(value, *flags));
+            self.define(o, k.clone(), Prop::data(value, *flags));
             return Ok(());
         }
         if let Some(Prop::Accessor { set, .. }) = &own {
@@ -1057,9 +1096,9 @@ impl Context {
         let mut cur = self.heap.proto_of(o).flatten();
         while let Some(po) = cur {
             if crate::builtins::proxy::parts(self, po).is_some() {
-                return crate::builtins::proxy::trapped_set(self, po, &k, value, JSValue::Object(o), strict);
+                return crate::builtins::proxy::trapped_set(self, po, k, value, JSValue::Object(o), strict);
             }
-            match self.heap.own_prop(po, &k).cloned() {
+            match self.heap.own_prop(po, k).cloned() {
                 Some(Prop::Accessor { set, .. }) => {
                     if set.is_undefined() {
                         return if strict { Err(JsError::type_err("Cannot set property with no setter")) } else { Ok(()) };
@@ -1081,7 +1120,7 @@ impl Context {
         if sealed {
             return if strict { Err(JsError::type_err("Cannot add property, object is not extensible")) } else { Ok(()) };
         }
-        self.define(o, k, Prop::data(value, PropFlags::DEFAULT));
+        self.define(o, k.clone(), Prop::data(value, PropFlags::DEFAULT));
         Ok(())
     }
 
