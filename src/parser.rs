@@ -1154,10 +1154,12 @@ impl<'a> Parser<'a> {
             let b = Block { stmts: vec![Stmt::Return { arg: Some(e), loc: eloc }], loc };
             (b, true)
         };
-        let strict = saved_strict || prologue_strict(&body);
+        let body_strict = prologue_strict(&body);
+        let strict = saved_strict || body_strict;
         self.strict = saved_strict;
         self.no_in = saved_no_in;
         self.depth.set(saved_depth);
+        check_strict_body_params(&params, body_strict, loc)?;
         check_param_dupes(&params, true, false, strict, loc)?;
         let scope = scope_of(&params, &body.stmts, strict, false);
         Ok(Expr::Arrow(
@@ -1980,7 +1982,8 @@ impl<'a> Parser<'a> {
         let params = self.formals()?;
         let saved_strict = self.strict;
         // self.p sits ON the body's `{`; the directive prologue starts AFTER it
-        if prologue_strict_here(&self.t, self.p.saturating_add(1)) {
+        let body_strict_here = prologue_strict_here(&self.t, self.p.saturating_add(1));
+        if body_strict_here {
             self.strict = true;
         }
         // a plain function closes `super`: no [[HomeObject]] (spec 12.3.7),
@@ -1993,6 +1996,7 @@ impl<'a> Parser<'a> {
         self.ctor.pop();
         let strict = self.strict;
         self.strict = saved_strict;
+        check_strict_body_params(&params, body_strict_here, loc)?;
         if strict {
             if let Some(n) = &name {
                 if is_strict_reserved(n.as_str()) {
@@ -2016,8 +2020,13 @@ impl<'a> Parser<'a> {
         let params = self.formals()?;
         let body = self.block_body()?;
         self.home.pop();
-        let strict = self.strict || prologue_strict(&body);
-        check_param_dupes(&params, false, is_gen, strict, loc)?;
+        let body_strict = prologue_strict(&body);
+        let strict = self.strict || body_strict;
+        check_strict_body_params(&params, body_strict, loc)?;
+        // MethodDefinition takes UniqueFormalParameters (spec grammar): a
+        // concise method rejects duplicate parameter names in ANY mode, even
+        // sloppy `({ m(a, a) {} })` — unlike a plain sloppy `function`
+        check_param_dupes(&params, false, is_gen, true, loc)?;
         let scope = scope_of(&params, &body.stmts, strict, false);
         Ok(FunctionDef { name: None, params, body, is_arrow: false, is_async, is_generator: is_gen, is_expr_body: false, is_strict: strict, scope, loc, span: (start_off, self.end_of_prev()) })
     }
@@ -2893,14 +2902,25 @@ fn prologue_strict(b: &Block) -> bool {
     matches!(b.stmts.first(), Some(Stmt::Expr { expr: Expr::Str(s, _), .. }) if s.as_ref() == "use strict")
 }
 
+/// Spec early error (ECMA-262 15.1 / 10.2.1.2): It is a Syntax Error if
+/// FunctionBodyContainsUseStrict of FunctionBody is true and
+/// IsSimpleParameterList of FormalParameters is false — the body may not
+/// introduce `"use strict"` when a parameter has a default, rest, or
+/// destructuring pattern. Unconditional: fires inside classes too
+/// (node-pinned `class C { m(a = 1) { "use strict"; } }`).
+fn check_strict_body_params(params: &[FormalParam], body_strict: bool, loc: Loc) -> JsResult<()> {
+    if body_strict && params.iter().any(|p| p.default.is_some() || p.rest || matches!(p.pattern, ParamPattern::Destruct(_))) {
+        return Err(JsError::syntax(r#""use strict" in the body is invalid with non-simple parameters"#, loc));
+    }
+    Ok(())
+}
+
 /// Early error `UniqueFormalParameters` (spec 15.1.1/13.1 RS, node-verified):
 /// duplicate parameter names are a SyntaxError —
 ///  * ALWAYS for arrows (and generators);
 ///  * for functions/methods only when the parameter list is NOT "simple"
 ///    (any default value, rest element, or destructuring pattern) or the
 ///    function is strict. A plain `(a, a)` is legal only in sloppy functions.
-/// Duplicate *binding* inside a destructuring/rest is always an error
-/// (they're lexically-scoped bindings, not re-declarable parameters).
 fn check_param_dupes(params: &[FormalParam], is_arrow: bool, is_gen: bool, strict: bool, loc: Loc) -> JsResult<()> {
     // non-simple if any param has a default, is rest, or destructures
     let simple = params.iter().all(|p| p.default.is_none() && !p.rest && matches!(p.pattern, ParamPattern::Ident(_)));
