@@ -240,6 +240,11 @@ pub struct FnBody {
     pub is_async: bool,
     pub is_generator: bool,
     pub is_expr_body: bool,
+    /// strictness computed at PARSE time (`"use strict"` prologue of this
+    /// function or of the enclosing script/module — the parser carries it
+    /// through `saved_strict`); invocation must use THIS, not `cx.strict`
+    /// (spec 10.2.1.3: strictness is lexical)
+    pub is_strict: bool,
     /// byte span of this function's definition in its source; `(0, 0)` for
     /// synthesized bodies (class constructors, `Function()` ctor wrappers).
     pub span: (u32, u32),

@@ -221,6 +221,7 @@ fn function_ctor(cx: &mut Context, _this_obj: JSObject, args: &[JSValue], _f: JS
         is_async: false,
         is_generator: false,
         is_expr_body: false,
+        is_strict: def.is_strict,
         span: (0, 0),
     };
     let env = Environment::new(None, true);

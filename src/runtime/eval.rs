@@ -807,6 +807,7 @@ fn new_arrow(cx: &mut Context, ec: &ExecCtx, def: &crate::ast::FunctionDef) -> J
         is_async: def.is_async,
         is_generator: def.is_generator,
         is_expr_body: def.is_expr_body,
+        is_strict: def.is_strict,
         span: def.span,
     };
     let f = cx.new_function_js(body, Some(ec.env.clone()), def.name.clone(), Some(ec.this.clone()));
@@ -979,11 +980,16 @@ fn eval_unary(cx: &mut Context, ec: &mut ExecCtx, op: UnaryOp, arg: &Expr, loc: 
                     None => Err(JsError::type_err("Cannot delete property of a non-object")),
                 }
             }
-            Expr::Ident(_, _) => {
+            // `delete <name>` (spec 13.5.1.2): strict ⇒ SyntaxError;
+            // sloppy ⇒ unresolvable ⇒ true; resolvable ⇒
+            // IsDeletable(ref) (var/let/const/function bindings and
+            // params/catch are non-configurable ⇒ false; global object
+            // properties and with-object properties ⇒ configurable)
+            Expr::Ident(a, _) => {
                 if ec.in_strict || cx.strict {
                     Err(JsError::syntax("Cannot delete an unqualified identifier", loc))
                 } else {
-                    Ok(JSValue::TRUE)
+                    Ok(JSValue::from(ec.env.delete_binding(cx, a)?))
                 }
             }
             _ => Ok(JSValue::TRUE),
@@ -1685,6 +1691,9 @@ fn eval_class(cx: &mut Context, ec: &mut ExecCtx, c: &ClassDecl) -> JsResult<JSV
         is_async: false,
         is_generator: false,
         is_expr_body: false,
+        // class bodies are ALWAYS strict (spec 15.7.1); the parser marks
+        // methods accordingly but the synthesized ctor carries the flag here
+        is_strict: true,
         span: c.span,
     });
     let ctor = cx.new_function_js((*body).clone(), Some(ctor_env.clone()), c.name.clone(), None);
@@ -1876,7 +1885,9 @@ pub fn eval_function(
     }
     let captured = env.unwrap_or_else(|| Environment::new(None, true));
     let var_env = Environment::new(Some(captured.clone()), true);
-    let strict = cx.strict;
+    // strictness is LEXICAL (spec 10.2.1.3): the function's own parsed flag
+    // — `cx.strict` alone would miss "use strict" scripts and method bodies
+    let strict = body.is_strict || cx.strict;
     // sloppy-mode `this` boxes to the global object
     let this = if !strict && this.is_undefined() { cx.global_value() } else { this };
     // Resolve `new.target` once before the parameters bind: a default

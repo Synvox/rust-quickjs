@@ -4,7 +4,7 @@
 use crate::ast::{AssignTarget, ExportDecl, Expr, Program, Stmt, VarKind};
 use crate::context::Context;
 use crate::error::{JsError, JsResult};
-use crate::object::{FnBody, JSObject, PropFlags, PropKey};
+use crate::object::{FnBody, JSObject, Prop, PropFlags, PropKey};
 use crate::value::{Atom, JSValue};
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -186,6 +186,40 @@ impl Environment {
                 } else {
                     let g = cx.realm().global;
                     cx.set(JSValue::Object(g), JSValue::from(name.as_str()), v, false)
+                }
+            }
+        }
+    }
+
+    /// spec 13.5.1.2 Runtime Semantics: Evaluation for `delete <name>`
+    /// (sloppy mode): walk the scope chain; a live binding (var/let/const/
+    /// param/catch/function) is non-configurable ⇒ `false`; a `with`-scope
+    /// hit deletes a configurable property ⇒ `true`; an unresolvable
+    /// reference ⇒ `true` (no-op).
+    pub fn delete_binding(&self, cx: &mut Context, name: &Atom) -> JsResult<bool> {
+        if self.fwd.borrow().iter().any(|(n, _, _)| n == name) {
+            return Ok(false); // module import bindings are non-configurable
+        }
+        if self.vars.borrow().iter().any(|(n, _)| n == name) {
+            return Ok(false); // lexical/var/function bindings
+        }
+        if let Some(with) = self.with_obj {
+            if cx.has(JSValue::Object(with), JSValue::from(name.as_str()))? {
+                return cx.delete(with, JSValue::from(name.as_str()), false);
+            }
+        }
+        match &self.parent {
+            Some(p) => p.delete_binding(cx, name),
+            // global scope: a global var/function declaration is
+            // non-configurable; ordinary assignments are configurable props
+            None => {
+                let g = cx.realm().global;
+                // own, configurable property ⇒ deletable (assigned global);
+                // non-configurable global (var/function decl) ⇒ false
+                let key = PropKey::from_atom(cx.intern(name.as_str()));
+                match cx.heap.own_prop(g, &key) {
+                    Some(Prop::Data { flags, .. }) | Some(Prop::Accessor { flags, .. }) => Ok(flags.configurable),
+                    None => Ok(true), // unresolvable reference ⇒ true
                 }
             }
         }
@@ -721,6 +755,7 @@ pub fn make_function(cx: &mut Context, def: &crate::ast::FunctionDef, env: Rc<En
         is_async: def.is_async,
         is_generator: def.is_generator,
         is_expr_body: def.is_expr_body,
+        is_strict: def.is_strict,
         span: def.span,
     };
 
