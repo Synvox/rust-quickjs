@@ -1879,6 +1879,11 @@ pub fn eval_function(
     let strict = cx.strict;
     // sloppy-mode `this` boxes to the global object
     let this = if !strict && this.is_undefined() { cx.global_value() } else { this };
+    // Resolve `new.target` once before the parameters bind: a default
+    // parameter expression runs under its own context but still sees the
+    // constructor's `new.target` (quickjs stages it in the callee frame for
+    // the whole invocation), so direct eval inside a default reads it too.
+    let nt = take_new_target(func);
     let mut rest_at: Option<usize> = None;
     for (i, p) in body.params.iter().enumerate() {
         if p.rest {
@@ -1889,6 +1894,7 @@ pub fn eval_function(
         if v.is_undefined() {
             if let Some(d) = &p.default {
                 let mut pec = ExecCtx::new(var_env.clone(), this.clone());
+                pec.new_target = nt.clone();
                 v = eval_expr(cx, &mut pec, d)?;
             }
         }
@@ -1896,6 +1902,7 @@ pub fn eval_function(
             ParamPattern::Ident(a) => var_env.define(a, VarSlot { value: v, kind: SlotKind::Param, initialized: true }),
             ParamPattern::Destruct(pat) => {
                 let mut pec = ExecCtx::new(var_env.clone(), this.clone());
+                pec.new_target = nt.clone();
                 bind_pattern(cx, &mut pec, pat, v, &var_env, BindMode::Param)?;
             }
         }
@@ -1906,6 +1913,7 @@ pub fn eval_function(
             ParamPattern::Ident(a) => var_env.define(a, VarSlot { value: ra, kind: SlotKind::Param, initialized: true }),
             ParamPattern::Destruct(pat) => {
                 let mut pec = ExecCtx::new(var_env.clone(), this.clone());
+                pec.new_target = nt.clone();
                 bind_pattern(cx, &mut pec, pat, ra, &var_env, BindMode::Param)?;
             }
         }
@@ -1919,7 +1927,9 @@ pub fn eval_function(
     let mut ec = ExecCtx::new(var_env, this.clone());
     ec.in_strict = strict;
     ec.cur_func = Some(func);
-    ec.new_target = take_new_target(func);
+    // the staged entry was already taken before the parameters bound; the
+    // body sees the same `new.target` as the defaults did
+    ec.new_target = nt.clone();
     if ec.new_target.is_undefined() && body.is_arrow {
         ec.new_target = cx.fn_arrow_nt(func).unwrap_or(JSValue::Undefined);
     }
