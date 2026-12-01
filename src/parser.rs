@@ -1968,6 +1968,7 @@ impl<'a> Parser<'a> {
         }
         self.strict = saved_strict_class;
         self.expect(TokenKind::RBrace)?;
+        self.check_class_body(&elements, loc)?;
         let mut mdefs: Vec<Stmt> = Vec::new();
         for el in &elements {
             if let ClassElementKind::Method(f) | ClassElementKind::Getter(f) | ClassElementKind::Setter(f) = &el.kind {
@@ -1978,7 +1979,86 @@ impl<'a> Parser<'a> {
         Ok(ClassDecl { name, super_class, elements, scope, loc, span: (start_off, self.end_of_prev()) })
     }
 
-    /// Restricted names (spec 13.2.4, 13.15.1 + Annex C): in strict code
+    /// Class-body early errors (spec 15.7.1 + 15.7.7):
+    /// - at most one `constructor`, and it must be a plain non-generator
+    ///   non-async method (getters/setters/fields named `constructor` are
+    ///   ordinary members except fields, which are forbidden outright)
+    /// - a `static` member may not be named `prototype` (string or identifier;
+    ///   computed keys are evaluated at class definition time and legal)
+    /// - no private name may be `#constructor` (spec 2023+: PrivateName
+    ///   StringValue "#constructor" is illegal everywhere)
+    /// - private names are duplicated on (name, staticness): `#x` twice, or
+    ///   `#x` instance + `#x` static, is an error; `get #x` + `set #x` is the
+    ///   same accessor pair and legal
+    fn check_class_body(&self, elements: &[ClassElement], loc: Loc) -> JsResult<()> {
+        let mut ctor_count = 0usize;
+        let mut privates: Vec<(Atom, bool, bool, bool)> = Vec::new();
+        for el in elements {
+            // non-computed key text: Ident/Str fold to the property name
+            let key_name = match &el.key {
+                PropKey::Ident(a) => Some(a.as_str().to_string()),
+                PropKey::Str(s) => Some(s.as_ref().to_string()),
+                _ => None,
+            };
+            if el.is_static {
+                if let Some(n) = &key_name {
+                    if n == "prototype" {
+                        return Err(self.syn_at("classes may not have a static property named 'prototype'", loc));
+                    }
+                }
+            }
+            // constructor shape
+            match &el.kind {
+                ClassElementKind::Method(_) => {
+                    if !el.is_static && key_name.as_deref() == Some("constructor") {
+                        ctor_count += 1;
+                    }
+                }
+                ClassElementKind::Field(_) => {
+                    if key_name.as_deref() == Some("constructor") {
+                        return Err(self.syn_at("classes may not have a field named 'constructor'", loc));
+                    }
+                }
+                ClassElementKind::Getter(_) | ClassElementKind::Setter(_) => {
+                    if !el.is_static && key_name.as_deref() == Some("constructor") {
+                        return Err(self.syn_at("'constructor' cannot be a getter or setter", loc));
+                    }
+                }
+                ClassElementKind::StaticInit(_) => {}
+            }
+            // async/generator constructor
+            if !el.is_static && key_name.as_deref() == Some("constructor") {
+                if let ClassElementKind::Method(f) = &el.kind {
+                    if f.is_async || f.is_generator {
+                        return Err(self.syn_at("'constructor' cannot be async or a generator", loc));
+                    }
+                }
+            }
+            // private names: duplicated on (name, staticness) except that a
+            // getter + setter pair form one accessor pair (spec PropertyNameList)
+            if let PropKey::Private(a) = &el.key {
+                if a.as_str() == "constructor" {
+                    return Err(self.syn_at("classes may not have a private name '#constructor'", loc));
+                }
+                let is_acc = matches!(el.kind, ClassElementKind::Getter(_) | ClassElementKind::Setter(_));
+                let is_get = matches!(el.kind, ClassElementKind::Getter(_));
+                for (n, st, acc, get) in &privates {
+                    if n == a && *st == el.is_static {
+                        // the only legal repeat: one getter + one setter
+                        if !(is_acc && *acc && is_get != *get) {
+                            return Err(self.syn_at("duplicate private name in class body", loc));
+                        }
+                    }
+                }
+                privates.push((a.clone(), el.is_static, is_acc, is_get));
+            }
+        }
+        if ctor_count > 1 {
+            return Err(self.syn_at("a class may have only one constructor", loc));
+        }
+        Ok(())
+    }
+
     /// `eval`/`arguments` may not be assigned to nor bound by a destructuring
     /// pattern (node-verified across all assignment/pattern forms).
     #[inline]

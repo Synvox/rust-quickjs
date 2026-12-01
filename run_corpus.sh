@@ -88,5 +88,5 @@ for f in "${files[@]:0:LIMIT}"; do
 done
 
 echo "== corpus: pass=$pass+$neg(neg) fail=$fail skip=$skip =="
-for x in "${failures[@]}"; do echo "FAIL $x"; done
+if [ ${#failures[@]} -gt 0 ]; then for x in "${failures[@]}"; do echo "FAIL $x"; done; fi
 [ "$fail" -eq 0 ]
