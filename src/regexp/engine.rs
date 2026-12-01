@@ -481,11 +481,15 @@ impl<'a> Parser<'a> {
             }
             '0'..='9' => self.parse_backref_or_octal(c),
             _ => {
-                // identity escapes: non-alphanumerics pass through everywhere;
-                // alphanumerics only in non-unicode mode (Annex B)
-                if !c.is_alphanumeric() {
-                    Ok(self.add(NodeKind::Char(c as u32)))
-                } else if self.flags.unicode {
+                // quickjs `re_eat_esc`: the reserved punctuators are invalid
+                // escapes outside a class in `u`/`v` mode (`\&` `\%` …),
+                // `\-` likewise, and alphanumerics too (Annex B allows them
+                // only in sloppy patterns); everything else is a plain
+                // identity escape.
+                let uni = self.flags.unicode || self.flags.unicode_sets;
+                if uni && "-&!#%,:;<=>@`~".contains(c) {
+                    Err(self.err(&format!("invalid escape '\\{c}' in unicode pattern")))
+                } else if uni && c.is_alphanumeric() {
                     Err(self.err(&format!("invalid escape '\\{c}' in unicode pattern")))
                 } else {
                     Ok(self.add(NodeKind::Char(c as u32)))
@@ -599,20 +603,56 @@ impl<'a> Parser<'a> {
             first = false;
             self.i += 1;
             if self.flags.unicode_sets {
-                if c == '&' && self.peek() == Some('&') {
-                    return Err(self.err("set operator '&&' is not supported"));
+                // `\q{a|bc}` — the string set; single-codepoint strings are
+                // unioned into the class, multi-codepoint ones are a
+                // documented engine limit (the VM matches single chars).
+                if c == '\\' && self.peek() == Some('q') && self.peek_at(1) == Some('{') {
+                    self.i += 2; // 'q' '{'
+                    let mut entry: Vec<u32> = Vec::new();
+                    let mut entries: Vec<Vec<u32>> = Vec::new();
+                    loop {
+                        match self.bump() {
+                            None => return Err(self.err("unterminated \\q set")),
+                            Some('}') => {
+                                entries.push(std::mem::take(&mut entry));
+                                break;
+                            }
+                            Some('|') => {
+                                entries.push(std::mem::take(&mut entry));
+                            }
+                            Some('\\') => {
+                                let e = self.bump().ok_or_else(|| self.err("\\ at end of \\q set"))?;
+                                if e.is_alphanumeric() {
+                                    return Err(self.err(&format!("invalid escape '\\{e}' in \\q set")));
+                                }
+                                entry.push(e as u32);
+                            }
+                            Some(ch) => entry.push(ch as u32),
+                        }
+                    }
+                    if entries.iter().all(|e| e.is_empty()) {
+                        return Err(self.err("empty \\q set"));
+                    }
+                    for e in entries {
+                        if e.len() == 1 {
+                            cs.push_range(e[0], e[0]);
+                        } else {
+                            return Err(self.err("string sets in classes are not supported"));
+                        }
+                    }
+                    continue;
                 }
-                if c == '-' && self.peek() == Some('-') {
-                    return Err(self.err("set operator '--' is not supported"));
+                // ClassSetSyntaxCharacter: must be escaped in v-mode
+                if matches!(c, '(' | ')' | '[' | ']' | '{' | '}' | '/') {
+                    return Err(self.err(&format!("unescaped '{c}' in v-mode class")));
                 }
-                if c == '~' && self.peek() == Some('~') {
-                    return Err(self.err("set operator '~~' is not supported"));
-                }
-                if c == '[' && self.peek() == Some('[') {
-                    return Err(self.err("nested classes are not supported"));
-                }
-                if uni::is_double_punctuator(c) {
+                // reserved double punctuators (`&&`, `--`, `~~`, `!!`, …)
+                // are set operators or reserved pairs — not supported
+                if uni::is_double_punctuator(c) && self.peek() == Some(c) {
                     return Err(self.err("double punctuators are not supported in v-mode"));
+                }
+                if c == '[' && self.peek() == Some(':') {
+                    return Err(self.err("nested classes are not supported"));
                 }
             }
             let lo: u32;
@@ -664,7 +704,13 @@ impl<'a> Parser<'a> {
                     }
                     '\\' => lo = esc as u32,
                     _ => {
-                        if esc.is_alphanumeric() && self.flags.unicode {
+                        // quickjs: inside a class the reserved punctuators may
+                        // be escaped ONLY in v-mode; in `u` they are invalid
+                        // (`[\&]`/u), and alphanumerics are invalid in both.
+                        if esc.is_alphanumeric() && (self.flags.unicode || self.flags.unicode_sets) {
+                            return Err(self.err(&format!("invalid escape '\\{esc}' in class")));
+                        }
+                        if self.flags.unicode && !self.flags.unicode_sets && "-&!#%,:;<=>@`~".contains(esc) {
                             return Err(self.err(&format!("invalid escape '\\{esc}' in class")));
                         }
                         lo = esc as u32;
