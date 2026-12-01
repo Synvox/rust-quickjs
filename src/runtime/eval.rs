@@ -794,7 +794,7 @@ pub fn eval_expr_link(cx: &mut Context, ec: &mut ExecCtx, e: &Expr) -> JsResult<
         }
         Expr::Class(c, _) => eval_class(cx, ec, c),
         Expr::Yield { .. } | Expr::Await(..) => Err(JsError::type_err("generators/async unsupported")),
-        Expr::ImportCall(spec, _) => eval_import_call(cx, ec, spec),
+        Expr::ImportCall(spec, _opts, _) => eval_import_call(cx, ec, spec),
     }
 }
 

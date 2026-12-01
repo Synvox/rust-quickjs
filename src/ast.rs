@@ -59,8 +59,10 @@ pub enum Expr {
     Class(Rc<ClassDecl>, Loc),
     Yield { arg: Option<Box<Expr>>, delegate: bool, loc: Loc },
     Await(Box<Expr>, Loc),
-    /// `import(...)` dynamic
-    ImportCall(Box<Expr>, Loc),
+    /// dynamic `import(spec)` / `import(spec, options)` — the options
+    /// argument parses (import attributes) but the loader ignores it
+    /// (documented simplification: no module-type assertions)
+    ImportCall(Box<Expr>, Option<Box<Expr>>, Loc),
 }
 
 #[derive(Clone, Debug)]

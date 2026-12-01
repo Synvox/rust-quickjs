@@ -1593,8 +1593,14 @@ impl<'a> Parser<'a> {
                 self.p += 1;
                 self.expect(TokenKind::LParen)?;
                 let arg = self.assign()?;
+                // second argument (import attributes) parses, is not honored
+                let opts = if self.eat(TokenKind::Comma) && !self.at(TokenKind::RParen) {
+                    Some(Box::new(self.assign()?))
+                } else {
+                    None
+                };
                 self.expect(TokenKind::RParen)?;
-                Ok(Expr::ImportCall(Box::new(arg), tk.loc))
+                Ok(Expr::ImportCall(Box::new(arg), opts, tk.loc))
             }
             TokenKind::Keyword(kw) if contextual(kw).is_some() => {
                 let (a, l) = self.ident_req()?;
@@ -2059,7 +2065,7 @@ fn assign_op_of(k: &TokenKind) -> Option<AssignOp> {
 fn first_loc(e: &Expr) -> Loc {
     match e {
         Expr::Bool(_, l) | Expr::Number(_, l) | Expr::Str(_, l) | Expr::Null(l) | Expr::Ident(_, l) | Expr::This(l) | Expr::Super(l) | Expr::NewTarget(l) => *l,
-        Expr::Array { loc, .. } | Expr::Object { loc, .. } | Expr::Seq(_, loc) | Expr::Unary { loc, .. } | Expr::Update { loc, .. } | Expr::Binary { loc, .. } | Expr::Logical { loc, .. } | Expr::Assign { loc, .. } | Expr::Cond { loc, .. } | Expr::Call { loc, .. } | Expr::New { loc, .. } | Expr::Member { loc, .. } | Expr::Template { loc, .. } | Expr::RegExp { loc, .. } | Expr::Arrow(_, loc) | Expr::Function(_, loc) | Expr::Class(_, loc) | Expr::Yield { loc, .. } | Expr::Await(_, loc) | Expr::ImportCall(_, loc) => *loc,
+        Expr::Array { loc, .. } | Expr::Object { loc, .. } | Expr::Seq(_, loc) | Expr::Unary { loc, .. } | Expr::Update { loc, .. } | Expr::Binary { loc, .. } | Expr::Logical { loc, .. } | Expr::Assign { loc, .. } | Expr::Cond { loc, .. } | Expr::Call { loc, .. } | Expr::New { loc, .. } | Expr::Member { loc, .. } | Expr::Template { loc, .. } | Expr::RegExp { loc, .. } | Expr::Arrow(_, loc) | Expr::Function(_, loc) | Expr::Class(_, loc) | Expr::Yield { loc, .. } | Expr::Await(_, loc) | Expr::ImportCall(_, _, loc) => *loc,
     }
 }
 
