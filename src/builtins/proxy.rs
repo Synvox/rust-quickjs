@@ -26,7 +26,7 @@ use crate::context::{Context, Realm};
 use std::rc::Rc;
 
 use crate::error::{JsError, JsResult};
-use crate::object::{JSObject, ObjectData, ObjKind, PropFlags, PropKey, Shape};
+use crate::object::{JSObject, ObjectData, ObjKind, Prop, PropFlags, PropKey, Shape};
 use crate::value::{Atom, JSValue};
 
 pub fn install(cx: &mut Context, realm: &mut Realm) {
@@ -390,6 +390,108 @@ pub(crate) fn trapped_get(cx: &mut Context, o: JSObject, k: &PropKey, receiver: 
     }
 }
 
+/// OrdinarySetWithOwnDescriptor (spec 10.4.5) for the proxy no-set-trap
+/// arm: `ownDesc` comes from the TARGET's trap-aware gopd; the accessor's
+/// setter runs with the RECEIVER as `this`; writable-data creates run
+/// through `Receiver.[[DefineOwnProperty]]` — plain assignments carry the
+/// proxy as receiver, so its define trap fires once per set (ng pinned).
+/// Foreign receivers dispatch through `Context::set_with_receiver` (their
+/// own traps/exotics run). Exotic dense slots (Array elems/length, TA live
+/// indices, wrapper chars) have no proxy descriptor — they write directly.
+fn ordinary_set_wod(cx: &mut Context, t: JSObject, k: &PropKey, value: JSValue, receiver: JSValue, strict: bool) -> JsResult<bool> {
+    // step 1: ownDesc of the TARGET (trap-aware — a proxy target's gopd
+    // trap owns the answer)
+    let d = trapped_gopd(cx, t, k)?;
+    if !d.is_undefined() {
+        let dobj = d.as_object().unwrap();
+        let dv = JSValue::Object(dobj);
+        let has_get = cx.has(dv.clone(), JSValue::from("get"))?;
+        let has_set = cx.has(dv.clone(), JSValue::from("set"))?;
+        if has_get || has_set {
+            // accessor: setter with the RECEIVER (never the target), then
+            // the set SUCCEEDS (spec 10.4.5 step 3.a.i then step 3.b
+            // returns true); getter-only rejects (strict throws)
+            if has_set {
+                let setter = cx.get(dv, JSValue::from("set"))?;
+                if !setter.is_undefined() {
+                    cx.call(setter, receiver, &[value])?;
+                    return Ok(true);
+                }
+            }
+            return Ok(false);
+        }
+        if !Context::to_boolean(cx.get(dv, JSValue::from("writable"))?) {
+            return Ok(false);
+        }
+    } else {
+        // absent ownDesc: OrdinarySet walks the target's proto chain
+        // (spec 10.4.4.5 step 4) — proxy ancestors answer via their
+        // [[Set]] traps, accessors there run with the receiver
+        let mut cur = trapped_get_proto(cx, t)?;
+        while let Some(p) = cur {
+            if crate::builtins::proxy::is_proxy(cx, p) {
+                return trapped_set_v(cx, p, k, value, receiver);
+            }
+            match cx.heap.own_prop(p, k).cloned() {
+                Some(Prop::Accessor { set, .. }) => {
+                    // spec 10.4.4.5 step 4.b.i + step 4.c: setter runs with
+                    // the receiver, then the set succeeds; getter-only rejects
+                    if !set.is_undefined() {
+                        cx.call(set, receiver, &[value])?;
+                        return Ok(true);
+                    }
+                    return Ok(false);
+                }
+                Some(Prop::Data { flags, .. }) => {
+                    if !flags.writable {
+                        return Ok(false);
+                    }
+                    break;
+                }
+                None => cur = cx.heap.proto_of(p).flatten(),
+            }
+        }
+    }
+    // steps 5–6: create on the RECEIVER — its trapped gopd answers the
+    // writable/extensible checks, its trapped define performs the write
+    let ro = match receiver.as_object() {
+        Some(r) => r,
+        None => return Ok(true),
+    };
+    if ro != t && !crate::builtins::proxy::is_proxy(cx, ro) {
+        return cx.set_with_receiver(receiver.clone(), key_value(k), value, receiver, true);
+    }
+    let rd = trapped_gopd(cx, ro, k)?;
+    if !rd.is_undefined() {
+        let rdo = rd.as_object().unwrap();
+        let rdv = JSValue::Object(rdo);
+        if cx.has(rdv.clone(), JSValue::from("get"))? || cx.has(rdv.clone(), JSValue::from("set"))? {
+            return Ok(false);
+        }
+        if !Context::to_boolean(cx.get(rdv, JSValue::from("writable"))?) {
+            return Ok(false);
+        }
+    } else if ro != t && !cx.is_extensible(ro)? {
+        return Ok(false);
+    }
+    let nd = cx.new_plain();
+    let ndo = nd.as_object().unwrap();
+    let all = PropFlags { writable: true, enumerable: true, configurable: true };
+    if !rd.is_undefined() {
+        // spec 10.4.5 step 5.a.iii: valueDesc = { [[Value]]: V } only —
+        // the receiver's existing flags are preserved by the define
+        cx.define_value(ndo, PropKey::Atom(Atom::from("value")), value.clone(), all);
+    } else {
+        // CreateDataProperty (step 6): full W/E/C
+        cx.define_value(ndo, PropKey::Atom(Atom::from("value")), value.clone(), all);
+        cx.define_value(ndo, PropKey::Atom(Atom::from("writable")), JSValue::Bool(true), all);
+        cx.define_value(ndo, PropKey::Atom(Atom::from("enumerable")), JSValue::Bool(true), all);
+        cx.define_value(ndo, PropKey::Atom(Atom::from("configurable")), JSValue::Bool(true), all);
+    }
+    let ok = trapped_define(cx, ro, k, nd)?;
+    Ok(ok)
+}
+
 /// [[Set]] with post-trap invariants and quickjs-ng's falsish message.
 fn trapped_set_inner(cx: &mut Context, o: JSObject, k: &PropKey, value: JSValue, receiver: JSValue, strict: bool) -> JsResult<bool> {
     let (t, h) = match parts(cx, o) {
@@ -401,10 +503,11 @@ fn trapped_set_inner(cx: &mut Context, o: JSObject, k: &PropKey, value: JSValue,
     };
 
     match get_trap(cx, o, "set")? {
-        None => {
-            cx.set_obj(t, key_value(k), value, strict)?;
-            Ok(true)
-        }
+        // no trap: OrdinarySet on the TARGET with the ORIGINAL receiver
+        // (spec 10.5.7 step 7 → 10.4.4.5): the receiver (this proxy for
+        // plain assignments) owns the descriptor checks and the create —
+        // its gopd + define traps fire once per set (ng + node pin)
+        None => ordinary_set_wod(cx, t, k, value, receiver, strict),
         Some(f) => {
             let r = cx.call(f, JSValue::Object(h), &[JSValue::Object(t), key_value(k), value.clone(), receiver])?;
             if !Context::to_boolean(r) {
@@ -428,7 +531,13 @@ fn trapped_set_inner(cx: &mut Context, o: JSObject, k: &PropKey, value: JSValue,
 
 /// [[Set]] for `set_obj` (assignment semantics: falsish trap throws strict).
 pub(crate) fn trapped_set(cx: &mut Context, o: JSObject, k: &PropKey, value: JSValue, receiver: JSValue, strict: bool) -> JsResult<()> {
-    trapped_set_inner(cx, o, k, value, receiver, strict).map(|_| ())
+    // assignment semantics: a rejected [[Set]] (falsish trap, read-only,
+    // getter-only, sealed create) is the strict-mode TypeError (spec
+    // 13.2.3.9.3 / keyed assignment PutValue)
+    if !trapped_set_inner(cx, o, k, value, receiver, strict)? && strict {
+        return Err(JsError::type_err("Cannot assign to read only property"));
+    }
+    Ok(())
 }
 
 /// [[Set]] for `Reflect.set` (returns success; falsish trap never throws).
