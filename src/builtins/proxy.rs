@@ -371,7 +371,10 @@ pub(crate) fn trapped_get(cx: &mut Context, o: JSObject, k: &PropKey, receiver: 
     // chain-walk re-entry stays gated too)
     check_live(cx, o)?;
     match get_trap(cx, o, "get")? {
-        None => cx.get_obj(t, key_value(k)),
+        // no trap: OrdinaryGet on the TARGET with the ORIGINAL receiver
+        // (spec 10.5.7 step 5) — a target accessor's getter runs with the
+        // receiver, and a proxy target's own [[Get]] trap still dispatches
+        None => cx.get_with_receiver(JSValue::Object(t), key_value(k), receiver),
         Some(f) => {
             let ret = cx.call(f, JSValue::Object(h), &[JSValue::Object(t), key_value(k), receiver])?;
             if let Some(d) = desc_of(cx, t, k)? {

@@ -943,12 +943,20 @@ impl Context {
     }
 
     pub fn get_obj_key(&mut self, o: JSObject, k: &PropKey) -> JsResult<JSValue> {
-        // Proxy: [[Get]] — trap (this=handler, receiver=proxy) plus the
+        self.get_key_rx(o, k, JSValue::Object(o))
+    }
+
+    /// OrdinaryGet-with-receiver (spec 10.4.5 / OrdinaryGetWithReceiver):
+    /// one spine for exotic reads (dense Array, TypedArray, String-wrapper
+    /// chars), own slots and the `[[GetPrototypeOf]]`-based chain walk;
+    /// accessors and proxy ancestors receive `receiver` verbatim.
+    pub fn get_key_rx(&mut self, o: JSObject, k: &PropKey, receiver: JSValue) -> JsResult<JSValue> {
+        // Proxy: [[Get]] — trap (this=handler, receiver=receiver) plus the
         // post-trap invariants; absent trap → the target's own [[Get]]
         // (exotic targets included).
         if crate::builtins::proxy::is_proxy(self, o) {
             crate::builtins::proxy::check_live(self, o)?;
-            return crate::builtins::proxy::trapped_get(self, o, k, JSValue::Object(o));
+            return crate::builtins::proxy::trapped_get(self, o, k, receiver);
         }
         if let Some(ObjectData::Array { data, .. }) = self.heap.get(o) {
             if let PropKey::Index(i) = k {
@@ -985,7 +993,7 @@ impl Context {
                 }
             }
         }
-        // own slot first
+        // own slot first; an accessor runs with the RECEIVER as `this`
         if let Some(p) = self.heap.own_prop(o, k) {
             return match p {
                 Prop::Data { value, .. } => Ok(value.clone()),
@@ -993,7 +1001,7 @@ impl Context {
                     if get.is_undefined() {
                         Ok(JSValue::Undefined)
                     } else {
-                        self.call(get.clone(), JSValue::Object(o), &[])
+                        self.call(get.clone(), receiver, &[])
                     }
                 }
             };
@@ -1005,7 +1013,7 @@ impl Context {
         let mut cur = crate::builtins::proxy::trapped_get_proto(self, o)?;
         while let Some(c) = cur {
             if crate::builtins::proxy::is_proxy(self, c) {
-                return crate::builtins::proxy::trapped_get(self, c, k, JSValue::Object(o));
+                return crate::builtins::proxy::trapped_get(self, c, k, receiver);
             }
             if let Some(p) = self.heap.own_prop(c, k) {
                 return match p {
@@ -1014,7 +1022,7 @@ impl Context {
                         if get.is_undefined() {
                             Ok(JSValue::Undefined)
                         } else {
-                            self.call(get.clone(), JSValue::Object(o), &[])
+                            self.call(get.clone(), receiver, &[])
                         }
                     }
                 };
@@ -1552,38 +1560,13 @@ impl Context {
     // ——— call / construct ———
 
     #[inline]
-    /// get with explicit receiver (Reflect.get).
+    /// get with explicit receiver (Reflect.get): one spine with
+    /// `get_obj_key` — exotic reads, own slots and the trap-aware chain
+    /// walk all preserve the receiver.
     pub fn get_with_receiver(&mut self, target: JSValue, key: JSValue, receiver: JSValue) -> JsResult<JSValue> {
         let o = self.to_object(target)?;
         let k = self.to_property_key(key)?;
-        // Proxy [[Get]] always dispatches through the trap (Reflect.get on a
-        // proxy is the proxy's own [[Get]]; the explicit receiver is passed
-        // through, invariants checked against the trap-aware target).
-        if crate::builtins::proxy::is_proxy(self, o) {
-            crate::builtins::proxy::check_live(self, o)?;
-            return crate::builtins::proxy::trapped_get(self, o, &k, receiver);
-        }
-        match self.get_own_prop_with(o, &k) {
-            Some(Prop::Accessor { get, .. }) => {
-                if get.is_undefined() {
-                    Ok(JSValue::Undefined)
-                } else {
-                    self.call(get.clone(), receiver, &[])
-                }
-            }
-            Some(Prop::Data { value, .. }) => Ok(value.clone()),
-            None => {
-                let proto = self.heap.proto_of(o).flatten();
-                match proto {
-                    Some(p) => self.get_with_receiver(JSValue::Object(p), JSValue::Str(match &k {
-                        PropKey::Atom(a) => a.0.clone(),
-                        PropKey::Index(i) => std::rc::Rc::from(crate::number::to_js_string(*i as f64).as_str()),
-                        PropKey::Symbol(_) => return Ok(JSValue::Undefined),
-                    }), receiver),
-                    None => Ok(JSValue::Undefined),
-                }
-            }
-        }
+        self.get_key_rx(o, &k, receiver)
     }
 
     /// set with explicit receiver (Reflect.set): returns success bool.
