@@ -840,8 +840,46 @@ fn starts_with(cx: &mut Context, this: JSValue, a: &[JSValue], front: bool) -> J
     }
 }
 
+/// ASCII sources keep byte indices ≡ UTF-16 code-unit indices, so the
+/// hot slicing ops work directly on the shared `str` buffer: a `slice(-1)`
+/// of a 64K string must not decode 64K units first.
+#[inline]
+fn ascii_slice_bounds(cx: &mut Context, a: &[JSValue], len: usize) -> JsResult<Option<(usize, usize)>> {
+    let len_f = len as f64;
+    let int_s = arg_int(cx, a.first())?;
+    let st = if int_s.is_nan() {
+        0usize
+    } else if int_s < 0.0 {
+        (len_f + int_s).max(0.0) as usize
+    } else {
+        (int_s as usize).min(len)
+    };
+    let e = match a.get(1) {
+        None | Some(JSValue::Undefined) => len,
+        _ => {
+            let int_e = arg_int(cx, a.get(1))?;
+            if int_e.is_nan() {
+                0
+            } else if int_e < 0.0 {
+                (len_f + int_e).max(0.0) as usize
+            } else {
+                (int_e as usize).min(len)
+            }
+        }
+    };
+    Ok(if e <= st { None } else { Some((st, e)) })
+}
+
 fn m_slice(cx: &mut Context, this: JSValue, a: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
-    let su = units(this_string(cx, this)?.as_ref());
+    let src = this_string(cx, this)?;
+    if src.is_ascii() {
+        let (st, e) = match ascii_slice_bounds(cx, a, src.len())? {
+            Some(r) => r,
+            None => return Ok(JSValue::Str(Rc::from(""))),
+        };
+        return Ok(JSValue::Str(Rc::from(&src[st..e])));
+    }
+    let su = units(src.as_ref());
     let len = su.len() as f64;
     let int_s = arg_int(cx, a.first())?;
     let st = if int_s.is_nan() {
