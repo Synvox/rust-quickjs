@@ -1340,7 +1340,19 @@ impl Context {
             }
             return Ok(true);
         }
-        Ok(false)
+        // OrdinaryDelete on the exotic spaces (ng pins): live TypedArray
+        // indices and String-wrapper chars are non-configurable (reject),
+        // `length` is non-configurable on Arrays but an unmaterialized
+        // exotic read on TypedArrays (both engines: delete → true); a key
+        // genuinely absent from an ordinary object deletes successfully
+        // (spec 10.4.6 step 1).
+        match (self.heap.get(o), &k) {
+            (Some(ObjectData::TypedArray { view, .. }), PropKey::Index(i)) => Ok((*i as usize) >= view.length),
+            (Some(ObjectData::Array { .. }), PropKey::Atom(a)) => Ok(a.as_str() != "length"),
+            (Some(ObjectData::Wrapper { prim: JSValue::Str(s), .. }), PropKey::Index(i)) => Ok((*i as usize) >= crate::context::utf16_len(s)),
+            (Some(ObjectData::Wrapper { prim: JSValue::Str(_), .. }), PropKey::Atom(a)) => Ok(a.as_str() != "length"),
+            _ => Ok(true),
+        }
     }
 
     // ——— conversions ———

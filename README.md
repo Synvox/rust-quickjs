@@ -45,7 +45,7 @@ Validated continuously against the upstream `quickjs/tests/*.js` corpus
 - **Proxy trap edge cases**: all traps dispatch with their invariant suites
   (incl. `apply`/`construct` delegation and revocable proxies; the `[[Get]]`
   prototype-chain walk, `HasProperty`/`[[GetOwnProperty]]` chain walks and
-  preventExtensions are trap-aware); 21 of 311 test262 cases still fail on
+  preventExtensions are trap-aware); 17 of 311 test262 cases still fail on
   trap-call *ordering* and receiver-binding edges (e.g. `set` with a foreign
   receiver, define/delete on proxy-target chains) — honest failures under
   active triage, not missing traps.

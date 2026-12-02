@@ -753,6 +753,9 @@ pub(crate) fn trapped_keys(cx: &mut Context, o: JSObject, enumerable_only: bool)
         None => return Ok(if enumerable_only { cx.own_keys(o) } else { cx.own_property_names(o) }),
         Some(p) => p,
     };
+    // spec 10.5.12/10.5.11: every key-collection entry point starts with
+    // the revoked check
+    check_live(cx, o)?;
     let keys_trap = get_trap(cx, o, "ownKeys")?;
     let gopd_trap = get_trap(cx, o, "getOwnPropertyDescriptor")?;
     if keys_trap.is_none() && gopd_trap.is_none() {
