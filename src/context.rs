@@ -1000,8 +1000,12 @@ impl Context {
         }
         if let Some(ObjectData::Array { data, .. }) = self.heap.get(o) {
             if let PropKey::Index(i) = &k {
-                let i = *i as usize;
-                return Ok(i < data.length as usize && !data.is_hole(i));
+                // in-bounds non-hole index → own property; out of bounds
+                // (and, matching quickjs-ng, holes) fall through to the
+                // prototype chain walk below
+                if (*i as usize) < data.length as usize && !data.is_hole(*i as usize) {
+                    return Ok(true);
+                }
             }
         }
         if self.heap.own_prop(o, &k).is_some() {
