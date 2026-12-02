@@ -679,7 +679,9 @@ impl Context {
     }
 
     pub fn new_function_js(&mut self, body: crate::object::FnBody, env: Option<Rc<Environment>>, name: Option<Atom>, arrow_this: Option<JSValue>) -> JSValue {
-        let length = body.params.iter().filter(|p| !p.rest && p.default.is_none()).count();
+        // spec 20.2.4.3/function [[Length]]: number of leading parameters
+        // without initializers — counting stops at the FIRST default/rest
+        let length = body.params.iter().take_while(|p| !p.rest && p.default.is_none()).count();
         let is_arrow = body.is_arrow;
         let is_gen = body.is_generator;
         let body_span = body.span;

@@ -2757,6 +2757,20 @@ mod tests {
     }
 
     #[test]
+    fn length_stops_at_first_default() {
+        // spec 10.2.1.2 / 20.2.4.3: [[Length]] counts leading params without
+        // initializers only — `(a=1, b)`, `(a, b=2, c)` ⇒ 0, `(a=1, ...r)` ⇒ 0
+        let mut cx = ctx();
+        let body = vec![ret(num(7.0))];
+        let f1 = ev0(&mut cx, fun(Some("g1"), vec![dparam("a", num(1.0)), param("b")], body.clone()));
+        assert_eq!(n(cx.get(f1, JSValue::from("length")).unwrap()), 0.0);
+        let f2 = ev0(&mut cx, fun(Some("g2"), vec![param("a"), dparam("b", num(2.0)), param("c")], body.clone()));
+        assert_eq!(n(cx.get(f2, JSValue::from("length")).unwrap()), 1.0);
+        let f3 = ev0(&mut cx, fun(Some("g3"), vec![dparam("a", num(1.0)), restp("r")], body));
+        assert_eq!(n(cx.get(f3, JSValue::from("length")).unwrap()), 0.0);
+    }
+
+    #[test]
     fn arguments_length() {
         let mut cx = ctx();
         let f = fun(None, vec![], vec![ret(mem(id("arguments"), "length"))]);
