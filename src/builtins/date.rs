@@ -52,6 +52,8 @@ const fn fmt(format: u32, part: u32) -> u32 {
 pub fn install(cx: &mut Context, realm: &mut Realm) {
     let proto = realm.date_proto;
     let ctor = cx.new_native_ctor("Date", 7, date_ctor, JSValue::Undefined, Some((ObjKind::Date, "Date.prototype")));
+    // callable without `new`: returns the current-date STRING (spec 21.4.1.1)
+    cx.mark_callable(ctor.as_object().unwrap());
     let co = ctor.as_object().unwrap();
     // new_native_ctor allocated a fresh proto: swap in the realm's own.
     let k_proto = atom(cx, "prototype");
@@ -1219,14 +1221,13 @@ mod tests {
     }
 
     #[test]
-    fn ctor_plain_call_throws() {
-        // native constructors are new-only in this spine
+    fn ctor_plain_call_returns_string() {
+        // spec 21.4.1.1: `Date()` called without `new` returns the
+        // current date as a string, not an instance
         let mut cx = mk();
         let c = cx.get(cx.global_value(), JSValue::from("Date")).unwrap();
-        assert!(matches!(
-            cx.call(c, JSValue::Undefined, &[]),
-            Err(JsError::Type(_)) | Err(JsError::Throw(_))
-        ));
+        let r = cx.call(c, JSValue::Undefined, &[]).unwrap();
+        assert!(matches!(r, JSValue::Str(_)));
     }
 
     // ——— statics ———

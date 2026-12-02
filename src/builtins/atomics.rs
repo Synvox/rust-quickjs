@@ -1029,7 +1029,7 @@ mod tests {
         let k_vof = PropKey::Atom(c.intern("valueOf"));
         let k_buf = PropKey::Atom(c.intern("$buf"));
         c.define_value(eo, k_vof.clone(), detach_fn.clone(), PropFlags::DEFAULT);
-        c.define_value(eo, k_buf.clone(), JSValue::Object(buf), PropFlags::DEFAULT);
+        c.define_value(eo, k_buf.clone(), JSValue::Object(buf), PropFlags::HIDDEN);
         // one fresh buffer+view+operand per op: the first call's operand
         // coercion detaches the buffer under the validated index, and every op
         // answers with the same post-coercion RangeError

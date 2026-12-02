@@ -250,8 +250,8 @@ fn make_iter(cx: &mut Context, arr: JSValue, kind: &'static str) -> JSValue {
         proto: Some(cx.realm().iterator_proto),
         props: PropMap::new(),
     });
-    def(cx, it, "$arr", arr, PropFlags::DEFAULT);
-    def(cx, it, "$idx", JSValue::from(0.0), PropFlags::DEFAULT);
+    def(cx, it, "$arr", arr, PropFlags::HIDDEN);
+    def(cx, it, "$idx", JSValue::from(0.0), PropFlags::HIDDEN);
     let next = cx.new_native_fn("next", 0, iter_next, JSValue::from(kind));
     def(cx, it, "next", next, PropFlags::DEFAULT);
     let selff = cx.new_native_fn("[Symbol.iterator]", 0, iter_self, JSValue::Undefined);

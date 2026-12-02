@@ -599,7 +599,7 @@ fn string_iterator_next(cx: &mut Context, this: JSValue, _a: &[JSValue], _f: JSO
             let next = if me == ms { advance_index(&su, ms, fl.unicode) } else { me };
             set_last_index(cx, rx, next as f64);
             let k = PropKey::Atom(cx.intern("$idx"));
-            cx.define_value(io,k, JSValue::number(next as f64), PropFlags::DEFAULT);
+            cx.define_value(io,k, JSValue::number(next as f64), PropFlags::HIDDEN);
             let k = PropKey::Atom(cx.intern("value"));
             let vv = match_result(cx, &re, &m.caps, &su, &sa, Some(ms))?;
             cx.define_value(oo,k, vv, PropFlags::DEFAULT);
@@ -1297,7 +1297,7 @@ fn string_iterator_new(cx: &mut Context, this: JSValue, _a: &[JSValue], _f: JSOb
     let k = PropKey::Atom(cx.intern("$data"));
     cx.define_value(io,k, JSValue::Str(sv), PropFlags::HIDDEN);
     let k = PropKey::Atom(cx.intern("$idx"));
-    cx.define_value(io,k, JSValue::uint(0), PropFlags::DEFAULT);
+    cx.define_value(io,k, JSValue::uint(0), PropFlags::HIDDEN);
     Ok(it)
 }
 
@@ -1331,7 +1331,7 @@ fn string_iter_next(cx: &mut Context, this: JSValue, _a: &[JSValue], _f: JSObjec
     let k = PropKey::Atom(cx.intern("done"));
     cx.define_value(oo,k, JSValue::FALSE, PropFlags::DEFAULT);
     let k = PropKey::Atom(cx.intern("$idx"));
-    cx.define_value(io,k, JSValue::uint((i + w) as u32), PropFlags::DEFAULT);
+    cx.define_value(io,k, JSValue::uint((i + w) as u32), PropFlags::HIDDEN);
     Ok(out)
 }
 

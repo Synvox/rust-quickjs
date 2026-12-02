@@ -706,16 +706,17 @@ impl Context {
                 src: self.fn_span(body_span),
             },
         });
+        // spec order for function own props: `length`, `name`, `prototype`
+        let len_key = PropKey::Atom(self.intern("length"));
+        self.define(func, len_key, Prop::data(JSValue::int(length as i32), PropFlags { writable: false, enumerable: false, configurable: true }));
+        let name_key = PropKey::Atom(self.intern("name"));
+        self.define(func, name_key, Prop::data(JSValue::from(name.map(|a| a.0.clone()).unwrap_or_else(|| Rc::from(""))), PropFlags { writable: false, enumerable: false, configurable: true }));
         if !is_arrow && !is_gen {
             let ctor_key = PropKey::Atom(self.intern("constructor"));
             self.define(po, ctor_key, Prop::data(JSValue::Object(func), PropFlags::HIDDEN_CONSTRUCTOR_FOR_PROTO));
             let proto_key = PropKey::Atom(self.intern("prototype"));
             self.define(func, proto_key, Prop::data(proto_obj, PropFlags { writable: true, enumerable: false, configurable: false }));
         }
-        let name_key = PropKey::Atom(self.intern("name"));
-        self.define(func, name_key, Prop::data(JSValue::from(name.map(|a| a.0.clone()).unwrap_or_else(|| Rc::from(""))), PropFlags { writable: false, enumerable: false, configurable: true }));
-        let len_key = PropKey::Atom(self.intern("length"));
-        self.define(func, len_key, Prop::data(JSValue::int(length as i32), PropFlags { writable: false, enumerable: false, configurable: true }));
         JSValue::Object(func)
     }
 
@@ -741,13 +742,15 @@ impl Context {
                 src: None,
             },
         });
-        let nk = PropKey::Atom(self.intern("name"));
-        self.define(f, nk, Prop::data(JSValue::Str(name_a.0.clone()), PropFlags { writable: false, enumerable: false, configurable: true }));
+        // property order per spec/node: `length` precedes `name`; the
+        // engine-internal `$data` slot is never observable
         let lk = PropKey::Atom(self.intern("length"));
         self.define(f, lk, Prop::data(JSValue::int(length as i32), PropFlags { writable: false, enumerable: false, configurable: true }));
+        let nk = PropKey::Atom(self.intern("name"));
+        self.define(f, nk, Prop::data(JSValue::Str(name_a.0.clone()), PropFlags { writable: false, enumerable: false, configurable: true }));
         if !data.is_undefined() {
             let dk = PropKey::Atom(self.intern("$data"));
-            self.define(f, dk, Prop::data(data, PropFlags::DEFAULT));
+            self.define(f, dk, Prop::data(data, PropFlags::HIDDEN));
         }
         JSValue::Object(f)
     }
@@ -775,18 +778,20 @@ impl Context {
                 src: None,
             },
         });
+        // spec order: `length`, `name`, `prototype`; the engine-internal
+        // `$data` slot stays hidden (never enumerable / observable)
+        let lk = PropKey::Atom(self.intern("length"));
+        self.define(f, lk, Prop::data(JSValue::int(length as i32), PropFlags { writable: false, enumerable: false, configurable: true }));
+        let nk = PropKey::Atom(self.intern("name"));
+        self.define(f, nk, Prop::data(JSValue::Str(name_a.0.clone()), PropFlags { writable: false, enumerable: false, configurable: true }));
         let po = self.alloc_proto(pk, pc, Some(self.realm.object_proto));
         let proto_key = PropKey::Atom(self.intern("prototype"));
         self.define(f, proto_key, Prop::data(JSValue::Object(po), PropFlags { writable: true, enumerable: false, configurable: false }));
         let ctor_key = PropKey::Atom(self.intern("constructor"));
         self.define(po, ctor_key, Prop::data(JSValue::Object(f), PropFlags::HIDDEN_CONSTRUCTOR_FOR_PROTO));
-        let nk = PropKey::Atom(self.intern("name"));
-        self.define(f, nk, Prop::data(JSValue::Str(name_a.0.clone()), PropFlags { writable: false, enumerable: false, configurable: true }));
-        let lk = PropKey::Atom(self.intern("length"));
-        self.define(f, lk, Prop::data(JSValue::int(length as i32), PropFlags { writable: false, enumerable: false, configurable: true }));
         if !data.is_undefined() {
             let dk = PropKey::Atom(self.intern("$data"));
-            self.define(f, dk, Prop::data(data, PropFlags::DEFAULT));
+            self.define(f, dk, Prop::data(data, PropFlags::HIDDEN));
         }
         JSValue::Object(f)
     }
@@ -1867,6 +1872,13 @@ impl Context {
         self.define_value(o, k, JSValue::Bool(true), PropFlags::HIDDEN);
     }
 
+    /// Allow a `NativeCtor` to be invoked WITHOUT `new` (spec's callable
+    /// builtins: `RegExp`, `Date`, `Symbol`, `Function`, `Error`, …).
+    pub fn mark_callable(&mut self, o: JSObject) {
+        let k = PropKey::from_atom(Atom::from("$callable"));
+        self.define_value(o, k, JSValue::Bool(true), PropFlags::HIDDEN);
+    }
+
     /// `Symbol` has a [[Construct]] slot (so `isConstructor(Symbol)` is
     /// true and Reflect.construct accepts it as newTarget) that only throws
     /// when actually invoked (`new Symbol()` ⇒ TypeError, spec 20.4.1).
@@ -1938,15 +1950,35 @@ impl Context {
         let d = match self.heap.get(func) {
             Some(ObjectData::Function { func: fd, .. }) => match &fd.flavor {
                 FnFlavor::Native { call, .. } => D::Native(*call),
-                FnFlavor::NativeCtor { .. } => {
-                    // Native error constructors are callable without `new`
-                    // (return a new instance); other class ctors throw.
-                    let callable = !self.fn_data(func).is_undefined();
-                    if callable {
-                        return self.construct(JSValue::Object(func), args, None);
+                FnFlavor::NativeCtor { name, .. } => {
+                    // plain-call callability is an explicit per-ctor marker
+                    // (`mark_callable`): RegExp, Date, Function and the Error
+                    // family construct without `new`; class-style ctors
+                    // (`Map`, `Promise`, `Proxy`, TypedArrays …) throw.
+                    // All heap reads happen BEFORE the mutable construct.
+                    let callable = matches!(
+                        self.heap.own_prop(func, &PropKey::from_atom(Atom::from("$callable"))),
+                        Some(Prop::Data { value: JSValue::Bool(true), .. })
+                    );
+                    // `Date()` called as a function returns the formatted
+                    // date string, not an instance (spec 21.4.1.1)
+                    let is_date = name.as_str() == "Date";
+                    if !callable {
+                        return Err(JsError::type_err(format!(
+                            "Class constructor {} cannot be invoked without 'new'",
+                            name.as_str()
+                        )));
                     }
-                    let n = fd.name.as_ref().map(|a| a.as_str().to_string()).unwrap_or_default();
-                    return Err(JsError::type_err(format!("Class constructor {n} cannot be invoked without 'new'")));
+                    let r = self.construct(JSValue::Object(func), args, None)?;
+                    if is_date {
+                        let ts = self.get(r.clone(), JSValue::from("toString"))?;
+                        if let Some(so) = ts.as_object() {
+                            if self.is_callable(so) {
+                                return self.call(ts, r, &[]);
+                            }
+                        }
+                    }
+                    return Ok(r);
                 }
                 FnFlavor::Js(b) => D::Js(b.clone(), fd.env.clone(), fd.arrow_this.clone()),
                 FnFlavor::Bound { target, this: bt, args: ba } => {
@@ -2418,6 +2450,18 @@ impl Context {
 
     /// Own keys ignoring enumerability (Object.getOwnPropertyNames incl. length).
     pub fn own_property_names(&mut self, o: JSObject) -> Vec<JSValue> {
+        // engine-internal payload/marker slots (quickjs-ng keeps these in
+        // C-level internal slots; the port stashes them under `$`-names on
+        // the property map — they must never surface here)
+        fn internal_slot(name: &str) -> bool {
+            matches!(
+                name,
+                "$args" | "$arr" | "$buf" | "$callable" | "$col" | "$ctor" | "$ctor-throws"
+                    | "$data" | "$file" | "$fname" | "$hint" | "$idx" | "$i" | "$line" | "$method"
+                    | "$native" | "$ns" | "$prev" | "$prim" | "$re" | "$reject" | "$src" | "$ta"
+                    | "$value" | "$views" | "$done" | "$recs" | "$dsp"
+            )
+        }
         let mut out = Vec::new();
         match self.heap.get(o) {
             Some(ObjectData::Array { data, props, .. }) => {
@@ -2431,7 +2475,9 @@ impl Context {
                 }
                 for (k, _) in props.iter() {
                     if let PropKey::Atom(a) = k {
-                        out.push(JSValue::Str(a.0.clone()));
+                        if !internal_slot(a.as_str()) {
+                            out.push(JSValue::Str(a.0.clone()));
+                        }
                     } else if let PropKey::Symbol(s) = k {
                         out.push(JSValue::Object(s));
                     }
@@ -2456,7 +2502,11 @@ impl Context {
                 };
                 for (k, _) in props.iter() {
                     match k {
-                        PropKey::Atom(a) => out.push(JSValue::Str(a.0.clone())),
+                        PropKey::Atom(a) => {
+                            if !internal_slot(a.as_str()) {
+                                out.push(JSValue::Str(a.0.clone()));
+                            }
+                        }
                         PropKey::Index(i) => out.push(JSValue::from(std::rc::Rc::<str>::from(i.to_string().as_str()))),
                         PropKey::Symbol(s) => out.push(JSValue::Object(s)),
                     }

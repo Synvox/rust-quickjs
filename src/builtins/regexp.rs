@@ -9,6 +9,8 @@ use std::rc::Rc;
 
 pub fn install(cx: &mut Context, realm: &mut Realm) {
     let ctor = cx.new_native_ctor("RegExp", 2, regexp_ctor, JSValue::Undefined, Some((ObjKind::RegExp, "RegExp")));
+    // callable without `new` (spec 22.2.1): `RegExp("a")` === `new RegExp("a")`
+    cx.mark_callable(ctor.as_object().unwrap());
     let proto = realm.regexp_proto;
 
     // relink: the ctor's auto-generated orphan prototype is replaced by the

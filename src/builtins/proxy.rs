@@ -30,13 +30,14 @@ use crate::object::{JSObject, ObjectData, ObjKind, PropFlags, PropKey, Shape};
 use crate::value::{Atom, JSValue};
 
 pub fn install(cx: &mut Context, realm: &mut Realm) {
-    // callable ctor (`Proxy(t, h)` without `new` also constructs, like
-    // quickjs-ng, via the non-undefined fn data marker on NativeCtor);
-    // instances allocate as ObjectData::Proxy.
-    let ctor = cx.new_native_ctor("Proxy", 2, proxy_ctor, JSValue::Bool(true), Some((ObjKind::Proxy, "Proxy")));
-    // static methods: Proxy.revocable (spec 10.5.12); the ctor is callable
-    // both as `Proxy(t,h)` and `new Proxy(t,h)` (data marker on NativeCtor)
+    // class-style ctor: `new Proxy(t, h)` only — a plain call raises
+    // `TypeError` (the `$callable` marker stays unset), and the ctor has
+    // NO `prototype` own property (spec 20.18.1, ng/node parity)
+    let ctor = cx.new_native_ctor("Proxy", 2, proxy_ctor, JSValue::Undefined, Some((ObjKind::Proxy, "Proxy")));
     if let Some(co) = ctor.as_object() {
+        if let Some(ObjectData::Function { props, .. }) = cx.heap.get_mut(co) {
+            props.remove(&PropKey::Atom(Atom::from("prototype")));
+        }
         let rv = cx.new_native_fn("revocable", 2, proxy_revocable, JSValue::Undefined);
         let rk = PropKey::Atom(cx.intern("revocable"));
         cx.define_value(co, rk, rv, PropFlags::DEFAULT);
@@ -75,7 +76,8 @@ fn proxy_revocable(cx: &mut Context, _this: JSValue, args: &[JSValue], _f: JSObj
     });
     let pv = JSValue::Object(p);
     // `revoke` reaches its proxy through the native fn's $data slot
-    let revoke_fn = cx.new_native_fn("revoke", 0, revoke_native, pv.clone());
+    // spec 10.5.12: the revocation function's `name` is the empty string
+    let revoke_fn = cx.new_native_fn("", 0, revoke_native, pv.clone());
     let o = cx.new_plain();
     let oo = o.as_object().unwrap();
     let pk = PropKey::Atom(cx.intern("proxy"));

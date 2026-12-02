@@ -1509,9 +1509,9 @@ fn make_iter(cx: &mut Context, this: JSValue, kind: &'static str) -> JsResult<JS
     let _ = ta_len(cx, &JSValue::Object(o))?;
     let it = cx.new_plain().as_object().unwrap();
     let k_ta = PropKey::from_atom(cx.intern("$ta"));
-    cx.define_value(it, k_ta, JSValue::Object(o), PropFlags::DEFAULT);
+    cx.define_value(it, k_ta, JSValue::Object(o), PropFlags::HIDDEN);
     let ik = PropKey::from_atom(cx.intern("$idx"));
-    cx.define_value(it, ik, num(0.0), PropFlags::DEFAULT);
+    cx.define_value(it, ik, num(0.0), PropFlags::HIDDEN);
     let next = cx.new_native_fn("next", 0, iter_next, JSValue::from(kind));
     let k_next = PropKey::from_atom(cx.intern("next"));
     cx.define_value(it, k_next, next, PropFlags::DEFAULT);

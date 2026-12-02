@@ -381,10 +381,10 @@ fn install_suppressed_error(cx: &mut Context, realm: &mut Realm) {
     let k_msg = PropKey::Atom(cx.intern("message"));
     cx.define_value(proto, k_msg, JSValue::from(""), RW_HID);
 
-    // non-undefined `data` keeps the ctor callable without `new`, like the
-    // other native error constructors (`error.rs`).
-    let ctor_v = cx.new_native_ctor("SuppressedError", 3, suppressed_construct, JSValue::from("suppressed-error-ctor"), Some((ObjKind::Error, "SuppressedError")));
+    // callable without `new`, like the other native error constructors
+    let ctor_v = cx.new_native_ctor("SuppressedError", 3, suppressed_construct, JSValue::Undefined, Some((ObjKind::Error, "SuppressedError")));
     let ctor = ctor_v.as_object().unwrap();
+    cx.mark_callable(ctor);
     // native error subclasses inherit the *constructor* `Error`
     if let Some(parent) = realm.ctors.get("Error") {
         if let Some(ObjectData::Function { proto: cp, .. }) = cx.heap.get_mut(ctor) {

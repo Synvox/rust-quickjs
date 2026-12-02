@@ -687,6 +687,12 @@ fn get_own_property_symbols(cx: &mut Context, _this: JSValue, args: &[JSValue], 
 fn get_own_property_descriptor(cx: &mut Context, _this: JSValue, args: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
     let o = arg_obj(cx, arg(args, 0))?;
     let k = cx.to_property_key(arg(args, 1))?;
+    // [[GetOwnProperty]] — on a proxy the trap owns the answer (with the
+    // invariant suite); ordinary objects fall through to the heap slot.
+    if crate::builtins::proxy::is_proxy(cx, o) {
+        let kv = crate::builtins::proxy::key_value(&k);
+        return cx.get_own_descriptor(o, kv);
+    }
     if let Some(p) = cx.heap.own_prop(o, &k).cloned() {
         return Ok(descriptor_value(cx, &p));
     }

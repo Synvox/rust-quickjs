@@ -23,7 +23,7 @@ Validated continuously against the upstream `quickjs/tests/*.js` corpus
 | Promise + microtask queue (`then`/`catch`/`finally`/`all`/`allSettled`/`race`/`any`) | ✅ |
 | Explicit Resource Management (`DisposableStack`/`AsyncDisposableStack`/`SuppressedError` runtime API) | ✅ |
 | RegExp engine (backtracking VM, named groups, sticky/unicode; `v`-mode basics: `\q{…}` + escape legality — set operators/nested classes/lookbehind honest `SyntaxError`) | ✅ |
-| Proxy (get/set/has/deleteProperty/ownKeys/getOwnPropertyDescriptor/isExtensible traps + `Reflect` dispatch + invariant checks; apply/construct traps simplified) | 🚧 |
+| Proxy (every trap: get/set/has/deleteProperty/ownKeys/getOwnPropertyDescriptor/isExtensible/getPrototypeOf/setPrototypeOf/preventExtensions + `apply`/`construct` delegation + `Proxy.revocable` + invariant checks + `Reflect` dispatch) | ✅ |
 | `new Function` constructor (sloppy/strict body parse, `[[HasOwnProperty]]`-clean result) | ✅ |
 | `Function.prototype.bind` exotic semantics | ✅ |
 | Generators / async-await | ❌ parse-only; evaluator throws `TypeError` — see Gaps |
@@ -42,8 +42,11 @@ Validated continuously against the upstream `quickjs/tests/*.js` corpus
   set operators `&&`/`--`/`~~`, nested classes, lookbehind and possessive
   quantifiers raise `SyntaxError` rather than mis-matching). `\p{…}` covers
   general categories via generated unicode tables.
-- **Proxy `apply`/`construct` traps and revocable proxies** are not
-  implemented (property traps + invariants are).
+- **Proxy trap edge cases**: all traps dispatch with their invariant suites
+  (incl. `apply`/`construct` delegation and revocable proxies); ~50
+  test262 cases still fail on trap-call *ordering* and receiver-binding
+  edges (e.g. `set` with a foreign receiver, gopd descriptor-shape
+  cross-checks) — honest failures under active triage, not missing traps.
 - **quickjs-ng ↔ Node divergences**: where upstream quickjs-ng deviates
   from standard Node/V8 (named-group scope cap) we follow quickjs-ng;
   our own narrowings (no timezone database ⇒ UTC) are catalogued in
@@ -125,7 +128,7 @@ Skips are honest, not silent: generator/`async`/`await` body tests,
 `explicit-resource-management` statements, BigInt, shadow realms, and every
 `features:` token the engine does not implement are skipped by name, never
 counted as passes. Remaining failures cluster in the same documented gaps
-(Proxy `apply`/`construct` traps, `v`-mode set operators, `RegExp` lookbehind)
+(`v`-mode set operators, `RegExp` lookbehind, generator/`async` bodies)
 plus spec-edge descriptor-ordering tests still under triage.
 
 ### Performance

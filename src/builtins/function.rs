@@ -16,11 +16,9 @@ use std::rc::Rc;
 pub fn install(cx: &mut Context, realm: &mut Realm) {
     let proto = realm.function_proto;
     let ctor = cx.new_native_ctor("Function", 1, function_ctor, JSValue::Undefined, None);
-    // A non-undefined `$data` is what makes a `FnFlavor::NativeCtor` callable
-    // without `new` (`Context::call_obj`): `Function("return 1")()` must
-    // construct just like `new Function("return 1")()`. Attached directly so
-    // the marker stays non-enumerable (`Object.keys(Function)` stays empty).
-    cx.define_value(ctor.as_object().unwrap(), pk("$data"), JSValue::from("function-ctor"), PropFlags::HIDDEN);
+    // callable without `new`: `Function("return 1")()` constructs just like
+    // `new Function(...)` (spec 20.2.1.1)
+    cx.mark_callable(ctor.as_object().unwrap());
     // Point the ctor's `prototype` at the realm's shared `%Function.prototype%`
     // (not `new_native_ctor`'s fresh object) so `f instanceof Function` and the
     // `%Function.prototype%` methods resolve through one canonical proto.
