@@ -119,8 +119,10 @@ fn r_is_ext(cx: &mut Context, _t: JSValue, a: &[JSValue], _f: JSObject) -> JsRes
 
 fn r_prevent(cx: &mut Context, _t: JSValue, a: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
     let o = obj(cx, a.first().unwrap_or(&JSValue::Undefined))?;
-    cx.prevent_extensions(o)?;
-    Ok(JSValue::Object(o))
+    // spec 10.4.4: Reflect.preventExtensions answers with a boolean
+    // (the proxy's `preventExtensions` trap owns the verdict)
+    let ok = crate::builtins::proxy::trapped_prevent_ext(cx, o)?;
+    Ok(JSValue::Bool(ok))
 }
 
 fn r_apply(cx: &mut Context, _t: JSValue, a: &[JSValue], _f: JSObject) -> JsResult<JSValue> {

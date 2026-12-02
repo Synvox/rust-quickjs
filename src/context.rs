@@ -1004,7 +1004,22 @@ impl Context {
                 return Ok(i < data.length as usize && !data.is_hole(i));
             }
         }
-        Ok(self.find_own(o, &k).is_some())
+        if self.heap.own_prop(o, &k).is_some() {
+            return Ok(true);
+        }
+        // the prototype chain walk is `[[GetPrototypeOf]]`-based (spec
+        // 7.3.9): a proxy anywhere up the chain gets its `has` trap asked
+        let mut cur = crate::builtins::proxy::trapped_get_proto(self, o)?;
+        while let Some(c) = cur {
+            if crate::builtins::proxy::is_proxy(self, c) {
+                return crate::builtins::proxy::trapped_has(self, c, &k);
+            }
+            if self.heap.own_prop(c, &k).is_some() {
+                return Ok(true);
+            }
+            cur = crate::builtins::proxy::trapped_get_proto(self, c)?;
+        }
+        Ok(false)
     }
 
     /// OrdinarySet incl. dense arrays, length, strict rules.
