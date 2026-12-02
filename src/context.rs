@@ -935,7 +935,8 @@ impl Context {
         // Proxy: [[Get]] — trap (this=handler, receiver=proxy) plus the
         // post-trap invariants; absent trap → the target's own [[Get]]
         // (exotic targets included).
-        if crate::builtins::proxy::parts(self, o).is_some() {
+        if crate::builtins::proxy::is_proxy(self, o) {
+            crate::builtins::proxy::check_live(self, o)?;
             return crate::builtins::proxy::trapped_get(self, o, k, JSValue::Object(o));
         }
         if let Some(ObjectData::Array { data, .. }) = self.heap.get(o) {
@@ -988,7 +989,8 @@ impl Context {
         // Proxy: [[HasProperty]] — trap plus invariants (a falsy trap may
         // not hide a non-configurable target key; the target check runs
         // through the trap-aware descriptor read and IsExtensible, bug1626).
-        if crate::builtins::proxy::parts(self, o).is_some() {
+        if crate::builtins::proxy::is_proxy(self, o) {
+            crate::builtins::proxy::check_live(self, o)?;
             return crate::builtins::proxy::trapped_has(self, o, &k);
         }
         if let Some(ObjectData::Array { data, .. }) = self.heap.get(o) {
@@ -1042,7 +1044,8 @@ impl Context {
     pub fn set_obj_key(&mut self, o: JSObject, k: &PropKey, value: JSValue, strict: bool) -> JsResult<()> {
         // Proxy: [[Set]] — trap plus invariants; falsish throws strict
         // ("proxy: cannot set property"); the trap owns the write.
-        if crate::builtins::proxy::parts(self, o).is_some() {
+        if crate::builtins::proxy::is_proxy(self, o) {
+            crate::builtins::proxy::check_live(self, o)?;
             return crate::builtins::proxy::trapped_set(self, o, k, value, JSValue::Object(o), strict);
         }
         // TypedArray: index writes go to the backing buffer (`ta_set`
@@ -1100,7 +1103,8 @@ impl Context {
         // with an accessor fires the setter, with non-writable data blocks.
         let mut cur = self.heap.proto_of(o).flatten();
         while let Some(po) = cur {
-            if crate::builtins::proxy::parts(self, po).is_some() {
+            if crate::builtins::proxy::is_proxy(self, po) {
+                crate::builtins::proxy::check_live(self, po)?;
                 return crate::builtins::proxy::trapped_set(self, po, k, value, JSValue::Object(o), strict);
             }
             match self.heap.own_prop(po, k).cloned() {
@@ -1205,7 +1209,8 @@ impl Context {
         let k = self.to_property_key(key)?;
         // Proxy: [[Delete]] — trap plus invariants against the trap-aware
         // target (bug1626: IsExtensible may throw through the trap).
-        if crate::builtins::proxy::parts(self, o).is_some() {
+        if crate::builtins::proxy::is_proxy(self, o) {
+            crate::builtins::proxy::check_live(self, o)?;
             return crate::builtins::proxy::trapped_delete(self, o, &k, strict);
         }
         let props = match self.heap.get_mut(o) {
@@ -1453,7 +1458,8 @@ impl Context {
         // Proxy [[Get]] always dispatches through the trap (Reflect.get on a
         // proxy is the proxy's own [[Get]]; the explicit receiver is passed
         // through, invariants checked against the trap-aware target).
-        if crate::builtins::proxy::parts(self, o).is_some() {
+        if crate::builtins::proxy::is_proxy(self, o) {
+            crate::builtins::proxy::check_live(self, o)?;
             return crate::builtins::proxy::trapped_get(self, o, &k, receiver);
         }
         match self.get_own_prop_with(o, &k) {
@@ -1483,7 +1489,8 @@ impl Context {
     pub fn set_with_receiver(&mut self, target: JSValue, key: JSValue, value: JSValue, receiver: JSValue, has_receiver: bool) -> JsResult<bool> {
         let o = self.to_object(target)?;
         let k = self.to_property_key(key.clone())?;
-        if crate::builtins::proxy::parts(self, o).is_some() {
+        if crate::builtins::proxy::is_proxy(self, o) {
+            crate::builtins::proxy::check_live(self, o)?;
             return crate::builtins::proxy::trapped_set_v(self, o, &k, value, receiver.clone());
         }
         match self.get_own_prop_with(o, &k) {
@@ -1549,7 +1556,8 @@ impl Context {
         // Proxy: the `ownKeys` trap result goes through CreateListFromArrayLike
         // (strict — primitives throw) plus the invariant suite (duplicates,
         // non-configurable coverage, bug1626/bug1628); no trap → target keys.
-        if crate::builtins::proxy::parts(self, o).is_some() {
+        if crate::builtins::proxy::is_proxy(self, o) {
+            crate::builtins::proxy::check_live(self, o)?;
             let list = crate::builtins::proxy::trapped_own_keys(self, o)?;
             return Ok(self.new_array_of(list));
         }
@@ -1632,7 +1640,8 @@ impl Context {
         // Proxy: [[GetOwnProperty]] — the trap plus quickjs-ng's invariant
         // suite; invariant reads run against the trap-aware target and
         // IsExtensible (bug1626). No trap → the target's own descriptor.
-        if crate::builtins::proxy::parts(self, o).is_some() {
+        if crate::builtins::proxy::is_proxy(self, o) {
+            crate::builtins::proxy::check_live(self, o)?;
             return crate::builtins::proxy::trapped_gopd(self, o, &k);
         }
         // snapshot the slot before mutating (heap borrow ends here)
@@ -1663,7 +1672,8 @@ impl Context {
         let k = self.to_property_key(key)?;
         // Proxy: [[DefineOwnProperty]] — the trap owns the write, then the
         // invariant suite runs against the trap-aware target (bug1626).
-        if crate::builtins::proxy::parts(self, o).is_some() {
+        if crate::builtins::proxy::is_proxy(self, o) {
+            crate::builtins::proxy::check_live(self, o)?;
             crate::builtins::proxy::trapped_define(self, o, &k, desc)?;
             return Ok(());
         }
@@ -1812,13 +1822,20 @@ impl Context {
     /// answer (and may lie — TypeError — or throw, bug1626); ordinary
     /// objects answer from their shape.
     pub fn is_extensible(&mut self, o: JSObject) -> JsResult<bool> {
-        if crate::builtins::proxy::parts(self, o).is_some() {
+        if crate::builtins::proxy::is_proxy(self, o) {
+            crate::builtins::proxy::check_live(self, o)?;
             return crate::builtins::proxy::is_extensible_trapped(self, o);
         }
         Ok(self.raw_extensible(o))
     }
 
     pub fn prevent_extensions(&mut self, o: JSObject) -> JsResult<()> {
+        // a revoked proxy answers every internal method with TypeError; a
+        // live proxy currently falls through to the ordinary shape seal
+        // (`preventExtensions` trap dispatch: known gap)
+        if crate::builtins::proxy::is_proxy(self, o) {
+            crate::builtins::proxy::check_live(self, o)?;
+        }
         if let Some(od) = self.heap.get_mut(o) {
             if let Some(sh) = shape_of_mut(od) {
                 sh.sealed = true;
@@ -1937,7 +1954,10 @@ impl Context {
             // (target, thisArg, argsArray); absent trap delegates straight
             // to the target. The proxy itself must be callable — its target
             // must have [[Call]] (checked by the caller via is_callable).
-            Some(ObjectData::Proxy { target, handler, .. }) => {
+            Some(ObjectData::Proxy { target, handler, revoked, .. }) => {
+                if revoked.get() {
+                    return Err(JsError::type_err("proxy has been revoked"));
+                }
                 let (t, h) = (*target, *handler);
                 let argv = self.new_array_of(args.to_vec());
                 match crate::builtins::proxy::get_trap(self, func, "apply")? {
@@ -2039,6 +2059,7 @@ impl Context {
             // Proxy [[Construct]] (spec 10.5.9): the `construct` trap receives
             // (target, argsArray, newTarget) and MUST return an object;
             // absent trap → Reflect.construct(target, args, newTarget)
+            crate::builtins::proxy::check_live(self, o)?;
             let (t, h) = match crate::builtins::proxy::parts(self, o) {
                 Some(p) => p,
                 None => return Err(JsError::type_err("not a constructor")),

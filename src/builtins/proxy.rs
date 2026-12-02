@@ -23,6 +23,8 @@
 
 use crate::builtins::attach_ctor;
 use crate::context::{Context, Realm};
+use std::rc::Rc;
+
 use crate::error::{JsError, JsResult};
 use crate::object::{JSObject, ObjectData, ObjKind, PropFlags, PropKey, Shape};
 use crate::value::{Atom, JSValue};
@@ -32,6 +34,13 @@ pub fn install(cx: &mut Context, realm: &mut Realm) {
     // quickjs-ng, via the non-undefined fn data marker on NativeCtor);
     // instances allocate as ObjectData::Proxy.
     let ctor = cx.new_native_ctor("Proxy", 2, proxy_ctor, JSValue::Bool(true), Some((ObjKind::Proxy, "Proxy")));
+    // static methods: Proxy.revocable (spec 10.5.12); the ctor is callable
+    // both as `Proxy(t,h)` and `new Proxy(t,h)` (data marker on NativeCtor)
+    if let Some(co) = ctor.as_object() {
+        let rv = cx.new_native_fn("revocable", 2, proxy_revocable, JSValue::Undefined);
+        let rk = PropKey::Atom(cx.intern("revocable"));
+        cx.define_value(co, rk, rv, PropFlags::DEFAULT);
+    }
     attach_ctor(cx, realm, "Proxy", ctor);
 }
 
@@ -44,8 +53,47 @@ fn proxy_ctor(cx: &mut Context, _this_new: JSObject, args: &[JSValue], _f: JSObj
         shape: Shape::new(ObjKind::Proxy, Atom::from("Proxy")),
         target: to,
         handler: ho,
+        revoked: Rc::new(std::cell::Cell::new(false)),
     });
     Ok(JSValue::Object(p))
+}
+
+/// `Proxy.revocable(target, handler)` → `{ proxy, revoke }` (spec 10.5.12):
+/// `revoke()` sets the slot; every internal method on `proxy` thereafter
+/// raises `TypeError`.
+fn proxy_revocable(cx: &mut Context, _this: JSValue, args: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
+    let target = args.first().cloned().unwrap_or(JSValue::Undefined);
+    let handler = args.get(1).cloned().unwrap_or(JSValue::Undefined);
+    let to = target.as_object().ok_or_else(|| JsError::type_err("object is not a proxy target"))?;
+    let ho = handler.as_object().ok_or_else(|| JsError::type_err("object is not a proxy handler"))?;
+    let revoked = Rc::new(std::cell::Cell::new(false));
+    let p = cx.heap.alloc(ObjectData::Proxy {
+        shape: Shape::new(ObjKind::Proxy, Atom::from("Proxy")),
+        target: to,
+        handler: ho,
+        revoked: revoked.clone(),
+    });
+    let pv = JSValue::Object(p);
+    // `revoke` reaches its proxy through the native fn's $data slot
+    let revoke_fn = cx.new_native_fn("revoke", 0, revoke_native, pv.clone());
+    let o = cx.new_plain();
+    let oo = o.as_object().unwrap();
+    let pk = PropKey::Atom(cx.intern("proxy"));
+    let vk = PropKey::Atom(cx.intern("revoke"));
+    cx.define_value(oo, pk, pv, PropFlags::DEFAULT);
+    cx.define_value(oo, vk, revoke_fn, PropFlags::DEFAULT);
+    Ok(o)
+}
+
+/// The `revoke` closure: flips the proxy's revocation slot (reached through
+/// the function's `$data` stash). Idempotent — revoke() twice is a no-op.
+fn revoke_native(cx: &mut Context, _this: JSValue, _args: &[JSValue], f: JSObject) -> JsResult<JSValue> {
+    if let JSValue::Object(p) = cx.fn_data(f) {
+        if let Some(ObjectData::Proxy { revoked, .. }) = cx.heap.get(p) {
+            revoked.set(true);
+        }
+    }
+    Ok(JSValue::Undefined)
 }
 
 /// The `(target, handler)` slots of a proxy object (None for ordinary).
@@ -54,6 +102,23 @@ pub(crate) fn parts(cx: &Context, o: JSObject) -> Option<(JSObject, JSObject)> {
         Some(ObjectData::Proxy { target, handler, .. }) => Some((*target, *handler)),
         _ => None,
     }
+}
+
+/// `Proxy.revocable` state: a revoked proxy answers every internal method
+/// with `TypeError` (spec 10.5.1 — each trap list starts with the
+/// revoked check, so this gates every dispatch point).
+pub(crate) fn is_revoked(cx: &Context, o: JSObject) -> bool {
+    match cx.heap.get(o) {
+        Some(ObjectData::Proxy { revoked, .. }) => revoked.get(),
+        _ => false,
+    }
+}
+
+pub(crate) fn check_live(cx: &Context, o: JSObject) -> JsResult<()> {
+    if is_revoked(cx, o) {
+        return Err(JsError::type_err("proxy has been revoked"));
+    }
+    Ok(())
 }
 
 pub(crate) fn is_proxy(cx: &Context, o: JSObject) -> bool {

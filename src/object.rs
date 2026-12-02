@@ -541,7 +541,14 @@ pub enum ObjectData {
     TypedArray { shape: Shape, proto: Option<JSObject>, props: PropMap, view: View },
     DataView { shape: Shape, proto: Option<JSObject>, props: PropMap, view: View },
     Promise { shape: Shape, proto: Option<JSObject>, props: PropMap, promise: PromiseData },
-    Proxy { shape: Shape, target: JSObject, handler: JSObject },
+    Proxy {
+        shape: Shape,
+        target: JSObject,
+        handler: JSObject,
+        /// `Proxy.revocable` slot: once set, every internal method of the
+        /// proxy throws `TypeError: proxy has been revoked` (spec 10.5.1)
+        revoked: Rc<std::cell::Cell<bool>>,
+    },
     /// tombstone of a freed slot
     Dead,
 }

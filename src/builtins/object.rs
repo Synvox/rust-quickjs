@@ -700,7 +700,8 @@ fn define_property(cx: &mut Context, _this: JSValue, args: &[JSValue], _f: JSObj
     let o = arg_obj(cx, arg(args, 0))?;
     let key = cx.to_property_key(arg(args, 1))?;
     // proxy: [[DefineOwnProperty]] — the trap owns the write (bug1626)
-    if crate::builtins::proxy::parts(cx, o).is_some() {
+    if crate::builtins::proxy::is_proxy(cx, o) {
+        crate::builtins::proxy::check_live(cx, o)?;
         crate::builtins::proxy::trapped_define(cx, o, &key, arg(args, 2))?;
         return Ok(JSValue::Object(o));
     }
@@ -849,7 +850,8 @@ fn is_extensible(cx: &mut Context, _this: JSValue, args: &[JSValue], _f: JSObjec
     // a proxy answers through its `isExtensible` trap (bug1626 parity with
     // Reflect.isExtensible); ordinary objects answer from their shape.
     if let Some(o) = v.as_object() {
-        if crate::builtins::proxy::parts(cx, o).is_some() {
+        if crate::builtins::proxy::is_proxy(cx, o) {
+        crate::builtins::proxy::check_live(cx, o)?;
             return Ok(bool_v(cx.is_extensible(o)?));
         }
     }
