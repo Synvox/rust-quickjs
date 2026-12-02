@@ -398,7 +398,32 @@ pub(crate) fn trapped_get(cx: &mut Context, o: JSObject, k: &PropKey, receiver: 
 /// Foreign receivers dispatch through `Context::set_with_receiver` (their
 /// own traps/exotics run). Exotic dense slots (Array elems/length, TA live
 /// indices, wrapper chars) have no proxy descriptor — they write directly.
-fn ordinary_set_wod(cx: &mut Context, t: JSObject, k: &PropKey, value: JSValue, receiver: JSValue, strict: bool) -> JsResult<bool> {
+pub(crate) fn ordinary_set_wod(cx: &mut Context, t: JSObject, k: &PropKey, value: JSValue, receiver: JSValue, strict: bool) -> JsResult<bool> {
+    // exotic targets write / reject outside `props` (spec 23.2.5.9,
+    // 20.1.1.4, 10.4.1.4): TypedArray live indices hit the backing buffer,
+    // TA/wrapper `length` and wrapper chars are read-only (reject: false
+    // sloppy, TypeError strict); out-of-range TA indices fall through to
+    // the ordinary create
+    match (cx.heap.get(t), k) {
+        (Some(ObjectData::TypedArray { view, .. }), PropKey::Index(i)) => {
+            if (*i as usize) < view.length {
+                cx.ta_set(t, *i, value)?;
+                return Ok(true);
+            }
+        }
+        (Some(ObjectData::TypedArray { .. }), PropKey::Atom(a)) if a.as_str() == "length" => {
+            return if strict { Err(JsError::type_err("Cannot assign to read only property")) } else { Ok(false) };
+        }
+        (Some(ObjectData::Wrapper { prim: JSValue::Str(s), .. }), PropKey::Index(i)) => {
+            if (*i as usize) < crate::context::utf16_len(s) {
+                return if strict { Err(JsError::type_err("Cannot assign to read only property")) } else { Ok(false) };
+            }
+        }
+        (Some(ObjectData::Wrapper { prim: JSValue::Str(_), .. }), PropKey::Atom(a)) if a.as_str() == "length" => {
+            return if strict { Err(JsError::type_err("Cannot assign to read only property")) } else { Ok(false) };
+        }
+        _ => {}
+    }
     // step 1: ownDesc of the TARGET (trap-aware — a proxy target's gopd
     // trap owns the answer)
     let d = trapped_gopd(cx, t, k)?;
@@ -424,43 +449,20 @@ fn ordinary_set_wod(cx: &mut Context, t: JSObject, k: &PropKey, value: JSValue, 
             return Ok(false);
         }
     } else {
-        // absent ownDesc: OrdinarySet walks the target's proto chain
-        // (spec 10.4.4.5 step 4) — proxy ancestors answer via their
-        // [[Set]] traps, accessors there run with the receiver
-        let mut cur = trapped_get_proto(cx, t)?;
-        while let Some(p) = cur {
-            if crate::builtins::proxy::is_proxy(cx, p) {
-                return trapped_set_v(cx, p, k, value, receiver);
-            }
-            match cx.heap.own_prop(p, k).cloned() {
-                Some(Prop::Accessor { set, .. }) => {
-                    // spec 10.4.4.5 step 4.b.i + step 4.c: setter runs with
-                    // the receiver, then the set succeeds; getter-only rejects
-                    if !set.is_undefined() {
-                        cx.call(set, receiver, &[value])?;
-                        return Ok(true);
-                    }
-                    return Ok(false);
-                }
-                Some(Prop::Data { flags, .. }) => {
-                    if !flags.writable {
-                        return Ok(false);
-                    }
-                    break;
-                }
-                None => cur = cx.heap.proto_of(p).flatten(),
-            }
+        // absent ownDesc: OrdinarySetWithOwnDescriptor step 4 dispatches
+        // the parent's full [[Set]] — a proxy ancestor fires its trap
+        if let Some(p) = trapped_get_proto(cx, t)? {
+            return trapped_set_inner(cx, p, k, value, receiver, strict);
         }
     }
-    // steps 5–6: create on the RECEIVER — its trapped gopd answers the
-    // writable/extensible checks, its trapped define performs the write
+    // steps 5–6: create on the RECEIVER via its trapped [[GetOwnProperty]]
+    // and [[DefineOwnProperty]] (spec OrdinarySet never calls Receiver.[[Set]]);
+    // a non-object receiver has no [[DefineOwnProperty]] → the set rejects
+    // (node/ng: false, incl. primitives like `Reflect.set({}, "x", 1, null)`)
     let ro = match receiver.as_object() {
         Some(r) => r,
-        None => return Ok(true),
+        None => return Ok(false),
     };
-            if ro != t && !crate::builtins::proxy::is_proxy(cx, ro) {
-        return cx.set_with_receiver(receiver.clone(), key_value(k), value, receiver, true);
-    }
     let rd = trapped_gopd(cx, ro, k)?;
     if !rd.is_undefined() {
         let rdo = rd.as_object().unwrap();
@@ -497,17 +499,19 @@ fn trapped_set_inner(cx: &mut Context, o: JSObject, k: &PropKey, value: JSValue,
     let (t, h) = match parts(cx, o) {
         Some(p) => p,
         None => {
-            cx.set_obj(o, key_value(k), value, strict)?;
-            return Ok(true);
+            // walked off the proxy chain: ordinary [[Set]] with the receiver
+            // (spec 10.4.4.5) — descriptor checks and the create stay exact
+            return ordinary_set_wod(cx, o, k, value, receiver, strict);
         }
     };
 
     match get_trap(cx, o, "set")? {
-        // no trap: OrdinarySet on the TARGET with the ORIGINAL receiver
-        // (spec 10.5.7 step 7 → 10.4.4.5): the receiver (this proxy for
-        // plain assignments) owns the descriptor checks and the create —
-        // its gopd + define traps fire once per set (ng + node pin)
-        None => ordinary_set_wod(cx, t, k, value, receiver, strict),
+        // no trap: dispatch the TARGET's own [[Set]] with the ORIGINAL
+        // receiver (spec 10.5.9 step 6.a) — a proxy target answers through
+        // its `set` trap; an ordinary target (or a chain end) runs
+        // OrdinarySetWithOwnDescriptor, whose create runs through the
+        // receiver's trapped gopd/define (ng + node pin the trap shape)
+        None => trapped_set_inner(cx, t, k, value, receiver, strict),
         Some(f) => {
             let r = cx.call(f, JSValue::Object(h), &[JSValue::Object(t), key_value(k), value.clone(), receiver])?;
             if !Context::to_boolean(r) {

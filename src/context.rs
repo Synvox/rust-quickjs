@@ -1754,62 +1754,11 @@ impl Context {
             },
             _ => {}
         }
-        match self.get_own_prop_with(o, &k) {
-            Some(Prop::Accessor { set, .. }) => {
-                if set.is_undefined() {
-                    return Ok(false);
-                }
-                if !has_receiver {
-                    return Ok(false);
-                }
-                self.call(set.clone(), receiver.clone(), &[value])?;
-                Ok(true)
-            }
-            Some(Prop::Data { flags, .. }) => {
-                if !flags.writable || !has_receiver {
-                    return Ok(false);
-                }
-                // spec: look up receiver's own property for final writable check
-                let ro = match receiver.as_object() {
-                    Some(ro) => ro,
-                    None => return Ok(false),
-                };
-                if ro != o {
-                    match self.heap.own_prop(ro, &k) {
-                        Some(Prop::Accessor { .. }) => return Ok(false),
-                        Some(Prop::Data { flags: f2, .. }) => {
-                            if !f2.writable {
-                                return Ok(false);
-                            }
-                            let _ = f2;
-                        }
-                        None => {
-                            // ordinary create on receiver
-                            if !self.is_extensible(ro)? {
-                                return Ok(false);
-                            }
-                            self.define_value(ro, k, value, PropFlags::DEFAULT);
-                            return Ok(true);
-                        }
-                    }
-                }
-                self.set_obj_data(o, &k, value)
-            }
-            None => {
-                if !has_receiver {
-                    return Ok(false);
-                }
-                let ro = match receiver.as_object() {
-                    Some(ro) => ro,
-                    None => return Ok(false),
-                };
-                if !self.is_extensible(ro)? {
-                    return Ok(false);
-                }
-                self.define_value(ro, k, value, PropFlags::DEFAULT);
-                Ok(true)
-            }
-        }
+        // OrdinarySet (spec 10.4.4.5) with the receiver: proxy ancestors in
+        // the chain dispatch through their `set` traps, accessors run with
+        // the receiver, and the create runs through the receiver's trapped
+        // [[GetOwnProperty]]/[[DefineOwnProperty]]
+        crate::builtins::proxy::ordinary_set_wod(self, o, &k, value, receiver, has_receiver)
     }
 
     /// All own keys (enumerable or not) as JSValues, spec order.

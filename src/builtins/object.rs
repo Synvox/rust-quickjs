@@ -794,7 +794,12 @@ fn prevent_extensions(cx: &mut Context, _this: JSValue, args: &[JSValue], _f: JS
     // absent trap seals the target, verified through the trap-aware
     // isExtensible path
     if crate::builtins::proxy::is_proxy(cx, o) {
-        crate::builtins::proxy::trapped_prevent_ext(cx, o)?;
+        // spec 10.5.5 / Object.preventExtensions step 1: a falsish
+        // [[PreventExtensions]] (outer trap, or the target's via the no-trap
+        // arm) is a TypeError — Reflect keeps the false, Object throws
+        if !crate::builtins::proxy::trapped_prevent_ext(cx, o)? {
+            return Err(JsError::type_err("proxy: preventExtensions returned false"));
+        }
         return Ok(JSValue::Object(o));
     }
     check_ta_extensible(cx, o)?;
