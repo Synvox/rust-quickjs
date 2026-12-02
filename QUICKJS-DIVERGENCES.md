@@ -76,6 +76,27 @@ them back toward the old quickjs bug while chasing parity:
   (`\-` outside a class must throw in `v`; `[\&]` must throw in `u`; the
   reserved punctuators are legal *escaped* only inside `v`-mode classes).
 
+## Sloppy-mode assignment: quickjs-ng throws where spec/Node stay silent
+
+Two exotic-write cases where quickjs-ng reports a `TypeError` even in
+**sloppy** mode — the spec (and Node) only throw in strict mode. Our port
+follows spec/Node, so sloppy assignments here silently no-op; do not
+"fix" toward quickjs-ng:
+
+| sloppy assignment | quickjs-ng | spec & Node & ours |
+|---|---|---|
+| `var a=[1,,2]; Object.preventExtensions(a); a[1]=9;` | `TypeError` | silent (write fails, stays a hole) |
+| `var t=new Int8Array(1); t.length=5;` | `TypeError` ("no setter") | silent (length is a non-writable data slot → false) |
+
+- Root cause (inference from ng's observable behaviour): ng models both
+  slots as raising on the write path regardless of strictness, while the
+  spec routes them through the ordinary reject contract —
+  non-writable data (`23.2.5.1` / array `length`) ⇒ PutValue returns
+  `false` sloppy, `TypeError` strict. Node agrees with the spec on both.
+- Verified side-by-side on `node v25.2.0`, quickjs-ng (`../quickjs`) and
+  this port; the port's `set_obj`/`Array length`/TypedArray-`length` paths
+  implement the spec answer.
+
 ## Where the honest narrowings live (cross-reference)
 
 `README.md` — "Known gaps": generators/async, BigInt, lookbehind,

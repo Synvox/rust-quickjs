@@ -1146,34 +1146,94 @@ impl Context {
             return crate::builtins::proxy::trapped_set(self, o, k, value, JSValue::Object(o), strict);
         }
         // TypedArray: index writes go to the backing buffer (`ta_set`
-        // no-ops out-of-range and detached), `length` is read-only; other
-        // keys stay ordinary expandos.
+        // no-ops out-of-range and detached), `length` is a non-writable
+        // data slot (reject: false sloppy, TypeError strict); other keys
+        // stay ordinary expandos.
         if matches!(self.heap.get(o), Some(ObjectData::TypedArray { .. })) {
             match k {
                 PropKey::Index(i) => return self.ta_set(o, *i, value),
-                PropKey::Atom(a) if a.as_str() == "length" => return Ok(()),
+                PropKey::Atom(a) if a.as_str() == "length" => {
+                    return if strict { Err(JsError::type_err("Cannot assign to read only property")) } else { Ok(()) };
+                }
                 _ => {}
+            }
+        }
+        // String-wrapper chars/`length` are read-only exotic slots
+        // (spec 20.1.1.4): `Object("ab")[0] = "z"` rejects (silent sloppy,
+        // TypeError strict) — never an expando shadow.
+        if let Some(ObjectData::Wrapper { prim: JSValue::Str(s), .. }) = self.heap.get(o) {
+            let exotic = match k {
+                PropKey::Index(i) => (*i as usize) < utf16_len(s),
+                PropKey::Atom(a) => a.as_str() == "length",
+                PropKey::Symbol(_) => false,
+            };
+            if exotic {
+                return if strict { Err(JsError::type_err("Cannot assign to read only property")) } else { Ok(()) };
             }
         }
         let is_array = matches!(self.heap.get(o), Some(ObjectData::Array { .. }));
         if is_array {
             match k {
                 PropKey::Index(i) => {
-                    if let Some(ObjectData::Array { data, .. }) = self.heap.get_mut(o) {
-                        let i = *i as usize;
-                        if i < data.elems.len() {
+                    let i = *i as usize;
+                    let present = match self.heap.get(o) {
+                        Some(ObjectData::Array { data, .. }) => i < data.elems.len() && !data.is_hole(i),
+                        _ => false,
+                    };
+                    // a PRESENT element: overwrite in place (the chain is
+                    // not consulted)
+                    if present {
+                        if let Some(ObjectData::Array { data, .. }) = self.heap.get_mut(o) {
                             data.elems[i] = value;
                             data.clear_hole(i);
-                            return Ok(());
-                        }
-                        // beyond the buffer: materialize the gap, then store.
-                        data.elems.resize(i, JSValue::Undefined);
-                        data.elems.push(value);
-                        if (i as u32) >= data.length {
-                            data.length = i as u32 + 1;
                         }
                         return Ok(());
                     }
+                    // absent index (hole or beyond): OrdinarySetWithOwnDescriptor
+                    // walks the proto chain — a setter or proxy trap there owns
+                    // the write and the slot stays absent (node/ng agree);
+                    // otherwise the dense store happens, gated by extensibility
+                    // (sealed ⇒ reject: silent sloppy, TypeError strict)
+                    let mut cur = self.heap.proto_of(o).flatten();
+                    while let Some(po) = cur {
+                        if crate::builtins::proxy::is_proxy(self, po) {
+                            crate::builtins::proxy::check_live(self, po)?;
+                            return crate::builtins::proxy::trapped_set(self, po, k, value, JSValue::Object(o), strict);
+                        }
+                        match self.heap.own_prop(po, k).cloned() {
+                            Some(Prop::Accessor { set, .. }) => {
+                                if set.is_undefined() {
+                                    return if strict { Err(JsError::type_err("Cannot set property with no setter")) } else { Ok(()) };
+                                }
+                                self.call(set, JSValue::Object(o), &[value])?;
+                                return Ok(());
+                            }
+                            Some(Prop::Data { flags, .. }) => {
+                                if !flags.writable {
+                                    return if strict { Err(JsError::type_err("Cannot assign to read only property")) } else { Ok(()) };
+                                }
+                                break;
+                            }
+                            None => cur = self.heap.proto_of(po).flatten(),
+                        }
+                    }
+                    let sealed = shape_of(self.heap.get(o).ok_or_else(|| JsError::type_err("non-extensible"))?).map_or(false, |s| s.sealed || s.frozen);
+                    if sealed {
+                        return if strict { Err(JsError::type_err("Cannot add property, object is not extensible")) } else { Ok(()) };
+                    }
+                    if let Some(ObjectData::Array { data, .. }) = self.heap.get_mut(o) {
+                        if i < data.elems.len() {
+                            data.elems[i] = value;
+                            data.clear_hole(i);
+                        } else {
+                            data.elems.resize(i, JSValue::Undefined);
+                            data.elems.push(value);
+                            if (i as u32) >= data.length {
+                                data.length = i as u32 + 1;
+                            }
+                        }
+                    }
+                    return Ok(());
                 }
                 PropKey::Atom(a) if a.as_str() == "length" => return self.set_array_length(o, value, strict),
                 _ => {}
@@ -1576,6 +1636,26 @@ impl Context {
         if crate::builtins::proxy::is_proxy(self, o) {
             crate::builtins::proxy::check_live(self, o)?;
             return crate::builtins::proxy::trapped_set_v(self, o, &k, value, receiver.clone());
+        }
+        // exotic read-only slots reject (spec 23.2.5 / 20.1.1.4 attributes:
+        // non-configurable ⇒ OrdinarySet step 3 returns false); TypedArray
+        // live indices write through the buffer, out-of-range creates an
+        // ordinary expando on the receiver (node/ng: true)
+        match self.heap.get(o) {
+            Some(ObjectData::TypedArray { view, .. }) => match &k {
+                PropKey::Index(i) if (*i as usize) < view.length => {
+                    self.ta_set(o, *i, value)?;
+                    return Ok(true);
+                }
+                PropKey::Atom(a) if a.as_str() == "length" => return Ok(false),
+                _ => {}
+            },
+            Some(ObjectData::Wrapper { prim: JSValue::Str(s), .. }) => match &k {
+                PropKey::Index(i) if (*i as usize) < utf16_len(s) => return Ok(false),
+                PropKey::Atom(a) if a.as_str() == "length" => return Ok(false),
+                _ => {}
+            },
+            _ => {}
         }
         match self.get_own_prop_with(o, &k) {
             Some(Prop::Accessor { set, .. }) => {
