@@ -246,6 +246,16 @@ fn run_seq(cx: &mut Context, ec: &mut ExecCtx, stmts: &[Stmt]) -> JsResult<JSVal
     Ok(last)
 }
 
+/// StatementList completion with the spec's *empty* distinction: `None` for
+/// an empty list (spec V = «empty»), `Some(v)` for the last body value.
+fn run_seq_completion(cx: &mut Context, ec: &mut ExecCtx, stmts: &[Stmt]) -> Result<Option<JSValue>, JsError> {
+    let mut last: Option<JSValue> = None;
+    for st in stmts {
+        last = Some(eval_stmt(cx, ec, st)?);
+    }
+    Ok(last)
+}
+
 fn kind_slot(kind: VarKind) -> SlotKind {
     match kind {
         VarKind::Var => SlotKind::Var,
@@ -602,18 +612,23 @@ fn eval_switch(cx: &mut Context, ec: &mut ExecCtx, disc: &Expr, cases: &[SwitchC
     let mut child = ec.clone();
     child.env = env;
     let mut idx = first;
+    // spec 14.11 CaseBlockEvaluation: V = empty; each executed clause body's
+    // value replaces it, empty bodies preserve it; unlabeled break and the
+    // clause-walk end both return Normal(V)
+    let mut v: Option<JSValue> = None;
     while idx < cases.len() {
         // `switch` absorbs unlabeled `break` ONLY — `continue` belongs to the
         // enclosing loop and bubbles; so does labeled flow for outer owners.
-        match run_seq(cx, &mut child, &cases[idx].body) {
-            Ok(_) => {}
+        match run_seq_completion(cx, &mut child, &cases[idx].body) {
+            Ok(Some(x)) => v = Some(x),
+            Ok(None) => {}
             Err(JsError::Flow(Flow::Break(None))) => break,
             Err(JsError::Flow(f)) => return Err(JsError::Flow(f)),
             Err(e) => return Err(e),
         }
         idx += 1;
     }
-    Ok(JSValue::Undefined)
+    Ok(v.unwrap_or(JSValue::Undefined))
 }
 
 // ——— try / catch / finally ———
