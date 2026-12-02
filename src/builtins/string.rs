@@ -138,11 +138,18 @@ fn to_str_arg(cx: &mut Context, v: Option<JSValue>) -> JsResult<Rc<str>> {
 /// allocator hands us the fresh object (proto = String.prototype) as `this`;
 /// populate it as the String wrapper and return it.
 fn string_ctor(cx: &mut Context, this: JSValue, args: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
-    if let Some(JSValue::Symbol(_)) = args.first() {
-        return Err(JsError::type_err("Cannot convert a Symbol value to a string"));
-    }
+    // spec 20.4.1.1: `String(sym)` returns SymbolStringify ("Symbol(desc)")
+    // with no ToString; only `new String(sym)` throws. `this` is the fresh
+    // string_proto object only when invoked as a constructor.
+    let constructing = matches!(this, JSValue::Object(o) if cx.heap.proto_of(o).flatten() == Some(cx.realm().string_proto));
     let prim: Rc<str> = match args.first() {
         None | Some(JSValue::Undefined) => Rc::from(""),
+        Some(JSValue::Symbol(s)) => {
+            if constructing {
+                return Err(JsError::type_err("Cannot convert a Symbol value to a string"));
+            }
+            Rc::from(format!("Symbol({})", cx.symbol_desc(JSValue::Symbol(*s)).unwrap_or("")))
+        }
         Some(v) => cx.to_string(v.clone())?,
     };
     if let Some(to) = this.as_object() {

@@ -1369,6 +1369,13 @@ impl Context {
     pub fn to_property_key(&mut self, v: JSValue) -> JsResult<PropKey> {
         match v {
             JSValue::Symbol(s) => Ok(PropKey::Symbol(s)),
+            // key-collection paths (`{...o}` spread, own_keys) hand back the
+            // SymbolObj as a bare Object wrapper; its identity IS the symbol
+            // (same_key normalizes identically), so resolve it without the
+            // doomed to_primitive coercion
+            JSValue::Object(o) if matches!(self.heap.get(o), Some(ObjectData::SymbolObj { .. })) => {
+                Ok(PropKey::Symbol(o))
+            }
             // number keys canonicalize to their string form (array indices)
             JSValue::Number(n) => {
                 let s = crate::number::to_js_string(n);
@@ -2358,6 +2365,14 @@ impl Context {
             // it is marked seen whatever its enumerability, but only yielded
             // when enumerable at that level (own non-enumerables hide proto's).
             for k in enums.iter() {
+                // EnumerateObjectProperties yields STRING keys only; symbols
+                // are marked seen (they shadow a proto string of same text is
+                // impossible) but never pushed
+                let is_sym = matches!(k, JSValue::Symbol(_))
+                    || matches!(k, JSValue::Object(o) if matches!(self.heap.get(*o), Some(ObjectData::SymbolObj { .. })));
+                if is_sym {
+                    continue;
+                }
                 let key = Self::for_in_key_id(k);
                 if !seen.contains(&key) {
                     seen.push(key);
