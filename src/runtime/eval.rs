@@ -814,7 +814,7 @@ pub fn eval_expr_link(cx: &mut Context, ec: &mut ExecCtx, e: &Expr) -> JsResult<
                 }
             }
         }
-        Expr::Template { parts, exprs, tag, .. } => eval_template(cx, ec, parts, exprs, tag.as_deref()),
+        Expr::Template { parts, cooked, exprs, tag, .. } => eval_template(cx, ec, parts, cooked.as_deref(), exprs, tag.as_deref()),
         Expr::RegExp { pattern, flags, loc } => compile_regexp(cx, pattern, flags, *loc),
         Expr::Arrow(def, _) => Ok(new_arrow(cx, ec, def)),
         Expr::Function(def, _) => {
@@ -1656,11 +1656,13 @@ fn home_of(cx: &Context, ec: &ExecCtx) -> JsResult<JSObject> {
 
 // ——— template / regexp / import() ———
 
-fn eval_template(cx: &mut Context, ec: &mut ExecCtx, parts: &[Rc<str>], exprs: &[Expr], tag: Option<&Expr>) -> JsResult<JSValue> {
+fn eval_template(cx: &mut Context, ec: &mut ExecCtx, parts: &[Rc<str>], cooked: Option<&[Rc<str>]>, exprs: &[Expr], tag: Option<&Expr>) -> JsResult<JSValue> {
     if let Some(t) = tag {
-        // tagged template: f`a${x}` → f(["a", ""], x); `raw` mirrors cooked
-        // (gap: the AST stores only cooked parts)
-        let strs = cx.new_array_of(parts.iter().map(|p| JSValue::Str(p.clone())).collect());
+        // tagged template: f`a${x}` → f(["a", ""], x). The strings array
+        // carries the COOKED parts; an invalid escape means cooked is None —
+        // the template object creation is a TypeError (spec 12.8.6.1)
+        let cooked = cooked.ok_or_else(|| JsError::type_err("invalid escape sequence in template literal"))?;
+        let strs = cx.new_array_of(cooked.iter().map(|p| JSValue::Str(p.clone())).collect());
         let so = strs.as_object().unwrap();
         let raw = cx.new_array_of(parts.iter().map(|p| JSValue::Str(p.clone())).collect());
         let raw_key = cx.intern("raw");
@@ -1672,9 +1674,13 @@ fn eval_template(cx: &mut Context, ec: &mut ExecCtx, parts: &[Rc<str>], exprs: &
         let tagf = eval_expr(cx, ec, t)?;
         return cx.call(tagf, JSValue::Undefined, &argv);
     }
+    // untagged templates evaluate the cooked text (`a\nb` is 3 chars); the
+    // parser rejects invalid escapes before eval, raw is the fallback only
+    // for hand-built ASTs
+    let chunks: &[Rc<str>] = cooked.unwrap_or(parts);
     let mut s = String::new();
-    for (i, p) in parts.iter().enumerate() {
-        s.push_str(p);
+    for (i, chunk) in chunks.iter().enumerate() {
+        s.push_str(chunk);
         if let Some(x) = exprs.get(i) {
             let v = eval_expr(cx, ec, x)?;
             s.push_str(&cx.to_string(v)?);
@@ -2359,7 +2365,7 @@ mod tests {
         ObjectProp { key: PropKey::Computed(key), kind: ObjectPropKind::Value(v) }
     }
     fn tmpl(parts: &[&str], exprs: Vec<Expr>) -> Expr {
-        Expr::Template { parts: parts.iter().map(|p| Rc::from(*p)).collect(), exprs, tag: None, loc: L }
+        Expr::Template { parts: parts.iter().map(|p| Rc::from(*p)).collect(), cooked: Some(parts.iter().map(|p| Rc::from(*p)).collect()), exprs, tag: None, loc: L }
     }
     fn seq(v: Vec<Expr>) -> Expr {
         Expr::Seq(v, L)

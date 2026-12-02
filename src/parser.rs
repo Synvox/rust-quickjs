@@ -1652,7 +1652,7 @@ impl<'a> Parser<'a> {
                     if chained {
                         return Err(self.syn_at("tagged template is not allowed after optional chaining", tk.loc));
                     }
-                    let mut t = self.template()?;
+                    let mut t = self.template(true)?;
                     if let Expr::Template { tag, .. } = &mut t {
                         *tag = Some(Box::new(e));
                     }
@@ -1775,7 +1775,7 @@ impl<'a> Parser<'a> {
                 self.p += 1;
                 Ok(Expr::Null(tk.loc))
             }
-            TokenKind::Template { .. } => self.template(),
+            TokenKind::Template { .. } => self.template(false),
             TokenKind::RegExp(p, f) => {
                 self.p += 1;
                 Ok(Expr::RegExp { pattern: p, flags: f, loc: tk.loc })
@@ -1985,7 +1985,12 @@ impl<'a> Parser<'a> {
     }
 
     /// `` `text` `` / `` `a${expr}b${expr}c` ``.
-    fn template(&mut self) -> JsResult<Expr> {
+    /// Parse a template literal. `tagged` marks it as the tail of a tagged
+    /// template (`f` + backtick). An invalid escape (no cooked value) is an
+    /// early SyntaxError when untagged; when tagged it is permitted here and
+    /// becomes a runtime TypeError when the template object is built (spec
+    /// 12.8.6, node-pinned).
+    fn template(&mut self, tagged: bool) -> JsResult<Expr> {
         let tk = self.cur().clone();
         let (raw, cooked, tail) = match tk.kind {
             TokenKind::Template { raw, cooked, tail, .. } => (raw, cooked, tail),
@@ -1993,7 +1998,7 @@ impl<'a> Parser<'a> {
         };
         self.p += 1;
         let mut parts: Vec<Rc<str>> = vec![raw];
-        let cooked_ok = cooked.is_some();
+        let mut cooked_parts: Vec<Option<Rc<str>>> = vec![cooked];
         let mut exprs: Vec<Expr> = Vec::new();
         if !tail {
             loop {
@@ -2004,8 +2009,8 @@ impl<'a> Parser<'a> {
                 let t2 = self.cur().clone();
                 match t2.kind {
                     TokenKind::Template { raw, cooked, tail, head: _ } => {
-                        let _ = cooked;
                         parts.push(raw);
+                        cooked_parts.push(cooked);
                         self.p += 1;
                         if tail {
                             break;
@@ -2015,8 +2020,12 @@ impl<'a> Parser<'a> {
                 }
             }
         }
-        let _ = cooked_ok;
-        Ok(Expr::Template { parts, exprs, tag: None, loc: tk.loc })
+        let all_cooked: Option<Vec<Rc<str>>> = cooked_parts.into_iter().collect();
+        match all_cooked {
+            Some(cooked) => Ok(Expr::Template { parts, cooked: Some(cooked), exprs, tag: None, loc: tk.loc }),
+            None if tagged => Ok(Expr::Template { parts, cooked: None, exprs, tag: None, loc: tk.loc }),
+            None => Err(self.syn_at("invalid escape sequence in template literal", tk.loc)),
+        }
     }
 
     // ————————————————————— functions / classes —————————————————————
@@ -2456,7 +2465,7 @@ impl<'a> Parser<'a> {
                     e = Expr::Call { callee: Box::new(e), args, optional: false, loc: tk.loc };
                 }
                 TokenKind::Template { head: true, .. } => {
-                    let mut t = self.template()?;
+                    let mut t = self.template(true)?;
                     if let Expr::Template { tag, .. } = &mut t {
                         *tag = Some(Box::new(e));
                     }

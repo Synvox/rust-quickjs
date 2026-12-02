@@ -56,7 +56,7 @@ pub enum Expr {
     Call { callee: Box<Expr>, args: Vec<CallArg>, optional: bool, loc: Loc },
     New { callee: Box<Expr>, args: Vec<CallArg>, loc: Loc },
     Member { obj: Box<Expr>, prop: MemberProp, computed: bool, optional: bool, loc: Loc },
-    Template { parts: Vec<Rc<str>>, exprs: Vec<Expr>, tag: Option<Box<Expr>>, loc: Loc },
+    Template { parts: Vec<Rc<str>>, cooked: Option<Vec<Rc<str>>>, exprs: Vec<Expr>, tag: Option<Box<Expr>>, loc: Loc },
     RegExp { pattern: Rc<str>, flags: Rc<str>, loc: Loc },
     Arrow(Rc<FunctionDef>, Loc),
     Function(Rc<FunctionDef>, Loc),

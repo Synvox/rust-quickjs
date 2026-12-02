@@ -496,7 +496,7 @@ impl<'a> Lexer<'a> {
             }
             if b == b'\\' {
                 self.bump();
-                self.escape_into(&mut out)?;
+                self.escape_into(&mut out, false)?;
             } else if b < 0x80 {
                 out.push(b as u16);
                 self.bump();
@@ -512,8 +512,12 @@ impl<'a> Lexer<'a> {
         Ok(())
     }
 
-    /// pos is just past the backslash.
-    fn escape_into(&mut self, out: &mut Vec<u16>) -> JsResult<()> {
+    /// Consume one escape (backslash already eaten). `template` mode applies
+    /// the stricter TemplateCharacter rules: no legacy octal (`\0`+digit or
+    /// `\0NN`), and `\8`/`\9` have no cooked value — an error marks the
+    /// chunk's cooked as missing (untagged ⇒ SyntaxError, tagged ⇒ runtime
+    /// TypeError, spec 12.8.6 / AnnexB exclusions, node-pinned).
+    fn escape_into(&mut self, out: &mut Vec<u16>, template: bool) -> JsResult<()> {
         let b = match self.ch() {
             None => return Err(self.err("unterminated escape sequence")),
             Some(b) => b,
@@ -564,6 +568,20 @@ impl<'a> Lexer<'a> {
             }
             b'\n' => {}
             b'0'..=b'7' => {
+                if template {
+                    // templates have no legacy octal: `\0` alone is the NULL
+                    // character, `\0`+digit and `\1..7` are invalid escapes
+                    // (consume the trailing digit so the scan resumes after it)
+                    if b != b'0' {
+                        return Err(self.err("invalid escape sequence in template"));
+                    }
+                    if matches!(self.ch(), Some(b'0'..=b'9')) {
+                        self.bump();
+                        return Err(self.err("invalid escape sequence in template"));
+                    }
+                    out.push(0);
+                    return Ok(());
+                }
                 // legacy octal escape
                 let mut v: u32 = (b - b'0') as u32;
                 while v < 0o400 {
@@ -579,6 +597,13 @@ impl<'a> Lexer<'a> {
                     }
                 }
                 out.push((v & 0xFF) as u16);
+            }
+            b'8' | b'9' => {
+                if template {
+                    // no cooked value for `\8` / `\9` in a template literal
+                    return Err(self.err("invalid escape sequence in template"));
+                }
+                out.push(b as u16);
             }
             c if c >= 0x80 => {
                 // multi-byte line continuation or identity
@@ -652,13 +677,11 @@ impl<'a> Lexer<'a> {
             if b == b'\\' {
                 raw.push(self.bump());
                 let esc_start = self.i;
-                if self.escape_into(&mut cooked).is_err() {
+                // escape_into consumes through its error point, so no extra
+                // skip is needed here — the scan simply resumes and the chunk
+                // loses its cooked value
+                if self.escape_into(&mut cooked, true).is_err() {
                     cooked_ok = false;
-                    let c = self.ch().unwrap_or(0);
-                    let len = if c >= 0x80 { utf8_len(c) } else { 1 };
-                    for _ in 0..len.min(self.s.len() - self.i) {
-                        self.bump();
-                    }
                 }
                 raw.extend_from_slice(&self.s[esc_start..self.i]);
             } else if b < 0x80 {
