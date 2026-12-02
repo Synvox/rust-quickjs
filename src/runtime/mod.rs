@@ -59,10 +59,8 @@ pub struct VarSlot {
 /// no blocking (node-pinned truthiness: 0/''/false/null/undefined pass).
 fn with_unscoped(cx: &mut Context, with: JSObject, name: &Atom) -> JsResult<bool> {
     let uk = cx.realm().wks.unscopables.clone();
-    let u = match cx.get(JSValue::Object(with), uk) {
-        Ok(v) => v,
-        Err(_) => return Ok(false),
-    };
+    // getter throws propagate (spec GetBindingValue/HasBinding completions)
+    let u = cx.get(JSValue::Object(with), uk)?;
     let u = match u.as_object() {
         Some(o) => o,
         None => return Ok(false),
