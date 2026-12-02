@@ -964,17 +964,43 @@ impl Context {
                 }
             }
         }
-        match self.find_own(o, k) {
-            None => Ok(JSValue::Undefined),
-            Some((_rec, Prop::Data { value, .. })) => Ok(value),
-            Some((_, Prop::Accessor { get, .. })) => {
-                if get.is_undefined() {
-                    Ok(JSValue::Undefined)
-                } else {
-                    self.call(get, JSValue::Object(o), &[])
+        // own slot first
+        if let Some(p) = self.heap.own_prop(o, k) {
+            return match p {
+                Prop::Data { value, .. } => Ok(value.clone()),
+                Prop::Accessor { get, .. } => {
+                    if get.is_undefined() {
+                        Ok(JSValue::Undefined)
+                    } else {
+                        self.call(get.clone(), JSValue::Object(o), &[])
+                    }
                 }
-            }
+            };
         }
+        // OrdinaryGet chain walk (spec 10.4.5): the prototype chain is
+        // `[[GetPrototypeOf]]`-based and a proxy anywhere up the chain
+        // owns the answer through its own [[Get]] — traps stay observable,
+        // receiver stays the original receiver.
+        let mut cur = crate::builtins::proxy::trapped_get_proto(self, o)?;
+        while let Some(c) = cur {
+            if crate::builtins::proxy::is_proxy(self, c) {
+                return crate::builtins::proxy::trapped_get(self, c, k, JSValue::Object(o));
+            }
+            if let Some(p) = self.heap.own_prop(c, k) {
+                return match p {
+                    Prop::Data { value, .. } => Ok(value.clone()),
+                    Prop::Accessor { get, .. } => {
+                        if get.is_undefined() {
+                            Ok(JSValue::Undefined)
+                        } else {
+                            self.call(get.clone(), JSValue::Object(o), &[])
+                        }
+                    }
+                };
+            }
+            cur = crate::builtins::proxy::trapped_get_proto(self, c)?;
+        }
+        Ok(JSValue::Undefined)
     }
 
     /// `key in v`.

@@ -199,6 +199,10 @@ pub(crate) fn trapped_get_proto(cx: &mut Context, o: JSObject) -> JsResult<Optio
         Some(p) => p,
         None => return Ok(cx.heap.proto_of(o).flatten()),
     };
+    // revoked proxies answer every internal method with TypeError
+    // (spec 10.5.1 — the check lives inside each dispatcher so
+    // chain-walk re-entry stays gated too)
+    check_live(cx, o)?;
     check_live(cx, o)?;
     match get_trap(cx, o, "getPrototypeOf")? {
         Some(f) => {
@@ -362,6 +366,10 @@ pub(crate) fn trapped_get(cx: &mut Context, o: JSObject, k: &PropKey, receiver: 
         Some(p) => p,
         None => return cx.get_obj(o, key_value(k)),
     };
+    // revoked proxies answer every internal method with TypeError
+    // (spec 10.5.1 — the check lives inside each dispatcher so
+    // chain-walk re-entry stays gated too)
+    check_live(cx, o)?;
     match get_trap(cx, o, "get")? {
         None => cx.get_obj(t, key_value(k)),
         Some(f) => {
@@ -434,6 +442,10 @@ pub(crate) fn trapped_has(cx: &mut Context, o: JSObject, k: &PropKey) -> JsResul
         Some(p) => p,
         None => return cx.has(JSValue::Object(o), key_value(k)),
     };
+    // revoked proxies answer every internal method with TypeError
+    // (spec 10.5.1 — the check lives inside each dispatcher so
+    // chain-walk re-entry stays gated too)
+    check_live(cx, o)?;
     match get_trap(cx, o, "has")? {
         None => cx.has(JSValue::Object(t), key_value(k)),
         Some(f) => {
@@ -461,6 +473,10 @@ pub(crate) fn trapped_delete(cx: &mut Context, o: JSObject, k: &PropKey, strict:
         Some(p) => p,
         None => return cx.delete(o, key_value(k), strict),
     };
+    // revoked proxies answer every internal method with TypeError
+    // (spec 10.5.1 — the check lives inside each dispatcher so
+    // chain-walk re-entry stays gated too)
+    check_live(cx, o)?;
     match get_trap(cx, o, "deleteProperty")? {
         None => cx.delete(t, key_value(k), strict),
         Some(f) => {
@@ -493,6 +509,10 @@ pub(crate) fn trapped_gopd(cx: &mut Context, o: JSObject, k: &PropKey) -> JsResu
         Some(p) => p,
         None => return cx.get_own_descriptor(o, key_value(k)),
     };
+    // revoked proxies answer every internal method with TypeError
+    // (spec 10.5.1 — the check lives inside each dispatcher so
+    // chain-walk re-entry stays gated too)
+    check_live(cx, o)?;
     match get_trap(cx, o, "getOwnPropertyDescriptor")? {
         None => cx.get_own_descriptor(t, key_value(k)),
         Some(f) => {
@@ -684,6 +704,10 @@ pub(crate) fn trapped_own_keys(cx: &mut Context, o: JSObject) -> JsResult<Vec<JS
         Some(p) => p,
         None => return Ok(cx.own_property_names(o)),
     };
+    // revoked proxies answer every internal method with TypeError
+    // (spec 10.5.1 — the check lives inside each dispatcher so
+    // chain-walk re-entry stays gated too)
+    check_live(cx, o)?;
     match get_trap(cx, o, "ownKeys")? {
         None => trapped_keys(cx, t, false),
         Some(f) => {
