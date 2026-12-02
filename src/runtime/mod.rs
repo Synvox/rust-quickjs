@@ -53,6 +53,24 @@ pub struct VarSlot {
     pub initialized: bool,
 }
 
+/// spec 13.11.1.1 GetBindingValue steps 4-8 / HasBinding steps 4-7: a truthy
+/// `with`-scope object's `@@unscopables[name]` blocks the binding; the name
+/// then resolves in the outer scope. `@@unscopables` absent or non-object ⇒
+/// no blocking (node-pinned truthiness: 0/''/false/null/undefined pass).
+fn with_unscoped(cx: &mut Context, with: JSObject, name: &Atom) -> JsResult<bool> {
+    let uk = cx.realm().wks.unscopables.clone();
+    let u = match cx.get(JSValue::Object(with), uk) {
+        Ok(v) => v,
+        Err(_) => return Ok(false),
+    };
+    let u = match u.as_object() {
+        Some(o) => o,
+        None => return Ok(false),
+    };
+    let blocked = cx.get(JSValue::Object(u), JSValue::from(name.as_str()))?;
+    Ok(Context::to_boolean(blocked))
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SlotKind {
     Var,
@@ -146,7 +164,11 @@ impl Environment {
         }
         if let Some(with) = self.with_obj {
             if cx.has(JSValue::Object(with), JSValue::from(name.as_str()))? {
-                return cx.get(JSValue::Object(with), JSValue::from(name.as_str()));
+                // spec 13.11.1.1 GetBindingValue step 4-8: @@unscopables can
+                // block the binding, falling through to the outer scope
+                if !with_unscoped(cx, with, name)? {
+                    return cx.get(JSValue::Object(with), JSValue::from(name.as_str()));
+                }
             }
         }
         match &self.parent {
@@ -172,7 +194,9 @@ impl Environment {
             return true;
         }
         if let Some(with) = self.with_obj {
-            if cx.has(JSValue::Object(with), JSValue::from(name.as_str())).unwrap_or(false) {
+            if cx.has(JSValue::Object(with), JSValue::from(name.as_str())).unwrap_or(false)
+                && !with_unscoped(cx, with, name).unwrap_or(true)
+            {
                 return true;
             }
         }
@@ -198,7 +222,7 @@ impl Environment {
             return Ok(());
         }
         if let Some(with) = self.with_obj {
-            if cx.has(JSValue::Object(with), JSValue::from(name.as_str()))? {
+            if cx.has(JSValue::Object(with), JSValue::from(name.as_str()))? && !with_unscoped(cx, with, name)? {
                 return cx.set(JSValue::Object(with), JSValue::from(name.as_str()), v, strict);
             }
         }
@@ -232,7 +256,7 @@ impl Environment {
             return Ok(false); // lexical/var/function bindings
         }
         if let Some(with) = self.with_obj {
-            if cx.has(JSValue::Object(with), JSValue::from(name.as_str()))? {
+            if cx.has(JSValue::Object(with), JSValue::from(name.as_str()))? && !with_unscoped(cx, with, name)? {
                 return cx.delete(with, JSValue::from(name.as_str()), false);
             }
         }

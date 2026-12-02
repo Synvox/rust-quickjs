@@ -413,6 +413,11 @@ impl<'a> Parser<'a> {
                     let obj = self.expression()?;
                     self.expect(TokenKind::RParen)?;
                     let body = self.parse_statement()?;
+                    // spec 13.13.1 (+Annex B): the `with` body's statement
+                    // position is not a StatementList — let/const/class and
+                    // (non-Annex-B here) function declarations are rejected,
+                    // transparently through labels; `var` and blocks are fine
+                    Self::check_with_body(&body, loc)?;
                     Ok(Stmt::With { obj: Box::new(obj), body: Box::new(body), loc })
                 }
                 Keyword::Import => self.import_stmt(loc),
@@ -2347,6 +2352,19 @@ impl<'a> Parser<'a> {
             }
             AssignTarget::Pattern(p, _) => self.check_restricted_pattern(p, loc),
             AssignTarget::Member { .. } => Ok(()),
+        }
+    }
+
+    /// spec 13.13.1: reject let/const/class/function declarations written
+    /// directly as a `with` body (labels transparent).
+    fn check_with_body(s: &Stmt, loc: crate::ast::Loc) -> JsResult<()> {
+        match s {
+            Stmt::Var { kind, .. } if matches!(kind, VarKind::Let | VarKind::Const | VarKind::Using | VarKind::AwaitUsing) => {
+                Err(JsError::syntax("Lexical declaration cannot appear in a single-statement context", loc))
+            }
+            Stmt::FunctionDef(_) | Stmt::ClassDef(_) => Err(JsError::syntax("function/class declaration cannot appear in a single-statement context", loc)),
+            Stmt::Labeled { body, .. } => Self::check_with_body(body, loc),
+            _ => Ok(()),
         }
     }
 
