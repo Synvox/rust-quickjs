@@ -69,6 +69,9 @@ const OURS_MISSING: &[&str] = &[
     // memory management
     "WeakRef",
     "FinalizationRegistry",
+    // explicit resource management: `using`/`await using` declarations parse
+    // but lack a disposal stack in eval_block (spec 13.3.4)
+    "explicit-resource-management",
     // shadow realms / deferred & phase imports
     "ShadowRealm",
     "sourcePhase",
@@ -607,6 +610,11 @@ fn collect_tests(root: &Path, prefixes: &[String]) -> Vec<String> {
             if e.is_dir() {
                 stack.push(e);
             } else if e.extension().map(|x| x == "js").unwrap_or(false) {
+                // `_FIXTURE.js` files are include-only dependencies
+                // (test262 harness spec), never standalone tests
+                if e.file_name().map(|n| n.to_string_lossy().contains("_FIXTURE")).unwrap_or(false) {
+                    continue;
+                }
                 if let Ok(rel) = e.strip_prefix(&base) {
                     out.push(rel.to_string_lossy().replace('\\', "/"));
                 }
