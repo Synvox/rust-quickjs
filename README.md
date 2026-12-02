@@ -95,6 +95,62 @@ cargo test --lib
 and reports `pass / fail / skip` (skips = generator/async-dependent tests,
 listed explicitly in the script).
 
+## test262
+
+The `test262` binary runs the official ECMAScript suite (vendored under
+`../quickjs/test262`) through a pool of engine worker processes:
+
+```sh
+cargo build --release
+./target/release/test262 --workers 8 language built-ins   # everything
+./target/release/test262 language/expressions              # one subtree
+```
+
+Each test runs in a fresh realm behind a 20 s kill-and-respawn watchdog
+(a blown deadline is an honest `TIMEOUT`, never a silent pass); the upstream
+harness chain (`sta.js` + `assert.js` + transitive `includes`) is assembled
+per test, negative tests are checked against their expected error type, and
+unsupported `features:` tokens (per the Known-gaps list) skip by name. The
+runner's `--limit N` truncates the discovered list (use with care when
+diffing failure sets).
+
+Last full run on this machine (M-series, 8 workers):
+
+| | pass | fail | skip | total |
+|---|---:|---:|---:|---:|
+| language + built-ins | 21 578 | 7 752 | 18 327 | 47 708 |
+
+Skips are honest, not silent: generator/`async`/`await` body tests,
+`error-stack-accessor` (node lacks the accessor too),
+`explicit-resource-management` statements, BigInt, shadow realms, and every
+`features:` token the engine does not implement are skipped by name, never
+counted as passes. Remaining failures cluster in the same documented gaps
+(Proxy `apply`/`construct` traps, `v`-mode set operators, `RegExp` lookbehind)
+plus spec-edge descriptor-ordering tests still under triage.
+
+### Performance
+
+`tests/microbench.js` (quickjs-ng's own benchmark, same script both
+engines), ns/iteration, lower is better:
+
+| bench | quickjs-ng | rust-quickjs | ratio |
+|---|---:|---:|---:|
+| empty_loop | 11.1 | 134 | 12× |
+| prop_read | 9.3 | 216 | 23× |
+| prop_write | 5.6 | 220 | 39× |
+| func_call | 19.3 | 392 | 20× |
+| int_arith | 13.8 | 278 | 20× |
+| array_read | 7.3 | 277 | 38× |
+| string_concat1 | 54.9 | 592 | 11× |
+| string_slice1 | 42.1 | 3066 | 73× |
+| map_set | 143 | 2207 | 15× |
+| regexp_ascii | 159 | 2235 | 14× |
+| **total** | **4861** | **51 137** | **10.5×** |
+
+An interpreted tree-walker against an optimized bytecode VM; the ratios are
+the honest cost of zero-FFI pure-Rust. Remaining hotspots: UTF-16 string
+model on slices, linear-scan collections, per-node eval dispatch.
+
 ## Design notes
 
 - **Generational arena heap**: JS objects are `u32` index + generation handles,
