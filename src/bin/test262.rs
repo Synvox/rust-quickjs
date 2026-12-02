@@ -72,6 +72,10 @@ const OURS_MISSING: &[&str] = &[
     // explicit resource management: `using`/`await using` declarations parse
     // but lack a disposal stack in eval_block (spec 13.3.4)
     "explicit-resource-management",
+    // Error.prototype.stack as an accessor over a private slot (Annex B):
+    // node has no such accessor either (these tests fail on node); this
+    // engine stores `stack` as an own property on the instance
+    "error-stack-accessor",
     // shadow realms / deferred & phase imports
     "ShadowRealm",
     "sourcePhase",
