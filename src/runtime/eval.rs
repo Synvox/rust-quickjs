@@ -898,17 +898,23 @@ fn new_arrow(cx: &mut Context, ec: &ExecCtx, def: &crate::ast::FunctionDef) -> J
 
 fn eval_array_literal(cx: &mut Context, ec: &mut ExecCtx, items: &[ArrayItem]) -> JsResult<JSValue> {
     let mut elems: Vec<JSValue> = Vec::with_capacity(items.len());
+    // elisions record real holes (no descriptor, skipped by forEach/map);
+    // the placeholder stays undefined (spec 13.6.4.2 ArrayInitialize)
+    let mut holes: Vec<u32> = Vec::new();
     for it in items {
         match it {
             ArrayItem::Expr(e) => elems.push(eval_expr(cx, ec, e)?),
-            ArrayItem::Hole => elems.push(JSValue::Undefined),
+            ArrayItem::Hole => {
+                holes.push(elems.len() as u32);
+                elems.push(JSValue::Undefined);
+            }
             ArrayItem::Spread(e) => {
                 let v = eval_expr(cx, ec, e)?;
                 spread_into(cx, v, &mut elems)?;
             }
         }
     }
-    Ok(cx.new_array_of(elems))
+    Ok(cx.new_array_holes(elems, holes))
 }
 
 /// Drain `v`'s iterator onto `out` (spread).

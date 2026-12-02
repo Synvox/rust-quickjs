@@ -77,9 +77,18 @@ fn install_dom_exception(cx: &mut Context, realm: &mut Realm) {
     let err_proto = realm.error_protos["Error"];
     let proto = cx.alloc_proto(ObjKind::Ordinary, "DOMException", Some(err_proto));
 
-    def_getter(cx, proto, "name", get_name, None);
-    def_getter(cx, proto, "message", get_message, None);
-    def_getter(cx, proto, "code", get_code, None);
+    // WebIDL accessors are enumerable (unlike ES built-in prototype
+    // accessors, which `def_getter` makes non-enumerable)
+    let webidl = PropFlags { writable: false, enumerable: true, configurable: true };
+    let g = cx.new_native_fn("get name", 0, get_name, JSValue::Undefined);
+    let k = PropKey::Atom(cx.intern("name"));
+    cx.define_accessor(proto, k, g, JSValue::Undefined, webidl);
+    let g = cx.new_native_fn("get message", 0, get_message, JSValue::Undefined);
+    let k = PropKey::Atom(cx.intern("message"));
+    cx.define_accessor(proto, k, g, JSValue::Undefined, webidl);
+    let g = cx.new_native_fn("get code", 0, get_code, JSValue::Undefined);
+    let k = PropKey::Atom(cx.intern("code"));
+    cx.define_accessor(proto, k, g, JSValue::Undefined, webidl);
 
     let tt = PropKey::Symbol(realm.wks.to_string_tag.as_symbol().unwrap());
     cx.define_value(proto, tt, JSValue::from("DOMException"), PropFlags { writable: false, enumerable: false, configurable: true });

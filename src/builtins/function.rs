@@ -25,6 +25,9 @@ pub fn install(cx: &mut Context, realm: &mut Realm) {
     cx.define_value(ctor.as_object().unwrap(), pk("prototype"), JSValue::Object(proto), PropFlags { writable: true, enumerable: false, configurable: false });
 
     cx.define_value(proto, pk("constructor"), ctor.clone(), PropFlags::HIDDEN_CONSTRUCTOR_FOR_PROTO);
+    // spec 20.2.3.1: `%Function.prototype%.name` is the empty string
+    // (real functions carry their own `name`, so this is the fallback)
+    cx.define_value(proto, pk("name"), JSValue::from(""), PropFlags { writable: false, enumerable: false, configurable: true });
     def_method(cx, proto, "toString", 0, to_string);
     def_method(cx, proto, "call", 1, call);
     def_method(cx, proto, "apply", 2, apply);

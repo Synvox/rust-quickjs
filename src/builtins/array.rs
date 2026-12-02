@@ -418,9 +418,13 @@ fn for_each_window(cx: &mut Context, o: JSObject, mut f: impl FnMut(&mut Context
         if i >= len {
             return Ok(());
         }
-        let v = get_at(cx, o, i)?;
-        if !f(cx, i, v)? {
-            return Ok(());
+        // spec visitation loop: holes are skipped (HasProperty), the
+        // callback never sees them
+        if cx.has(JSValue::Object(o), idx_val(i))? {
+            let v = get_at(cx, o, i)?;
+            if !f(cx, i, v)? {
+                return Ok(());
+            }
         }
         i += 1;
     }
@@ -441,13 +445,24 @@ fn array_map(cx: &mut Context, this: JSValue, args: &[JSValue], _f: JSObject) ->
     let o = recv(cx, this)?;
     let cb = callback_arg(cx, args)?;
     let ta = args.get(1).cloned().unwrap_or(JSValue::Undefined);
-    let len = len_of(cx, o)?;
-    let mut out: Vec<JSValue> = Vec::with_capacity(len);
+    let mut out: Vec<JSValue> = Vec::new();
+    let mut holes: Vec<u32> = Vec::new();
     for_each_window(cx, o, |cx, i, v| {
+        // map preserves holes: a visited index always occupies its slot
+        while out.len() < i {
+            out.push(JSValue::Undefined);
+            holes.push(out.len() as u32 - 1);
+        }
         out.push(cx.call(cb.clone(), ta.clone(), &[v, JSValue::from(i as f64), JSValue::Object(o)])?);
         Ok(true)
     })?;
-    Ok(new_arr(cx, out))
+    // trailing holes: length covers the receiver's full range
+    let len = len_of(cx, o)?;
+    while out.len() < len {
+        out.push(JSValue::Undefined);
+        holes.push(out.len() as u32 - 1);
+    }
+    Ok(cx.new_array_holes(out, holes))
 }
 
 fn array_filter(cx: &mut Context, this: JSValue, args: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
@@ -494,12 +509,30 @@ fn array_some(cx: &mut Context, this: JSValue, args: &[JSValue], _f: JSObject) -
     Ok(JSValue::Bool(hit))
 }
 
+/// find/findIndex visitation (spec 23.1.3.10 / quickjs-ng + node): every
+/// index up to `length` is visited with `[[Get]]` — holes pass `undefined`
+/// to the predicate (no `HasProperty` gate).
+fn for_each_window_all(cx: &mut Context, o: JSObject, mut f: impl FnMut(&mut Context, usize, JSValue) -> JsResult<bool>) -> JsResult<()> {
+    let mut i = 0usize;
+    loop {
+        let len = len_of(cx, o)?;
+        if i >= len {
+            return Ok(());
+        }
+        let v = get_at(cx, o, i)?;
+        if !f(cx, i, v)? {
+            return Ok(());
+        }
+        i += 1;
+    }
+}
+
 fn find_impl(cx: &mut Context, this: JSValue, args: &[JSValue]) -> JsResult<Option<(usize, JSValue)>> {
     let o = recv(cx, this)?;
     let cb = callback_arg(cx, args)?;
     let ta = args.get(1).cloned().unwrap_or(JSValue::Undefined);
     let mut found: Option<(usize, JSValue)> = None;
-    for_each_window(cx, o, |cx, i, v| {
+    for_each_window_all(cx, o, |cx, i, v| {
         if Context::to_boolean(cx.call(cb.clone(), ta.clone(), &[v.clone(), JSValue::from(i as f64), JSValue::Object(o)])?) {
             found = Some((i, v));
             return Ok(false);
@@ -735,9 +768,12 @@ fn array_slice(cx: &mut Context, this: JSValue, args: &[JSValue], _f: JSObject) 
     Ok(new_arr(cx, out))
 }
 
-/// @@isConcatSpreadable rules: arrays spread unless the symbol says false;
-/// non-arrays spread only when it says true. Holes are skipped.
-fn spread_into(cx: &mut Context, v: JSValue, out: &mut Vec<JSValue>) -> JsResult<()> {
+/// concat's spread (@@isConcatSpreadable rules: arrays spread unless the
+/// symbol says false; non-arrays spread only when it says true). Every
+/// index advances the output position; holes advance it *without* creating
+/// a property (spec 23.4.4.5 step 4) — recorded in `holes` so the result
+/// keeps the hole shape.
+fn spread_into(cx: &mut Context, v: JSValue, out: &mut Vec<JSValue>, holes: &mut Vec<u32>) -> JsResult<()> {
     let oo = match v.as_object() {
         None => {
             out.push(v);
@@ -763,6 +799,9 @@ fn spread_into(cx: &mut Context, v: JSValue, out: &mut Vec<JSValue>) -> JsResult
         }
         if cx.has(JSValue::Object(oo), idx_val(i))? {
             out.push(get_at(cx, oo, i)?);
+        } else {
+            out.push(JSValue::Undefined);
+            holes.push(out.len() as u32 - 1);
         }
         i += 1;
     }
@@ -771,11 +810,12 @@ fn spread_into(cx: &mut Context, v: JSValue, out: &mut Vec<JSValue>) -> JsResult
 fn array_concat(cx: &mut Context, this: JSValue, args: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
     let o = recv(cx, this)?;
     let mut out: Vec<JSValue> = Vec::new();
-    spread_into(cx, JSValue::Object(o), &mut out)?;
+    let mut holes: Vec<u32> = Vec::new();
+    spread_into(cx, JSValue::Object(o), &mut out, &mut holes)?;
     for a in args {
-        spread_into(cx, a.clone(), &mut out)?;
+        spread_into(cx, a.clone(), &mut out, &mut holes)?;
     }
-    Ok(new_arr(cx, out))
+    Ok(cx.new_array_holes(out, holes))
 }
 
 fn array_reverse(cx: &mut Context, this: JSValue, _args: &[JSValue], _f: JSObject) -> JsResult<JSValue> {

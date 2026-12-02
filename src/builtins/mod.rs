@@ -179,20 +179,12 @@ pub fn def_method(cx: &mut Context, obj: JSObject, name: &str, length: usize, ca
     cx.define_value(obj, k, f, PropFlags { writable: true, enumerable: false, configurable: true });
 }
 
-/// Define a getter (+ optional setter) on `obj`.
+/// Define a getter (+ optional setter) on `obj`. Spec built-in prototype
+/// accessors are `enumerable: false, configurable: true` (String.prototype
+/// .length, TypedArray/ArrayBuffer/DataView accessors, Function.prototype
+/// .name, Error.prototype .name/.message) — an enumerable getter here leaks
+/// through `for-in` over every instance.
 pub fn def_getter(cx: &mut Context, obj: JSObject, name: &str, get: crate::context::NativeFn, set: Option<crate::context::NativeFn>) {
-    let g = cx.new_native_fn(&format!("get {name}"), 0, get, JSValue::Undefined);
-    let s = match set {
-        Some(f) => cx.new_native_fn(&format!("set {name}"), 1, f, JSValue::Undefined),
-        None => JSValue::Undefined,
-    };
-    let k = PropKey::Atom(cx.intern(name));
-    cx.define_accessor(obj, k, g, s, PropFlags::ACCESSOR);
-}
-
-/// Accessor with `enumerable: false` — used for `Object.prototype.__proto__`
-/// (spec 20.1.3.5: non-enumerable, configurable) and other hidden accessors.
-pub fn def_getter_hidden(cx: &mut Context, obj: JSObject, name: &str, get: crate::context::NativeFn, set: Option<crate::context::NativeFn>) {
     let g = cx.new_native_fn(&format!("get {name}"), 0, get, JSValue::Undefined);
     let s = match set {
         Some(f) => cx.new_native_fn(&format!("set {name}"), 1, f, JSValue::Undefined),

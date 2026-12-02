@@ -6,7 +6,7 @@
 //! properties, no accessor kind change) and rejects adds on sealed/frozen
 //! receivers; application always goes through `Context::define`.
 
-use crate::builtins::{attach_ctor, def_getter, def_getter_hidden, def_method};
+use crate::builtins::{attach_ctor, def_getter, def_method};
 use crate::context::{shape_of, Context, Realm};
 use crate::error::{JsError, JsResult};
 use crate::object::*;
@@ -26,7 +26,7 @@ pub fn install(cx: &mut Context, realm: &mut Realm) {
     def_method(cx, proto, "toString", 0, to_string);
     def_method(cx, proto, "valueOf", 0, value_of);
     // spec 20.1.3.5: __proto__ is non-enumerable
-    def_getter_hidden(cx, proto, "__proto__", proto_getter, Some(proto_setter));
+    def_getter(cx, proto, "__proto__", proto_getter, Some(proto_setter));
 
     def_method(cx, ctor_obj, "getPrototypeOf", 1, get_prototype_of);
     def_method(cx, ctor_obj, "setPrototypeOf", 2, set_prototype_of);
@@ -267,29 +267,10 @@ fn set_proto_checked(cx: &mut Context, o: JSObject, p: JSValue) -> JsResult<JSVa
     Ok(JSValue::Object(o))
 }
 
-/// Descriptor object per spec: every attribute present, all enumerable.
-fn descriptor_value(cx: &mut Context, p: &Prop) -> JSValue {
-    let d = cx.new_plain();
-    let dobj = d.as_object().unwrap();
-    let all = PropFlags { writable: true, enumerable: true, configurable: true };
-    match p {
-        Prop::Data { value, flags } => {
-            cx.define_value(dobj, pk("value"), value.clone(), all);
-            cx.define_value(dobj, pk("writable"), bool_v(flags.writable), all);
-        }
-        Prop::Accessor { get, set, flags } => {
-            cx.define_value(dobj, pk("get"), get.clone(), all);
-            cx.define_value(dobj, pk("set"), set.clone(), all);
-            let _ = flags;
-        }
-    }
-    cx.define_value(dobj, pk("enumerable"), bool_v(p.flags().enumerable), all);
-    cx.define_value(dobj, pk("configurable"), bool_v(p.flags().configurable), all);
-    d
-}
-
 /// Shared body of `Object.defineProperty`; also used by `defineProperties`,
-/// `create`, `freeze`-style rewrites and `Function.prototype.bind`.
+/// `create`, `freeze`-style rewrites and `Function.prototype.bind`. Descriptor
+/// objects come from `Context::get_own_descriptor` (one spine for ordinary,
+/// exotic and proxy slots).
 fn define_from_descriptor(cx: &mut Context, o: JSObject, key: PropKey, desc: JSValue) -> JsResult<JSValue> {
     if !desc.is_object() {
         return Err(JsError::type_err("Property description must be an object"));
@@ -686,31 +667,10 @@ fn get_own_property_symbols(cx: &mut Context, _this: JSValue, args: &[JSValue], 
 
 fn get_own_property_descriptor(cx: &mut Context, _this: JSValue, args: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
     let o = arg_obj(cx, arg(args, 0))?;
-    let k = cx.to_property_key(arg(args, 1))?;
-    // [[GetOwnProperty]] — on a proxy the trap owns the answer (with the
-    // invariant suite); ordinary objects fall through to the heap slot.
-    if crate::builtins::proxy::is_proxy(cx, o) {
-        let kv = crate::builtins::proxy::key_value(&k);
-        return cx.get_own_descriptor(o, kv);
-    }
-    if let Some(p) = cx.heap.own_prop(o, &k).cloned() {
-        return Ok(descriptor_value(cx, &p));
-    }
-    // exotic `length`
-    if let PropKey::Atom(a) = &k {
-        if a.as_str() == "length" {
-            let len = match cx.heap.get(o) {
-                Some(ObjectData::Array { data, .. }) => Some(JSValue::uint(data.length)),
-                Some(ObjectData::TypedArray { view, .. }) => Some(JSValue::uint(view.length as u32)),
-                Some(ObjectData::Wrapper { prim: JSValue::Str(s), .. }) => Some(JSValue::uint(crate::context::utf16_len(s) as u32)),
-                _ => None,
-            };
-            if let Some(v) = len {
-                return Ok(descriptor_value(cx, &Prop::data(v, PropFlags { writable: false, enumerable: false, configurable: false })));
-            }
-        }
-    }
-    Ok(JSValue::Undefined)
+    // one spine: `Context::get_own_descriptor` handles proxies (trap +
+    // invariants), heap slots, exotic index/length (Array, String wrapper,
+    // TypedArray) in one place
+    cx.get_own_descriptor(o, arg(args, 1))
 }
 
 fn define_property(cx: &mut Context, _this: JSValue, args: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
@@ -886,14 +846,28 @@ fn from_entries(cx: &mut Context, _this: JSValue, args: &[JSValue], _f: JSObject
     let out = cx.new_plain();
     let obj = out.as_object().unwrap();
     let it = cx.get_iterator(arg(args, 0))?;
+    // abrupt exits close the iterator too (spec 23.1.2.9 steps 5–7)
+    let r = collect_entries(cx, obj, it);
+    let close = cx.iterator_close(it, r.is_err(), crate::ast::Loc::UNKNOWN);
+    r?;
+    close?;
+    Ok(out)
+}
+
+fn collect_entries(cx: &mut Context, obj: JSObject, it: JSObject) -> JsResult<()> {
     while let Some(item) = cx.iter_step(it)? {
-        let eo = cx.to_object(item)?;
+        // spec 23.1.2.9 step 5.c.ii: entries must be Objects — primitives
+        // (even strings with indexable chars) throw, no ToObject promotion
+        let eo = match item.as_object() {
+            Some(o) => o,
+            None => return Err(JsError::type_err("Iterator value is not an entry object")),
+        };
         let k = cx.get(JSValue::Object(eo), JSValue::from("0"))?;
         let v = cx.get(JSValue::Object(eo), JSValue::from("1"))?;
         let key = cx.to_property_key(k)?;
         cx.define_value(obj, key, v, PropFlags::DEFAULT);
     }
-    Ok(out)
+    Ok(())
 }
 
 fn has_own(cx: &mut Context, _this: JSValue, args: &[JSValue], _f: JSObject) -> JsResult<JSValue> {

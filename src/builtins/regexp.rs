@@ -76,7 +76,8 @@ type Getter = fn(&mut Context, JSValue, &[JSValue], JSObject) -> JsResult<JSValu
 fn def_acc(cx: &mut Context, proto: JSObject, name: &str, get: Getter) {
     let key = cx.intern(name);
     let g = cx.new_native_fn(name, 0, get, JSValue::Undefined);
-    cx.define_accessor(proto, PropKey::Atom(key), g, JSValue::Undefined, PropFlags::ACCESSOR);
+    // spec 22.2.7: RegExp.prototype accessors are non-enumerable, configurable
+    cx.define_accessor(proto, PropKey::Atom(key), g, JSValue::Undefined, PropFlags { writable: false, enumerable: false, configurable: true });
 }
 
 fn as_regexp(cx: &mut Context, this: &JSValue) -> JsResult<JSObject> {

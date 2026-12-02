@@ -634,13 +634,19 @@ impl Context {
     }
 
     pub fn new_array_of(&mut self, elems: Vec<JSValue>) -> JSValue {
+        self.new_array_holes(elems, Vec::new())
+    }
+
+    /// Array literal with recorded hole indices (elisions); `holes` are
+    /// ascending `< elems.len()`.
+    pub fn new_array_holes(&mut self, elems: Vec<JSValue>, holes: Vec<u32>) -> JSValue {
         let proto = self.realm.array_proto;
         let len = elems.len() as u32;
         JSValue::Object(self.heap.alloc(ObjectData::Array {
             shape: Shape::new(ObjKind::Array, Atom::from("Array")),
             proto: Some(proto),
             props: PropMap::new(),
-            data: ArrayData { elems, length: len, holes: Vec::new() },
+            data: ArrayData { elems, length: len, holes },
         }))
     }
 
@@ -964,6 +970,21 @@ impl Context {
                 }
             }
         }
+        // String-wrapper exotic indices (spec 20.1.1.4): chars read off the
+        // wrapped primitive, `length` its UTF-16 length
+        if let Some(ObjectData::Wrapper { prim: JSValue::Str(s), .. }) = self.heap.get(o) {
+            if let PropKey::Index(i) = k {
+                return match utf16_char_at(s, *i as usize) {
+                    Some(c) => Ok(JSValue::from(Rc::<str>::from(c.to_string().as_str()))),
+                    None => Ok(JSValue::Undefined),
+                };
+            }
+            if let PropKey::Atom(a) = k {
+                if a.as_str() == "length" {
+                    return Ok(JSValue::uint(utf16_len(s) as u32));
+                }
+            }
+        }
         // own slot first
         if let Some(p) = self.heap.own_prop(o, k) {
             return match p {
@@ -1032,6 +1053,24 @@ impl Context {
                 if (*i as usize) < data.length as usize && !data.is_hole(*i as usize) {
                     return Ok(true);
                 }
+            }
+        }
+        // String-wrapper and TypedArray exotic indices live outside
+        // `props` (they mirror the synthesized descriptors the gopd spine
+        // hands back)
+        if let PropKey::Index(i) = &k {
+            match self.heap.get(o) {
+                Some(ObjectData::Wrapper { prim: JSValue::Str(s), .. }) => {
+                    if (*i as usize) < utf16_len(s) {
+                        return Ok(true);
+                    }
+                }
+                Some(ObjectData::TypedArray { view, .. }) => {
+                    if (*i as usize) < view.length {
+                        return Ok(true);
+                    }
+                }
+                _ => {}
             }
         }
         if self.heap.own_prop(o, &k).is_some() {
@@ -1699,6 +1738,67 @@ impl Context {
             Some(Prop::Data { value, flags }) => Some((true, value.clone(), JSValue::Undefined, JSValue::Undefined, flags.writable, flags.enumerable, flags.configurable)),
             Some(Prop::Accessor { get, set, flags }) => Some((false, JSValue::Undefined, get.clone(), set.clone(), false, flags.enumerable, flags.configurable)),
             None => None,
+        };
+        // exotic index/length live outside `props` (Array.elems/length,
+        // TypedArray view; String-wrapper chars the ctor materializes into
+        // props) — synthesize their descriptors so [[GetOwnProperty]] and
+        // the proxy invariant reads (`desc_of`) see them
+        // (spec 10.4.5.2 / 10.5.8 invariants)
+        let mut ta_idx: Option<u32> = None;
+        let exo: Option<(JSValue, bool, bool, bool)> = match self.heap.get(o) {
+            Some(ObjectData::Array { data, .. }) => match &k {
+                // a hole has no descriptor at all (spec 10.4.5.2 step 6);
+                // an ordinary index is W/E/C
+                PropKey::Index(i) if (*i as usize) < data.length as usize && !data.is_hole(*i as usize) => Some((
+                    data.elems.get(*i as usize).cloned().unwrap_or(JSValue::Undefined),
+                    true,
+                    true,
+                    true,
+                )),
+                PropKey::Atom(a) if a.as_str() == "length" => {
+                    Some((JSValue::uint(data.length), true, false, false))
+                }
+                _ => None,
+            },
+            Some(ObjectData::TypedArray { view, .. }) => match &k {
+                PropKey::Index(i) if (*i as usize) < view.length => {
+                    ta_idx = Some(*i);
+                    Some((JSValue::Undefined, true, true, true))
+                }
+                PropKey::Atom(a) if a.as_str() == "length" => {
+                    Some((JSValue::uint(view.length as u32), false, false, false))
+                }
+                _ => None,
+            },
+            // String-wrapper exotic slots (spec 20.1.1.4 Table 17/18):
+            // chars readOnly-enumerable, `length` readOnly
+            Some(ObjectData::Wrapper { prim: JSValue::Str(s), .. }) => match &k {
+                PropKey::Index(i) if (*i as usize) < utf16_len(s) => Some((
+                    match utf16_char_at(s, *i as usize) {
+                        Some(c) => JSValue::from(Rc::<str>::from(c.to_string().as_str())),
+                        None => JSValue::Undefined,
+                    },
+                    false,
+                    true,
+                    false,
+                )),
+                PropKey::Atom(a) if a.as_str() == "length" => {
+                    Some((JSValue::uint(utf16_len(s) as u32), false, false, false))
+                }
+                _ => None,
+            },
+            _ => None,
+        };
+        let snap = match snap {
+            Some(t) => Some(t),
+            None => exo.map(|(v, w, e, c)| {
+                // TypedArray element values must come off the buffer view
+                let v = match ta_idx {
+                    Some(i) => self.ta_get(o, i).unwrap_or(v),
+                    None => v,
+                };
+                (true, v, JSValue::Undefined, JSValue::Undefined, w, e, c)
+            }),
         };
         let (is_data, value, get, set, writable, enumerable, configurable) = match snap {
             Some(t) => t,
@@ -2443,6 +2543,23 @@ impl Context {
                     }
                 }
             }
+            // TypedArray elements enumerate as indices (spec 23.2.3.1
+            // table: W/E/C) outside `props`
+            Some(ObjectData::TypedArray { view, props, .. }) => {
+                for i in 0..view.length {
+                    out.push(JSValue::from(std::rc::Rc::<str>::from(i.to_string().as_str())));
+                }
+                for (k, p) in props.iter() {
+                    if !p.flags().enumerable {
+                        continue;
+                    }
+                    match k {
+                        PropKey::Atom(a) => out.push(JSValue::Str(a.0.clone())),
+                        PropKey::Index(i) => out.push(JSValue::from(std::rc::Rc::<str>::from(i.to_string().as_str()))),
+                        PropKey::Symbol(s) => out.push(JSValue::Object(s)),
+                    }
+                }
+            }
             Some(od) => {
                 let props = match od {
                     ObjectData::Ordinary { props, .. }
@@ -2525,6 +2642,41 @@ impl Context {
                         }
                     } else if let PropKey::Symbol(s) = k {
                         out.push(JSValue::Object(s));
+                    }
+                }
+            }
+            Some(ObjectData::Wrapper { prim: JSValue::Str(s), props, .. }) => {
+                // string-wrapper exotic keys (spec 20.1.1.4): char indices
+                // ascending, then the string props (`length` lives in props)
+                for i in 0..utf16_len(s) {
+                    out.push(JSValue::from(std::rc::Rc::<str>::from(i.to_string().as_str())));
+                }
+                for (k, _) in props.iter() {
+                    match k {
+                        PropKey::Atom(a) => {
+                            if !internal_slot(a.as_str()) {
+                                out.push(JSValue::Str(a.0.clone()));
+                            }
+                        }
+                        PropKey::Index(i) => out.push(JSValue::from(std::rc::Rc::<str>::from(i.to_string().as_str()))),
+                        PropKey::Symbol(sy) => out.push(JSValue::Object(sy)),
+                    }
+                }
+            }
+            // TypedArray elements are own enumerable indices (spec 23.2.3.1)
+            Some(ObjectData::TypedArray { view, props, .. }) => {
+                for i in 0..view.length {
+                    out.push(JSValue::from(std::rc::Rc::<str>::from(i.to_string().as_str())));
+                }
+                for (k, _) in props.iter() {
+                    match k {
+                        PropKey::Atom(a) => {
+                            if !internal_slot(a.as_str()) {
+                                out.push(JSValue::Str(a.0.clone()));
+                            }
+                        }
+                        PropKey::Index(i) => out.push(JSValue::from(std::rc::Rc::<str>::from(i.to_string().as_str()))),
+                        PropKey::Symbol(sy) => out.push(JSValue::Object(sy)),
                     }
                 }
             }
@@ -2612,6 +2764,45 @@ impl Context {
         let mut enums = Vec::new();
         let mut nonenums = Vec::new();
         match self.heap.get(o) {
+            // string-wrapper chars enumerate (spec 20.1.1.4 Table 18);
+            // `length` sits in props and enumerates non-enumerable
+            Some(ObjectData::Wrapper { prim: JSValue::Str(s), props, .. }) => {
+                for i in 0..utf16_len(s) {
+                    enums.push(JSValue::from(std::rc::Rc::<str>::from(i.to_string().as_str())));
+                }
+                for (k, p) in props.iter() {
+                    let id = match k {
+                        PropKey::Atom(a) => JSValue::Str(a.0.clone()),
+                        PropKey::Index(i) => JSValue::from(std::rc::Rc::<str>::from(i.to_string().as_str())),
+                        PropKey::Symbol(sy) => JSValue::Object(sy),
+                    };
+                    if p.flags().enumerable {
+                        enums.push(id);
+                    } else {
+                        nonenums.push(id);
+                    }
+                }
+                return (enums, nonenums);
+            }
+            // TypedArray elements enumerate (spec 23.2.3.1: W/E/C)
+            Some(ObjectData::TypedArray { view, props, .. }) => {
+                for i in 0..view.length {
+                    enums.push(JSValue::from(std::rc::Rc::<str>::from(i.to_string().as_str())));
+                }
+                for (k, p) in props.iter() {
+                    let id = match k {
+                        PropKey::Atom(a) => JSValue::Str(a.0.clone()),
+                        PropKey::Index(i) => JSValue::from(std::rc::Rc::<str>::from(i.to_string().as_str())),
+                        PropKey::Symbol(sy) => JSValue::Object(sy),
+                    };
+                    if p.flags().enumerable {
+                        enums.push(id);
+                    } else {
+                        nonenums.push(id);
+                    }
+                }
+                return (enums, nonenums);
+            }
             Some(ObjectData::Array { data, props, .. }) => {
                 // recorded (deleted) holes drop out; a normal Array(n) tail
                 // still enumerates, a degenerate virtual tail stops at the cap
