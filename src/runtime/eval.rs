@@ -1283,28 +1283,30 @@ fn eval_assign(cx: &mut Context, ec: &mut ExecCtx, target: &AssignTarget, op: As
         AssignTarget::Pattern(_, _) => Err(JsError::syntax("invalid destructuring assignment target", loc_of(target))),
         AssignTarget::Member { obj, prop, optional, .. } => {
             let base = eval_expr(cx, ec, obj)?;
+            // spec 13.15.2 order: base, then the key EXPRESSION (its
+            // side-effects fire at reference-creation), then GetValue reads
+            // the old value. A computed key's ToPropertyKey runs AFTER the
+            // nullish check (a poisoned key's toString must not run when the
+            // base is nullish ⇒ TypeError; spec GetValue → ToObject first),
+            // and exactly once across get+put (S11.13.2_A7, cached-key
+            // policy) — the same resolved key drives the store.
             let key = match prop {
                 MemberProp::Private(a) => RefKey::Private(a.clone()),
-                // the RAW key (canonical round-trips would run the key
-                // object's toString twice) resolved to a property key exactly
-                // once; the same key drives get + put below (spec 13.15.2)
                 MemberProp::Ident(a) => RefKey::Key(HeapKey::Atom(a.clone())),
                 MemberProp::Expr(e) => {
                     let raw = eval_expr(cx, ec, e)?;
-                    RefKey::Key(cx.to_property_key(raw)?)
-                }
-            };
-            let old = match &key {
-                RefKey::Private(a) => private_get(cx, base.clone(), a)?,
-                RefKey::Key(k) => {
                     if base.is_nullish() {
                         if *optional {
                             return Ok(JSValue::Undefined);
                         }
                         return Err(JsError::type_err(if base.is_null() { "cannot set property of null" } else { "cannot set property of undefined" }));
                     }
-                    cx.get_key(base.clone(), k)?
+                    RefKey::Key(cx.to_property_key(raw)?)
                 }
+            };
+            let old = match &key {
+                RefKey::Private(a) => private_get(cx, base.clone(), a)?,
+                RefKey::Key(k) => cx.get_key(base.clone(), k)?,
             };
             let rv = eval_expr(cx, ec, value)?;
             let nv = binary_op(cx, compound_bop(op)?, old, rv)?;
