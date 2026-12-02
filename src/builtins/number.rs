@@ -34,6 +34,7 @@ pub fn install(cx: &mut Context, realm: &mut Realm) {
         ("toString", 1, to_string),
         ("toFixed", 1, to_fixed),
         ("toPrecision", 1, to_precision),
+        ("toExponential", 1, to_exponential),
     ] {
         let m = native(cx, name, len, f, fproto);
         def(cx, proto, name, m, METHOD);
@@ -189,6 +190,25 @@ fn to_precision(cx: &mut Context, this: JSValue, args: &[JSValue], _f: JSObject)
         return Err(throw(cx, "RangeError", "toPrecision() argument must be between 1 and 100"));
     }
     let s = num::to_precision(n, p as u32).map_err(|m| JsError::range_err(m))?;
+    Ok(str_val(&s))
+}
+
+/// Omitted digits ⇒ shortest roundtrip form (§21.1.3.22 step 5).
+fn to_exponential(cx: &mut Context, this: JSValue, args: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
+    let n = number_this(cx, this)?;
+    let digits = match args.first() {
+        None | Some(JSValue::Undefined) => None,
+        Some(v) => {
+            let d = num::to_integer(cx.to_number(v.clone())?);
+            // spec 21.1.3.22 step 2: RangeError for anything outside 0..100
+            // BEFORE the cast (saturating casts would hide -1)
+            if !(0.0..=100.0).contains(&d) {
+                return Err(throw(cx, "RangeError", "toExponential() argument must be between 0 and 100"));
+            }
+            Some(d as u32)
+        }
+    };
+    let s = num::to_exponential(n, digits).map_err(|m| JsError::range_err(m))?;
     Ok(str_val(&s))
 }
 
@@ -466,6 +486,14 @@ mod tests {
         assert_eq!(sv(on(&mut cx, JSValue::number(0.000123), "toFixed", &[JSValue::uint(4)]).unwrap()), "0.0001");
         assert!(matches!(on(&mut cx, JSValue::number(1.0), "toFixed", &[JSValue::uint(101)]), Err(JsError::Throw(_))), "digits>100");
         assert!(matches!(on(&mut cx, JSValue::number(1.0), "toFixed", &[JSValue::int(-1)]), Err(JsError::Throw(_))), "digits<0");
+        assert_eq!(sv(on(&mut cx, JSValue::number(123.456), "toExponential", &[JSValue::uint(2)]).unwrap()), "1.23e+2");
+        assert_eq!(sv(on(&mut cx, JSValue::number(123.456), "toExponential", &[]).unwrap()), "1.23456e+2", "omitted -> shortest");
+        assert_eq!(sv(on(&mut cx, JSValue::number(1e21), "toExponential", &[JSValue::uint(2)]).unwrap()), "1.00e+21");
+        assert_eq!(sv(on(&mut cx, JSValue::number(0.0), "toExponential", &[JSValue::uint(3)]).unwrap()), "0.000e+0");
+        assert_eq!(sv(on(&mut cx, JSValue::number(-0.0), "toExponential", &[]).unwrap()), "0e+0", "-0 unsigned");
+        assert_eq!(sv(on(&mut cx, JSValue::number(9.99), "toExponential", &[JSValue::uint(1)]).unwrap()), "1.0e+1", "carry bumps exp");
+        assert!(matches!(on(&mut cx, JSValue::number(1.0), "toExponential", &[JSValue::int(-1)]), Err(JsError::Throw(_))), "digits<0 RangeError");
+        assert!(matches!(on(&mut cx, JSValue::number(1.0), "toExponential", &[JSValue::uint(101)]), Err(JsError::Throw(_))), "digits>100 RangeError");
         assert_eq!(sv(on(&mut cx, JSValue::number(123.456), "toPrecision", &[JSValue::uint(5)]).unwrap()), "123.46");
         assert_eq!(sv(on(&mut cx, JSValue::number(1000.0), "toPrecision", &[JSValue::uint(1)]).unwrap()), "1e+3");
         assert_eq!(sv(on(&mut cx, JSValue::number(0.000123), "toPrecision", &[JSValue::uint(3)]).unwrap()), "0.000123");

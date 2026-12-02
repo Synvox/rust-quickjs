@@ -708,16 +708,20 @@ impl<'a> Parser<'a> {
             }
         } else {
             let e = self.assign()?;
-            let was_in = self.at_kw(Keyword::In);
-            if was_in || self.at_word("of") {
+            if self.at(TokenKind::Comma) {
+                // spec 14.6.5.2: the expression init is a full Expression —
+                // `for (i = 0, n = 2; ...)` is a comma sequence; `in`/`of`
+                // are ONLY detected after a single leading expression
+                let mut parts = vec![e];
+                while self.eat(TokenKind::Comma) {
+                    parts.push(self.assign()?);
+                }
+                init = Some(ForInit::Expr(Expr::Seq(parts, loc)));
+            } else if self.at_kw(Keyword::In) || self.at_word("of") {
                 // for-in/of loop targets are binding patterns: strict rejects
                 // eval/arguments (spec 14.7.5 + 13.2.4)
-                if !was_in {
-                    self.p += 1;
-                    is_of = true;
-                } else {
-                    self.p += 1;
-                }
+                is_of = self.at_word("of");
+                self.p += 1;
                 let at = to_assign_target(e)?;
                 self.check_restricted_assign(&at, loc)?;
                 enumerate = Some((at, self.expression()?));

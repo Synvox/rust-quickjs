@@ -163,6 +163,54 @@ pub fn to_precision(n: f64, p: u32) -> Result<String, String> {
     Ok(sign(out, neg))
 }
 
+/// Number.prototype.toExponential (spec 21.1.3.22): mantissa with a leading
+/// digit + `digits` fraction digits (shortest roundtrip when omitted) times
+/// 10^e. Err on digits>100.
+pub fn to_exponential(n: f64, digits: Option<u32>) -> Result<String, String> {
+    if let Some(d) = digits {
+        if d > 100 {
+            return Err("toExponential() argument must be between 0 and 100".into());
+        }
+    }
+    if n.is_nan() {
+        return Ok("NaN".into());
+    }
+    if n.is_infinite() {
+        return Ok(if n > 0.0 { "Infinity".into() } else { "-Infinity".into() });
+    }
+    let neg = n < 0.0 || n.is_sign_negative();
+    let a = n.abs();
+    if a == 0.0 {
+        // ±0 ⇒ unsigned zero form (§21.1.3.22 step 7)
+        let d = digits.unwrap_or(0) as usize;
+        let mant = if d == 0 { "0".to_string() } else { format!("0.{}", "0".repeat(d)) };
+        return Ok(format!("{mant}e+0"));
+    }
+    let (d0, mut e) = shortest(a); // a = digits * 10^e
+    let mut s = match digits {
+        None => {
+            let t = d0.trim_end_matches('0').to_string();
+            if t.is_empty() { "0".to_string() } else { t }
+        }
+        Some(p) => {
+            let sig = p as usize + 1;
+            let mut r = round_digits(&d0, sig);
+            if r.len() > sig {
+                // 9.99 → 10.0 carry: keep sig digits, bump exponent
+                r = r.chars().take(sig).collect();
+                e += 1;
+            }
+            pad_zeros(r, sig)
+        }
+    };
+    if s.is_empty() {
+        s = "0".into();
+    }
+    let frac = &s[1..];
+    let mantissa = if frac.is_empty() { s[..1].to_string() } else { format!("{}.{}", &s[..1], frac) };
+    Ok(sign(format!("{mantissa}e{}{}", if e >= 0 { '+' } else { '-' }, e.abs()), neg))
+}
+
 /// Round decimal digits (no exponent, no leading zeros) to `p` significant
 /// digits, half-up on the extra digit. May return p+1 digits ("1000").
 fn round_digits(d: &str, p: usize) -> String {
