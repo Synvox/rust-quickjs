@@ -688,10 +688,13 @@ fn get_own_property_descriptor(cx: &mut Context, _this: JSValue, args: &[JSValue
 fn define_property(cx: &mut Context, _this: JSValue, args: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
     let o = arg_obj(cx, arg(args, 0))?;
     let key = cx.to_property_key(arg(args, 1))?;
-    // proxy: [[DefineOwnProperty]] — the trap owns the write (bug1626)
+    // proxy: [[DefineOwnProperty]] — the trap owns the write (bug1626); a
+    // false internal-method result is the spec's TypeError (19.2.6.3 step 5)
     if crate::builtins::proxy::is_proxy(cx, o) {
         crate::builtins::proxy::check_live(cx, o)?;
-        crate::builtins::proxy::trapped_define(cx, o, &key, arg(args, 2))?;
+        if !crate::builtins::proxy::trapped_define(cx, o, &key, arg(args, 2))? {
+            return Err(JsError::type_err("proxy: defineProperty exception"));
+        }
         return Ok(JSValue::Object(o));
     }
     define_from_descriptor(cx, o, key, arg(args, 2))

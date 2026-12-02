@@ -84,7 +84,14 @@ fn r_define(cx: &mut Context, _t: JSValue, a: &[JSValue], _f: JSObject) -> JsRes
     let dobj = cx.to_object(desc)?;
     // [[DefineOwnProperty]]: on a proxy the trap owns the write and the
     // invariants run against the trap-aware target (dispatch lives in
-    // Context::define_property_js); Reflect is strict and answers `true`.
+    // Context::define_property_js); Reflect reports the internal method's
+    // success verbatim (a falsish trap answers false, spec 10.5.12).
+    if crate::builtins::proxy::is_proxy(cx, o) {
+        crate::builtins::proxy::check_live(cx, o)?;
+        let pk = cx.to_property_key(k)?;
+        let ok = crate::builtins::proxy::trapped_define(cx, o, &pk, JSValue::Object(dobj))?;
+        return Ok(JSValue::Bool(ok));
+    }
     cx.define_property_js(o, k, JSValue::Object(dobj))?;
     Ok(JSValue::Bool(true))
 }

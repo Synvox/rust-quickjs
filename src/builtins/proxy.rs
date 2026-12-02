@@ -603,8 +603,11 @@ pub(crate) fn trapped_define(cx: &mut Context, o: JSObject, k: &PropKey, desc: J
         }
         Some(f) => {
             let r = cx.call(f, JSValue::Object(h), &[JSValue::Object(t), key_value(k), desc.clone()])?;
+            // falsish trap result: [[DefineOwnProperty]] answers false
+            // (spec 10.5.12 step 5); `Object.defineProperty` turns the false
+            // into a TypeError at the builtin layer (spec 19.2.6.3.v)
             if !Context::to_boolean(r) {
-                return Err(JsError::type_err("proxy: defineProperty exception"));
+                return Ok(false);
             }
             let td = desc_of(cx, t, k)?;
             let ext = is_extensible_trapped(cx, t)?;
@@ -652,11 +655,14 @@ pub(crate) fn trapped_define(cx: &mut Context, o: JSObject, k: &PropKey, desc: J
                                 return Err(JsError::type_err("proxy: inconsistent defineProperty"));
                             }
                         }
-                    } else if has_val {
-                        if d.writable && !d.configurable && !wri {
+                    } else {
+                        // spec 10.5.12 step 8.b: a non-configurable WRITABLE
+                        // target data property cannot be re-declared
+                        // non-writable — even without `value` in the desc
+                        if d.writable && !d.configurable && has_wri && !wri {
                             return Err(JsError::type_err("proxy: inconsistent defineProperty"));
                         }
-                        if !d.configurable && !d.writable && !cx.get(JSValue::Object(dobj), JSValue::from("value"))?.same_value(&d.value) {
+                        if has_val && !d.configurable && !d.writable && !cx.get(JSValue::Object(dobj), JSValue::from("value"))?.same_value(&d.value) {
                             return Err(JsError::type_err("proxy: inconsistent defineProperty"));
                         }
                     }
