@@ -188,7 +188,137 @@ pub(crate) fn desc_of(cx: &mut Context, o: JSObject, k: &PropKey) -> JsResult<Op
     }))
 }
 
-/// `IsExtensible(target)` (ES2020 7.3.11): dispatched through the target's
+/// `[[GetPrototypeOf]]` (spec 10.5.4): trap result must be object-or-null;
+/// invariants against the trap-aware target when the target is
+/// non-extensible. Absent trap → the target's prototype (trap-aware, so a
+/// proxy target's own `getPrototypeOf` trap still owns the answer).
+pub(crate) fn trapped_get_proto(cx: &mut Context, o: JSObject) -> JsResult<Option<JSObject>> {
+    let (t, h) = match parts(cx, o) {
+        Some(p) => p,
+        None => return Ok(cx.heap.proto_of(o).flatten()),
+    };
+    check_live(cx, o)?;
+    match get_trap(cx, o, "getPrototypeOf")? {
+        Some(f) => {
+            let r = cx.call(f, JSValue::Object(h), &[JSValue::Object(t)])?;
+            let res = match &r {
+                JSValue::Null => None,
+                JSValue::Object(po) => Some(*po),
+                _ => return Err(JsError::type_err("proxy: getPrototypeOf must return an object or null")),
+            };
+            // invariant: a non-extensible target pins the answer to its own
+            // (trap-aware) prototype
+            if !is_extensible_trapped(cx, t)? {
+                let tp = trapped_get_proto(cx, t)?;
+                let same = match (res, tp) {
+                    (Some(a), Some(b)) => a.idx == b.idx && a.gen == b.gen,
+                    (None, None) => true,
+                    _ => false,
+                };
+                if !same {
+                    return Err(JsError::type_err("proxy: non-extensible target pins getPrototypeOf"));
+                }
+            }
+            Ok(res)
+        }
+        None => {
+            // absent trap → OrdinaryGetPrototypeOf: the target's own proto,
+            // recursing through the trapped path so a proxy target's own
+            // `getPrototypeOf` trap stays observable
+            if parts(cx, t).is_some() {
+                trapped_get_proto(cx, t)
+            } else {
+                Ok(cx.heap.proto_of(t).flatten())
+            }
+        }
+    }
+}
+
+/// `[[SetPrototypeOf]]` (spec 10.5.10): trap owns the write; result coerced
+/// to boolean (false in strict ⇒ TypeError at the caller); invariants pin
+/// the answer to the target when the target is non-extensible.
+pub(crate) fn trapped_set_proto(cx: &mut Context, o: JSObject, p: Option<JSObject>) -> JsResult<bool> {
+    let (t, h) = match parts(cx, o) {
+        Some(pp) => pp,
+        None => return cx.set_prototype_of(o, p),
+    };
+    check_live(cx, o)?;
+    match get_trap(cx, o, "setPrototypeOf")? {
+        Some(f) => {
+            let pv = match p {
+                Some(po) => JSValue::Object(po),
+                None => JSValue::Null,
+            };
+            let r = cx.call(f, JSValue::Object(h), &[JSValue::Object(t), pv])?;
+            let ok = Context::to_boolean(r);
+            if !ok {
+                return Ok(false);
+            }
+            // invariant 10: a truthy trap may not succeed on a
+            // non-extensible target
+            if !is_extensible_trapped(cx, t)? {
+                return Err(JsError::type_err("proxy: setPrototypeOf trap lied on non-extensible target"));
+            }
+            // invariant 11: the target's prototype must actually match
+            let tp = trapped_get_proto(cx, t)?;
+            let same = match (p, tp) {
+                (Some(a), Some(b)) => a.idx == b.idx && a.gen == b.gen,
+                (None, None) => true,
+                _ => false,
+            };
+            if !same {
+                return Err(JsError::type_err("proxy: setPrototypeOf trap lied about the target"));
+            }
+            Ok(true)
+        }
+        None => {
+            // absent trap → write the target's slot; a proxy target recurses
+            // through its own dispatcher so its trap owns the write
+            if parts(cx, t).is_some() {
+                trapped_set_proto(cx, t, p)
+            } else {
+                cx.set_prototype_of(t, p)
+            }
+        }
+    }
+}
+
+/// `[[PreventExtensions]]` (spec 10.5.5): trap result coerced; when it
+/// claims success the target MUST be non-extensible afterwards (checked
+/// through the target's own `isExtensible` trap). Absent trap → seal the
+/// target, verify through the trap-aware path.
+pub(crate) fn trapped_prevent_ext(cx: &mut Context, o: JSObject) -> JsResult<bool> {
+    let (t, h) = match parts(cx, o) {
+        Some(p) => p,
+        None => {
+            cx.prevent_extensions(o)?;
+            return Ok(true);
+        }
+    };
+    check_live(cx, o)?;
+    match get_trap(cx, o, "preventExtensions")? {
+        Some(f) => {
+            let r = cx.call(f, JSValue::Object(h), &[JSValue::Object(t)])?;
+            let ok = Context::to_boolean(r);
+            if ok && is_extensible_trapped(cx, t)? {
+                return Err(JsError::type_err("proxy: preventExtensions lied — target still extensible"));
+            }
+            Ok(ok)
+        }
+        None => {
+            // absent trap → target's own [[PreventExtensions]]; a proxy
+            // target recurses through its dispatcher, an ordinary target is
+            // sealed and the answer verified through the trap-aware path
+            if parts(cx, t).is_some() {
+                trapped_prevent_ext(cx, t)
+            } else {
+                cx.prevent_extensions(t)?;
+                Ok(!is_extensible_trapped(cx, t)?)
+            }
+        }
+    }
+}
+/// `IsExtensible(o)` (ES2020 7.3.11): dispatched through the target's
 /// own `isExtensible` trap — the target may itself be a proxy whose trap is
 /// observable, lies (`proxy: inconsistent isExtensible`) or throws (bug1626).
 pub(crate) fn is_extensible_trapped(cx: &mut Context, o: JSObject) -> JsResult<bool> {

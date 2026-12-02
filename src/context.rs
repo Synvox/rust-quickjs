@@ -1762,6 +1762,11 @@ impl Context {
     }
 
     pub fn set_prototype_of(&mut self, o: JSObject, p: Option<JSObject>) -> JsResult<bool> {
+        // NOTE: Proxy dispatch lives in the builtins
+        // (`Object.setPrototypeOf`/`Reflect.setPrototypeOf` call
+        // `proxy::trapped_set_proto` first); this is the ordinary
+        // [[SetPrototypeOf]] the trap-less path and the trap dispatcher use
+        // to write the target's slot.
         let cur_is_non_ext = {
             let od = match self.heap.get(o) {
                 Some(od) => od,
@@ -2226,12 +2231,15 @@ impl Context {
             JSValue::Object(p) => p,
             _ => return Ok(false),
         };
-        let mut cur = self.heap.proto_of(lo).flatten();
+        // the chain walk is [[GetPrototypeOf]] — trap-aware all the way
+        // (a proxy in the lhs chain gets its trap consulted, and a trap
+        // that throws propagates out of `instanceof`)
+        let mut cur = crate::builtins::proxy::trapped_get_proto(self, lo)?;
         while let Some(c) = cur {
             if c == proto {
                 return Ok(true);
             }
-            cur = self.heap.proto_of(c).flatten();
+            cur = crate::builtins::proxy::trapped_get_proto(self, c)?;
         }
         Ok(false)
     }

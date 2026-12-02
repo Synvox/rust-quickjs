@@ -241,6 +241,15 @@ fn set_proto_checked(cx: &mut Context, o: JSObject, p: JSValue) -> JsResult<JSVa
         JSValue::Null | JSValue::Undefined => None,
         _ => return Ok(JSValue::Object(o)),
     };
+    // a Proxy's `setPrototypeOf` trap owns the write (spec 10.5.10); strict
+    // context: a falsy trap result is a TypeError
+    if crate::builtins::proxy::is_proxy(cx, o) {
+        let ok = crate::builtins::proxy::trapped_set_proto(cx, o, po)?;
+        if !ok {
+            return Err(JsError::type_err("#<Object>.setPrototypeOf on proxy refused"));
+        }
+        return Ok(JSValue::Object(o));
+    }
     let non_ext = shape_of(cx.heap.get(o).ok_or_else(|| JsError::type_err("Cannot convert undefined or null to object"))?).map_or(false, |s| s.sealed || s.frozen);
     if non_ext {
         return Err(JsError::type_err("#<Object>.setPrototypeOf: object non-extensible"));
@@ -591,7 +600,9 @@ fn proto_setter(cx: &mut Context, this: JSValue, args: &[JSValue], _f: JSObject)
 
 fn get_prototype_of(cx: &mut Context, _this: JSValue, args: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
     let o = arg_obj(cx, arg(args, 0))?;
-    Ok(match cx.heap.proto_of(o).flatten() {
+    // a Proxy's `getPrototypeOf` trap owns the answer (spec 10.5.4)
+    let p = crate::builtins::proxy::trapped_get_proto(cx, o)?;
+    Ok(match p {
         Some(p) => JSValue::Object(p),
         None => JSValue::Null,
     })
@@ -788,6 +799,13 @@ fn seal(cx: &mut Context, _this: JSValue, args: &[JSValue], _f: JSObject) -> JsR
 
 fn prevent_extensions(cx: &mut Context, _this: JSValue, args: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
     let o = arg_obj(cx, arg(args, 0))?;
+    // a Proxy's `preventExtensions` trap owns the answer (spec 10.5.5);
+    // absent trap seals the target, verified through the trap-aware
+    // isExtensible path
+    if crate::builtins::proxy::is_proxy(cx, o) {
+        crate::builtins::proxy::trapped_prevent_ext(cx, o)?;
+        return Ok(JSValue::Object(o));
+    }
     check_ta_extensible(cx, o)?;
     seal_shape(cx, o, false);
     Ok(JSValue::Object(o))

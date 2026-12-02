@@ -91,7 +91,9 @@ fn r_define(cx: &mut Context, _t: JSValue, a: &[JSValue], _f: JSObject) -> JsRes
 
 fn r_get_proto(cx: &mut Context, _t: JSValue, a: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
     let o = obj(cx, a.first().unwrap_or(&JSValue::Undefined))?;
-    Ok(match cx.heap.proto_of(o).flatten() {
+    // Reflect.getPrototypeOf dispatches the trap too (spec 10.5.4)
+    let p = crate::builtins::proxy::trapped_get_proto(cx, o)?;
+    Ok(match p {
         Some(p) => JSValue::Object(p),
         None => JSValue::Null,
     })
@@ -104,7 +106,9 @@ fn r_set_proto(cx: &mut Context, _t: JSValue, a: &[JSValue], _f: JSObject) -> Js
         JSValue::Object(p) => Some(p),
         _ => return Err(JsError::type_err("Reflect.setPrototypeOf: proto must be object or null")),
     };
-    let ok = cx.set_prototype_of(o, p)?;
+    let _ = &p;
+    // spec 10.5.10: the proxy's `setPrototypeOf` trap owns the write
+    let ok = crate::builtins::proxy::trapped_set_proto(cx, o, p)?;
     Ok(JSValue::Bool(ok))
 }
 
