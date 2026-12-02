@@ -162,8 +162,20 @@ fn own_key_values(cx: &mut Context, o: JSObject, enumerable_only: bool) -> JsRes
     Ok(out)
 }
 
+/// `hasOwnProperty` / `Object.hasOwn`: spec routes through
+/// `[[GetOwnProperty]]` (10.4.6 / 20.1.2.7) — the gopd spine owns the
+/// answer, so proxies consult their trap (and invariant suite) and a hole
+/// reports absent.
+fn has_own_spine(cx: &mut Context, o: JSObject, k: &PropKey) -> JsResult<bool> {
+    if crate::builtins::proxy::is_proxy(cx, o) {
+        return Ok(!cx.get_own_descriptor(o, crate::builtins::proxy::key_value(k))?.is_undefined());
+    }
+    Ok(has_own_key(cx, o, k))
+}
+
 /// Own-slot existence incl. exotic index spaces (dense arrays, string and
-/// typed-array wrappers) which live outside `props`.
+/// typed-array wrappers) which live outside `props`. Ordinary objects only —
+/// proxies must go through `has_own_spine`.
 fn has_own_key(cx: &Context, o: JSObject, k: &PropKey) -> bool {
     if cx.heap.own_prop(o, k).is_some() {
         return true;
@@ -454,7 +466,7 @@ fn same_fn(_cx: &Context, a: &JSValue, b: &JSValue) -> bool {
 fn has_own_property(cx: &mut Context, this: JSValue, args: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
     let o = receiver_obj(cx, this)?;
     let k = cx.to_property_key(arg(args, 0))?;
-    Ok(bool_v(has_own_key(cx, o, &k)))
+    Ok(bool_v(has_own_spine(cx, o, &k)?))
 }
 
 fn is_prototype_of(cx: &mut Context, this: JSValue, args: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
@@ -873,7 +885,7 @@ fn collect_entries(cx: &mut Context, obj: JSObject, it: JSObject) -> JsResult<()
 fn has_own(cx: &mut Context, _this: JSValue, args: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
     let o = arg_obj(cx, arg(args, 0))?;
     let k = cx.to_property_key(arg(args, 1))?;
-    Ok(bool_v(has_own_key(cx, o, &k)))
+    Ok(bool_v(has_own_spine(cx, o, &k)?))
 }
 
 fn is_(_cx: &mut Context, _this: JSValue, args: &[JSValue], _f: JSObject) -> JsResult<JSValue> {

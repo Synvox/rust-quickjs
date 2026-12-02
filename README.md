@@ -43,10 +43,12 @@ Validated continuously against the upstream `quickjs/tests/*.js` corpus
   quantifiers raise `SyntaxError` rather than mis-matching). `\p{…}` covers
   general categories via generated unicode tables.
 - **Proxy trap edge cases**: all traps dispatch with their invariant suites
-  (incl. `apply`/`construct` delegation and revocable proxies); 23 of 311
-  test262 cases still fail on trap-call *ordering* and receiver-binding
-  edges (e.g. `set` with a foreign receiver, define/delete on proxy-target
-  chains) — honest failures under active triage, not missing traps.
+  (incl. `apply`/`construct` delegation and revocable proxies; the `[[Get]]`
+  prototype-chain walk, `HasProperty`/`[[GetOwnProperty]]` chain walks and
+  preventExtensions are trap-aware); 21 of 311 test262 cases still fail on
+  trap-call *ordering* and receiver-binding edges (e.g. `set` with a foreign
+  receiver, define/delete on proxy-target chains) — honest failures under
+  active triage, not missing traps.
 - **quickjs-ng ↔ Node divergences**: where upstream quickjs-ng deviates
   from standard Node/V8 (named-group scope cap) we follow quickjs-ng;
   our own narrowings (no timezone database ⇒ UTC) are catalogued in
