@@ -136,6 +136,24 @@ fn map_find(entries: &[(JSValue, JSValue)], k: &JSValue) -> Option<usize> {
     entries.iter().position(|(ek, _)| key_eq(ek, k))
 }
 
+/// Index of `k` in the payload, computed under the shared borrow and
+/// returned as a `Copy` index so the caller may mutate without cloning the
+/// whole entry list (a Map fill of n keys is otherwise O(n²) Rc clones).
+fn map_index(cx: &Context, o: JSObject, k: &JSValue) -> Option<usize> {
+    match cx.heap.get(o) {
+        Some(ObjectData::Map { entries, .. }) => map_find(entries, k),
+        _ => None,
+    }
+}
+
+/// Read of `entries[i].1` in a fresh borrow (post-index).
+fn map_pair_value(cx: &Context, o: JSObject, i: usize) -> Option<JSValue> {
+    match cx.heap.get(o) {
+        Some(ObjectData::Map { entries, .. }) => entries.get(i).map(|p| p.1.clone()),
+        _ => None,
+    }
+}
+
 fn map_new_on(cx: &mut Context, proto: Option<JSObject>) -> JSValue {
     let cls = cx.intern("Map");
     JSValue::Object(cx.heap.alloc(ObjectData::Map {
@@ -157,8 +175,7 @@ fn map_fill_iterable(cx: &mut Context, m: JSObject, iterable: JSValue) -> JsResu
         let io = item.as_object().ok_or_else(|| type_err(cx, "expected an entry as [key, value]"))?;
         let k = cx.get(JSValue::Object(io), JSValue::from("0"))?;
         let v = cx.get(JSValue::Object(io), JSValue::from("1"))?;
-        let pairs = map_pairs(cx, m);
-        match map_find(&pairs, &k) {
+        match map_index(cx, m, &k) {
             Some(i) => {
                 if let Some(ObjectData::Map { entries, .. }) = cx.heap.get_mut(m) {
                     entries[i].1 = v;
@@ -189,16 +206,18 @@ fn map_ctor(cx: &mut Context, new_target_obj: JSObject, args: &[JSValue], _f: JS
 fn map_get(cx: &mut Context, this: JSValue, args: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
     let o = map_recv(cx, &this)?;
     let k = args.first().cloned().unwrap_or(JSValue::Undefined);
-    let pairs = map_pairs(cx, o);
-    Ok(map_find(&pairs, &k).map_or(JSValue::Undefined, |i| pairs[i].1.clone()))
+    let v = match map_index(cx, o, &k) {
+        Some(i) => map_pair_value(cx, o, i).unwrap_or(JSValue::Undefined),
+        None => JSValue::Undefined,
+    };
+    Ok(v)
 }
 
 fn map_set(cx: &mut Context, this: JSValue, args: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
     let o = map_recv(cx, &this)?;
     let k = args.first().cloned().unwrap_or(JSValue::Undefined);
     let v = args.get(1).cloned().unwrap_or(JSValue::Undefined);
-    let pairs = map_pairs(cx, o);
-    match map_find(&pairs, &k) {
+    match map_index(cx, o, &k) {
         Some(i) => {
             if let Some(ObjectData::Map { entries, .. }) = cx.heap.get_mut(o) {
                 entries[i].1 = v;
@@ -216,7 +235,7 @@ fn map_set(cx: &mut Context, this: JSValue, args: &[JSValue], _f: JSObject) -> J
 fn map_delete(cx: &mut Context, this: JSValue, args: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
     let o = map_recv(cx, &this)?;
     let k = args.first().cloned().unwrap_or(JSValue::Undefined);
-    match map_find(&map_pairs(cx, o), &k) {
+    match map_index(cx, o, &k) {
         Some(i) => {
             if let Some(ObjectData::Map { entries, .. }) = cx.heap.get_mut(o) {
                 entries.remove(i);
@@ -238,7 +257,7 @@ fn map_clear(cx: &mut Context, this: JSValue, _args: &[JSValue], _f: JSObject) -
 fn map_has(cx: &mut Context, this: JSValue, args: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
     let o = map_recv(cx, &this)?;
     let k = args.first().cloned().unwrap_or(JSValue::Undefined);
-    Ok(JSValue::Bool(map_find(&map_pairs(cx, o), &k).is_some()))
+    Ok(JSValue::Bool(map_index(cx, o, &k).is_some()))
 }
 
 fn size_getter(cx: &mut Context, this: JSValue, _args: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
@@ -260,9 +279,15 @@ fn map_for_each(cx: &mut Context, this: JSValue, args: &[JSValue], _f: JSObject)
     let ta = args.get(1).cloned().unwrap_or(JSValue::Undefined);
     // Fixed slot count; entries deleted mid-iteration leave a gap that is
     // skipped, entries added past the cursor are visited.
-    let n = map_pairs(cx, o).len();
+    let n = match cx.heap.get(o) {
+        Some(ObjectData::Map { entries, .. }) => entries.len(),
+        _ => 0,
+    };
     for i in 0..n {
-        let entry = map_pairs(cx, o).get(i).cloned();
+        let entry = match cx.heap.get(o) {
+            Some(ObjectData::Map { entries, .. }) => entries.get(i).cloned(),
+            _ => None,
+        };
         if let Some((k, v)) = entry {
             cx.call(cb.clone(), ta.clone(), &[v, k, this.clone()])?;
         }
@@ -400,7 +425,7 @@ fn set_ctor(cx: &mut Context, new_target_obj: JSObject, args: &[JSValue], _f: JS
         loop {
             match cx.iter_step(it)? {
                 Some(v) => {
-                    if set_find(&set_vals(cx, s), &v).is_none() {
+                    if set_index(cx, s, &v).is_none() {
                         if let Some(ObjectData::Set { entries, .. }) = cx.heap.get_mut(s) {
                             entries.push(v);
                         }
@@ -413,10 +438,19 @@ fn set_ctor(cx: &mut Context, new_target_obj: JSObject, args: &[JSValue], _f: JS
     Ok(JSValue::Object(s))
 }
 
+/// Index of `v` in the Set payload under a shared borrow (Copy result; the
+/// caller mutates freely afterwards).
+fn set_index(cx: &Context, o: JSObject, v: &JSValue) -> Option<usize> {
+    match cx.heap.get(o) {
+        Some(ObjectData::Set { entries, .. }) => set_find(entries, v),
+        _ => None,
+    }
+}
+
 fn set_add(cx: &mut Context, this: JSValue, args: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
     let o = set_recv(cx, &this)?;
     let v = args.first().cloned().unwrap_or(JSValue::Undefined);
-    if set_find(&set_vals(cx, o), &v).is_none() {
+    if set_index(cx, o, &v).is_none() {
         if let Some(ObjectData::Set { entries, .. }) = cx.heap.get_mut(o) {
             entries.push(v);
         }
@@ -427,7 +461,7 @@ fn set_add(cx: &mut Context, this: JSValue, args: &[JSValue], _f: JSObject) -> J
 fn set_delete(cx: &mut Context, this: JSValue, args: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
     let o = set_recv(cx, &this)?;
     let v = args.first().cloned().unwrap_or(JSValue::Undefined);
-    match set_find(&set_vals(cx, o), &v) {
+    match set_index(cx, o, &v) {
         Some(i) => {
             if let Some(ObjectData::Set { entries, .. }) = cx.heap.get_mut(o) {
                 entries.remove(i);
@@ -449,16 +483,24 @@ fn set_clear(cx: &mut Context, this: JSValue, _args: &[JSValue], _f: JSObject) -
 fn set_has(cx: &mut Context, this: JSValue, args: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
     let o = set_recv(cx, &this)?;
     let v = args.first().cloned().unwrap_or(JSValue::Undefined);
-    Ok(JSValue::Bool(set_find(&set_vals(cx, o), &v).is_some()))
+    Ok(JSValue::Bool(set_index(cx, o, &v).is_some()))
 }
 
 fn set_for_each(cx: &mut Context, this: JSValue, args: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
     let o = set_recv(cx, &this)?;
     let cb = callback_arg(cx, args)?;
     let ta = args.get(1).cloned().unwrap_or(JSValue::Undefined);
-    let n = set_vals(cx, o).len();
+    // fixed slot count; per-element fresh borrow (the callback may mutate)
+    let n = match cx.heap.get(o) {
+        Some(ObjectData::Set { entries, .. }) => entries.len(),
+        _ => 0,
+    };
     for i in 0..n {
-        let v = match set_vals(cx, o).get(i).cloned() {
+        let v = match cx.heap.get(o) {
+            Some(ObjectData::Set { entries, .. }) => entries.get(i).cloned(),
+            _ => None,
+        };
+        let v = match v {
             Some(v) => v,
             None => continue,
         };
@@ -575,11 +617,16 @@ fn iter_close(cx: &mut Context, it: JSObject) -> JsResult<()> {
 fn walk_set(cx: &mut Context, o: JSObject, mut f: impl FnMut(&mut Context, JSValue) -> JsResult<bool>) -> JsResult<()> {
     let mut i = 0usize;
     loop {
-        let cur = set_vals(cx, o);
-        if i >= cur.len() {
-            break;
-        }
-        let v = cur[i].clone();
+        // fresh borrow per step (mutating callbacks may change the payload);
+        // clone only the single element, never the whole list
+        let v: Option<JSValue> = match cx.heap.get(o) {
+            Some(ObjectData::Set { entries, .. }) => entries.get(i).cloned(),
+            _ => None,
+        };
+        let v = match v {
+            Some(v) => v,
+            None => break,
+        };
         i += 1;
         if !f(cx, v)? {
             break;
@@ -629,7 +676,7 @@ fn set_intersection(cx: &mut Context, this: JSValue, args: &[JSValue], _f: JSObj
     if (set_vals(cx, o).len() as u64) > sl.size {
         let it = sl.iter(cx)?;
         while let Some(v) = cx.iter_step(it)? {
-            if set_find(&set_vals(cx, o), &v).is_some() && set_find(&out, &v).is_none() {
+            if set_index(cx, o, &v).is_some() && set_find(&out, &v).is_none() {
                 out.push(v);
             }
         }
@@ -684,7 +731,7 @@ fn set_symmetric_difference(cx: &mut Context, this: JSValue, args: &[JSValue], _
     let mut out = set_vals(cx, o);
     let it = sl.iter(cx)?;
     while let Some(v) = cx.iter_step(it)? {
-        let present = set_find(&set_vals(cx, o), &v).is_some();
+        let present = set_index(cx, o, &v).is_some();
         let idx = set_find(&out, &v);
         if present {
             if let Some(i) = idx {
@@ -758,7 +805,7 @@ fn set_is_disjoint_from(cx: &mut Context, this: JSValue, args: &[JSValue], _f: J
             match cx.iter_step(it)? {
                 None => break,
                 Some(v) => {
-                    if set_find(&set_vals(cx, o), &v).is_some() {
+                    if set_index(cx, o, &v).is_some() {
                         iter_close(cx, it)?;
                         disjoint = false;
                         break;
@@ -830,14 +877,21 @@ fn weak_store(cx: &mut Context, o: JSObject) -> JsResult<JSObject> {
 }
 
 /// Index of the pair whose key matches `k` (object/symbol identity).
-fn weak_index_of(cx: &mut Context, arr: JSObject, k: &JSValue) -> Option<usize> {
-    for (i, p) in cx.array_elems(arr).iter().enumerate() {
-        if let Some(po) = p.as_object() {
-            if let Some(pair_key) = cx.array_elems(po).first() {
-                if same_weak_key(pair_key, k) {
-                    return Some(i);
-                }
-            }
+/// Borrows the payload directly — cloning the store per probe made every
+/// weak set/has/delete O(n) Rc clones on top of the linear scan.
+fn weak_index_of(cx: &Context, arr: JSObject, k: &JSValue) -> Option<usize> {
+    let elems: &[JSValue] = match cx.heap.get(arr) {
+        Some(ObjectData::Array { data, .. }) => &data.elems,
+        _ => return None,
+    };
+    for (i, p) in elems.iter().enumerate() {
+        let po = p.as_object()?;
+        let pair_key: &JSValue = match cx.heap.get(po) {
+            Some(ObjectData::Array { data, .. }) => data.elems.first()?,
+            _ => return None,
+        };
+        if same_weak_key(pair_key, k) {
+            return Some(i);
         }
     }
     None
@@ -919,14 +973,20 @@ fn weak_get(cx: &mut Context, this: JSValue, args: &[JSValue], _f: JSObject) -> 
         return Ok(JSValue::Undefined);
     }
     let arr = weak_store(cx, o)?;
-    Ok(match weak_index_of(cx, arr, &k) {
-        Some(i) => cx.array_elems(arr)[i]
-            .as_object()
-            .map(|po| cx.array_elems(po))
-            .and_then(|p| p.get(1).cloned())
-            .unwrap_or(JSValue::Undefined),
+    let v = match weak_index_of(cx, arr, &k) {
+        Some(i) => {
+            let pair_o = match cx.heap.get(arr) {
+                Some(ObjectData::Array { data, .. }) => data.elems.get(i).and_then(|p| p.as_object()),
+                _ => None,
+            };
+            match pair_o.and_then(|po| cx.heap.get(po)) {
+                Some(ObjectData::Array { data, .. }) => data.elems.get(1).cloned().unwrap_or(JSValue::Undefined),
+                _ => JSValue::Undefined,
+            }
+        }
         None => JSValue::Undefined,
-    })
+    };
+    Ok(v)
 }
 
 fn weak_set_m(cx: &mut Context, this: JSValue, args: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
