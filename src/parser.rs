@@ -2352,6 +2352,8 @@ impl<'a> Parser<'a> {
 
     fn check_restricted_pattern(&self, p: &Pattern, loc: crate::ast::Loc) -> JsResult<()> {
         match p {
+            // a member target writes a property, it never BINDS a name
+            Pattern::Target(_) => Ok(()),
             Pattern::Ident(a) => {
                 if self.ident_restricted(a) {
                     return Err(self.restricted_err(loc));
@@ -2810,6 +2812,7 @@ fn target_expr(t: &AssignTarget) -> Expr {
 /// Re-materialize a destructuring pattern as an expression (`ObjectPatProp.value`).
 fn pattern_as_expr(p: &Pattern, loc: Loc) -> Expr {
     match p {
+        Pattern::Target(e) => e.clone(),
         Pattern::Ident(a) => Expr::Ident(a.clone(), loc),
         Pattern::Array { items, rest } => {
             let mut out: Vec<ArrayItem> = Vec::new();
@@ -2915,10 +2918,13 @@ fn to_pattern(e: Expr) -> JsResult<Pattern> {
     let loc = first_loc(&e);
     match e {
         Expr::Ident(a, _) => Ok(Pattern::Ident(a)),
+        // `[o.p] = x`, `{...o.p} = x` — a MemberExpression is a legal
+        // DestructuringAssignmentAssignmentTarget (property write)
+        Expr::Member { .. } => Ok(Pattern::Target(e)),
         Expr::Assign { target, op, value, .. } if op == AssignOp::Set => match *target {
             AssignTarget::Pattern(p, _) => Ok(p),
             AssignTarget::Ident(a, _) => Ok(Pattern::Ident(a)),
-            AssignTarget::Member { loc, .. } => Err(JsError::syntax("invalid destructuring target", loc)),
+            AssignTarget::Member { obj, prop, computed, optional, loc } => Ok(Pattern::Target(Expr::Member { obj, prop, computed, optional, loc })),
         },
         Expr::Array { items, .. } => {
             let mut out: Vec<PatternItem> = Vec::new();
@@ -2948,7 +2954,8 @@ fn to_pattern(e: Expr) -> JsResult<Pattern> {
                                         let val = pattern_as_expr(&inner, loc);
                                         out.push(ObjectPatProp { key: pp.key, value: Some(val), default: Some(*value) })
                                     }
-                                    AssignTarget::Member { .. } => return Err(JsError::syntax("invalid destructuring target", loc)),
+                                    // `{ k: o.p = d }` — member target default
+                                    AssignTarget::Member { obj, prop, computed, optional, loc } => out.push(ObjectPatProp { key: pp.key, value: Some(Expr::Member { obj, prop, computed, optional, loc }), default: Some(*value) }),
                                 }
                             }
                             other => out.push(ObjectPatProp { key: pp.key, value: Some(other), default: None }),
@@ -2969,7 +2976,8 @@ fn pattern_item(e: Expr) -> JsResult<PatternItem> {
         Expr::Assign { target, op, value, .. } if op == AssignOp::Set => match *target {
             AssignTarget::Ident(a, _) => Ok(PatternItem::Default { target: Pattern::Ident(a), default: *value }),
             AssignTarget::Pattern(p, _) => Ok(PatternItem::Default { target: p, default: *value }),
-            AssignTarget::Member { loc, .. } => Err(JsError::syntax("invalid destructuring target", loc)),
+            // `[o.p = d] = x` — member element target with a default
+            AssignTarget::Member { obj, prop, computed, optional, loc } => Ok(PatternItem::Default { target: Pattern::Target(Expr::Member { obj, prop, computed, optional, loc }), default: *value }),
         },
         other => Ok(PatternItem::Pat(to_pattern(other)?)),
     }
@@ -3089,6 +3097,8 @@ fn check_param_dupes(params: &[FormalParam], is_arrow: bool, is_gen: bool, stric
 
 fn pat_names(p: &Pattern, seen: &mut Vec<String>) {
     match p {
+        // member targets bind nothing
+        Pattern::Target(_) => {}
         Pattern::Ident(a) => seen.push(a.as_str().to_string()),
         Pattern::Array { items, rest } => {
             for it in items {

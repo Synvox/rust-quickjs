@@ -89,6 +89,9 @@ pub fn var_scope(env: &Rc<Environment>) -> Rc<Environment> {
 /// Bind `value` through `pat`.
 pub fn bind_pattern(cx: &mut Context, ec: &mut ExecCtx, pat: &Pattern, value: JSValue, env: &Rc<Environment>, mode: BindMode) -> JsResult<()> {
     match pat {
+        // a MemberExpression target: a property write (assign mode only —
+        // declaring `[o.p]` is not a pattern at all)
+        Pattern::Target(e) => bind_expr_pat(cx, ec, e, value, env, mode),
         Pattern::Ident(a) => set_leaf(cx, ec, a, value, env, mode),
         Pattern::Array { items, rest } => {
             if let Some(elems) = dense_elems(cx, &value) {
@@ -261,6 +264,15 @@ pub(crate) fn bind_global_var(cx: &mut Context, a: &Atom, v: JSValue) {
 pub fn bind_expr_pat(cx: &mut Context, ec: &mut ExecCtx, e: &Expr, value: JSValue, env: &Rc<Environment>, mode: BindMode) -> JsResult<()> {
     match e {
         Expr::Ident(a, _) => set_leaf(cx, ec, a, value, env, mode),
+        // bare MemberExpression target (`{ k: o.p } = x`): property write
+        Expr::Member { obj, prop, .. } => {
+            if !mode.is_assign() {
+                return Err(JsError::syntax("invalid destructuring target", crate::ast::Loc::UNKNOWN));
+            }
+            let base = ev(cx, ec, obj)?;
+            let key = member_key(cx, ec, prop)?;
+            cx.set(base, key, value, ec.in_strict)
+        }
         Expr::Assign { target, op, value: d, .. } => {
             if *op != AssignOp::Set {
                 return Err(JsError::syntax("Invalid destructuring default", crate::ast::Loc::UNKNOWN));

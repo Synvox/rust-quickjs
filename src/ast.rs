@@ -200,6 +200,10 @@ pub enum Pattern {
     Array { items: Vec<PatternItem>, rest: Option<Box<Pattern>> },
     /// {a, b: c = 2, ...r}
     Object { props: Vec<ObjectPatProp>, rest: Option<Box<Pattern>> },
+    /// a MemberExpression target carried inside a destructuring pattern:
+    /// `[o.p] = x`, `{ k: o.p } = x`, `{...o.p} = x` (spec 6.2.3.3
+    /// DestructuringAssignmentTarget — a property write, never a binding)
+    Target(Expr),
 }
 
 #[derive(Clone, Debug)]

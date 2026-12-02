@@ -735,6 +735,8 @@ pub fn bind_names(t: &AssignTarget) -> Vec<Atom> {
 fn pattern_names(p: &crate::ast::Pattern) -> Vec<Atom> {
     use crate::ast::Pattern;
     match p {
+        // `[...o.p] = x` binds the base expression's names, nothing new
+        Pattern::Target(e) => expr_names(e),
         Pattern::Ident(a) => vec![a.clone()],
         Pattern::Array { items, rest } => {
             let mut v = Vec::new();
