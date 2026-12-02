@@ -1710,10 +1710,14 @@ fn compile_regexp(cx: &mut Context, pattern: &str, flags: &str, loc: crate::ast:
     let re = crate::regexp::compile(pattern, crate::regexp::LreFlags::parse(flags))
         .map_err(|e| JsError::syntax(format!("Invalid regular expression: {}", e), loc))?;
     let proto = cx.realm().regexp_proto;
+    // own `lastIndex` (spec 22.2.3.1: writable, hidden, non-configurable —
+    // quickjs-ng/node parity)
+    let mut props = crate::object::PropMap::new();
+    props.set(crate::object::PropKey::Atom(cx.intern("lastIndex")), crate::object::Prop::data(JSValue::number(0.0), crate::object::PropFlags { writable: true, enumerable: false, configurable: false }));
     Ok(JSValue::Object(cx.heap.alloc(ObjectData::RegExp {
         shape: Shape::new(ObjKind::RegExp, Atom::from("RegExp")),
         proto: Some(proto),
-        props: crate::object::PropMap::new(),
+        props,
         source: Rc::from(pattern),
         flags: Rc::from(flags),
         re: Some(Rc::new(re)),

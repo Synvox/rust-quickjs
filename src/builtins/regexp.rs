@@ -164,7 +164,7 @@ fn regexp_ctor(cx: &mut Context, this: JSObject, args: &[JSValue], _new_target: 
         };
     }
     let lk = cx.intern("lastIndex");
-    cx.define_value(this, PropKey::Atom(lk), JSValue::number(0.0), PropFlags::HIDDEN);
+    cx.define_value(this, PropKey::Atom(lk), JSValue::number(0.0), PropFlags { writable: true, enumerable: false, configurable: false });
     Ok(JSValue::Object(this))
 }
 
