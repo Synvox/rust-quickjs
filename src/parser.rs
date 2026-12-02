@@ -2082,6 +2082,7 @@ impl<'a> Parser<'a> {
         self.home.push(true);
         let params = self.formals()?;
         let body = self.block_body()?;
+        self.home.pop();
         self.in_gen = saved_in_gen;
         let body_strict = prologue_strict(&body);
         let strict = self.strict || body_strict;
