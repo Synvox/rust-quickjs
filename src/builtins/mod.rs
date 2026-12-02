@@ -206,6 +206,8 @@ pub fn def_getter_hidden(cx: &mut Context, obj: JSObject, name: &str, get: crate
 pub fn attach_ctor(cx: &mut Context, realm: &mut Realm, name: &'static str, ctor: JSValue) {
     if let JSValue::Object(o) = ctor {
         realm.ctors.insert(name, o);
+        // genuine constructor: `new X()` and Reflect.construct(x,[],x) must work
+        cx.mark_ctor(o);
     }
     let k = PropKey::Atom(cx.intern(name));
     cx.define_value(realm.global, k, ctor, PropFlags::HIDDEN);

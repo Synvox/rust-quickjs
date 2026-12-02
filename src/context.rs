@@ -1023,7 +1023,10 @@ impl Context {
             // spec 6.2.3.2 PutValue: a primitive base is ToObject()'d and
             // [[Set]] runs against the fresh wrapper (the prototype chain is
             // consulted — a Proxy on Number.prototype MUST observe the set);
-            // an ordinary expando lands on the throwaway wrapper and vanishes
+            // an ordinary expando lands on the throwaway wrapper and vanishes.
+            // strict mode: writes to a primitive base are a TypeError
+            // (auto-boxing-strict)
+            _ if strict => Err(JsError::type_err(format!("Cannot assign to read only property '{}' of {}", key_hint(self, &key), self.typeof_value(v)))),
             _ => {
                 let o = self.to_object(v)?;
                 self.set_obj(o, key, value, strict)
@@ -1830,16 +1833,27 @@ impl Context {
     }
 
     #[inline]
-    pub(crate) fn cx_marker(&self, o: JSObject) -> bool {
-        self.heap.own_prop(o, &PropKey::from_atom(self.realm_no_ctor_atom())).is_some()
+    /// Genuine builtin constructors are tagged at registration (`attach_ctor`);
+    /// everything else installed as a plain native is a non-constructible
+    /// method (spec 10.3: ordinary function objects have no [[Construct]]).
+    pub(crate) fn ctor_marker(&self, o: JSObject) -> bool {
+        self.heap.own_prop(o, &PropKey::from_atom(Atom::from("$ctor"))).is_some()
     }
 
-    pub(super) fn realm_no_ctor_atom(&self) -> Atom {
-        Atom::from("$no-ctor")
+    pub fn mark_ctor(&mut self, o: JSObject) {
+        let k = PropKey::from_atom(Atom::from("$ctor"));
+        self.define_value(o, k, JSValue::Bool(true), PropFlags::HIDDEN);
     }
 
-    pub fn mark_no_ctor(&mut self, o: JSObject) {
-        let k = PropKey::from_atom(Atom::from("$no-ctor"));
+    /// `Symbol` has a [[Construct]] slot (so `isConstructor(Symbol)` is
+    /// true and Reflect.construct accepts it as newTarget) that only throws
+    /// when actually invoked (`new Symbol()` ⇒ TypeError, spec 20.4.1).
+    pub(crate) fn ctor_throws(&self, o: JSObject) -> bool {
+        self.heap.own_prop(o, &PropKey::from_atom(Atom::from("$ctor-throws"))).is_some()
+    }
+
+    pub fn mark_ctor_throws(&mut self, o: JSObject) {
+        let k = PropKey::from_atom(Atom::from("$ctor-throws"));
         self.define_value(o, k, JSValue::Bool(true), PropFlags::HIDDEN);
     }
 
@@ -1851,12 +1865,18 @@ impl Context {
         match self.heap.get(o) {
             Some(ObjectData::Function { func: fd, .. }) => match &fd.flavor {
                 FnFlavor::Js(b) => !b.is_arrow && !b.is_async && !b.is_generator,
+                // only genuine constructors construct: spec 10.3 gives ordinary
+                // (native) function objects no [[Construct]], so every builtin
+                // *method* (`Array.prototype.map`, `JSON.parse`, …) is
+                // `isConstructor() === false`; real builtins are `NativeCtor`s
                 FnFlavor::NativeCtor { .. } => true,
-                // native builtins behave like ordinary functions: constructible
-                // unless explicitly tagged non-ctor (`Symbol`) in construct()
-                FnFlavor::Native { .. } => true,
-                FnFlavor::Bound { .. } => false,
+                FnFlavor::Native { .. } => self.ctor_marker(o) || self.ctor_throws(o),
+                // a bound function is constructible iff its target is
+                FnFlavor::Bound { target, .. } => self.is_ctor(*target),
             },
+            // a Proxy is constructible iff its target is callable (spec
+            // 10.5.11: [[Construct]] exists exactly when the target has it)
+            Some(ObjectData::Proxy { target, .. }) => self.is_callable(*target),
             _ => false,
         }
     }
@@ -1950,15 +1970,26 @@ impl Context {
             JSValue::Object(o) if self.is_callable(o) => o,
             _ => return Err(JsError::type_err("not a constructor")),
         };
+        let has_nt = new_target.is_some();
         let nt = new_target.unwrap_or_else(|| func.clone());
         if self.call_depth >= self.stack_limit {
             return Err(JsError::StackOverflow);
         }
-        // non-constructible natives carry a hidden `no-ctor` marker (Symbol)
-        if matches!(self.heap.get(o), Some(ObjectData::Function { func, .. }) if matches!(func.flavor, FnFlavor::Native { .. })) {
-            if self.cx_marker(o) {
-                return Err(JsError::type_err("function is not a constructor"));
+        // spec 10.2.2 / Reflect.construct: `new_target` must itself be an
+        // object with a [[Construct]] internal method
+        if has_nt {
+            let ctor_ok = match &nt {
+                JSValue::Object(t) => self.is_ctor(*t),
+                _ => false,
+            };
+            if !ctor_ok {
+                return Err(JsError::type_err("new.target is not a constructor"));
             }
+        }
+        // the *function* must be constructible too: arrow JS functions and
+        // plain native methods have no [[Construct]]
+        if !self.is_ctor(o) {
+            return Err(JsError::type_err("function is not a constructor"));
         }
         let is_native_ctor = matches!(self.heap.get(o), Some(ObjectData::Function { func, .. }) if matches!(func.flavor, FnFlavor::NativeCtor { .. }));
         if is_native_ctor {
@@ -1985,6 +2016,10 @@ impl Context {
                 Err(e) => Err(e),
             }
         } else {
+            // native namespace callable with a throwing [[Construct]] (`Symbol`)
+            if self.ctor_throws(o) {
+                return Err(JsError::type_err("Symbol is not a constructor"));
+            }
             let proto = match self.get(nt.clone(), JSValue::from("prototype"))? {
                 JSValue::Object(p) => p,
                 _ => self.realm.object_proto,

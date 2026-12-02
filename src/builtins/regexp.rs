@@ -57,6 +57,15 @@ pub fn install(cx: &mut Context, realm: &mut Realm) {
         }
     }
 
+    // @@species getter → the receiver constructor (spec 22.2.5): plain
+    // `RegExp[Symbol.species]` is RegExp; a subclass inherits the getter and
+    // its receiver IS the subclass
+    if let Some(co) = ctor.as_object() {
+        let sp = cx.new_native_fn("get [Symbol.species]", 0, |_cx, this, _a, _f| Ok(this), JSValue::Undefined);
+        let spk = PropKey::symbol(realm.wks.species.as_symbol().unwrap());
+        cx.define_accessor(co, spk, sp, JSValue::Undefined, PropFlags { writable: false, enumerable: false, configurable: true });
+    }
+
     crate::builtins::attach_ctor(cx, realm, "RegExp", ctor);
 }
 

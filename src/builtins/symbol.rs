@@ -10,8 +10,9 @@ pub fn install(cx: &mut Context, realm: &mut Realm) {
     // the namespace — well-knowns and Symbol.for live on it.
     let symbol_call = cx.new_native_fn("Symbol", 0, symbol_call_native, JSValue::Undefined);
     let ns = symbol_call.as_object().unwrap();
-    // symbols are NOT constructible: `new Symbol()` must TypeError
-    cx.mark_no_ctor(ns);
+    // `Symbol` has a [[Construct]] slot that only throws when invoked
+    // (`new Symbol()` ⇒ TypeError, spec 20.4.1; `isConstructor(Symbol)` true)
+    cx.mark_ctor_throws(ns);
     let wks = &realm.wks;
     for (name, v) in [
         ("iterator", &wks.iterator),
@@ -62,14 +63,40 @@ pub fn install(cx: &mut Context, realm: &mut Realm) {
     // description getter
     let desc_get = cx.new_native_fn("description", 0, description_get_native, JSValue::Undefined);
     let k = PropKey::Atom(cx.intern("description"));
-    cx.define_accessor(proto, k, desc_get, JSValue::Undefined, PropFlags::ACCESSOR);
+    cx.define_accessor(proto, k, desc_get, JSValue::Undefined, PropFlags { writable: false, enumerable: false, configurable: true });
+    // constructor back-pointer (spec 20.4.3)
+    let ck = PropKey::Atom(cx.intern("constructor"));
+    cx.define_value(proto, ck, symbol_call.clone(), PropFlags::HIDDEN_CONSTRUCTOR_FOR_PROTO);
+    // @@toStringTag = "Symbol" (spec 20.4.3.10): non-writable, hidden, configurable
+    if let Some(ts) = realm.wks.to_string_tag.as_symbol() {
+        cx.define_value(proto, PropKey::Symbol(ts), JSValue::from("Symbol"), PropFlags { writable: false, enumerable: false, configurable: true });
+    }
     crate::builtins::def_method(cx, proto, "toString", 0, symbol_to_string_native);
     crate::builtins::def_method(cx, proto, "valueOf", 0, symbol_valueof_native);
-    // Symbol.prototype@@toPrimitive returns the symbol itself
-    let tp = cx.new_native_fn("[Symbol.toPrimitive]", 0, symbol_to_primitive_native, JSValue::Undefined);
+    // Symbol.prototype@@toPrimitive is a DATA property (spec 20.4.3.7):
+    // non-writable, non-enumerable, configurable, length 1 (takes a hint)
+    let tp = cx.new_native_fn("[Symbol.toPrimitive]", 1, symbol_to_primitive_native, JSValue::Undefined);
     let wtp = realm.wks.to_primitive.clone();
     let tp_key = symbol_propkey(cx, &wtp);
-    cx.define_accessor(proto, tp_key, tp, JSValue::Undefined, PropFlags::ACCESSOR);
+    cx.define_value(proto, tp_key, tp, PropFlags { writable: false, enumerable: false, configurable: true });
+}
+
+/// Extract the Symbol identity from `v`: bare symbols pass through; Symbol
+/// wrapper objects (`Object(sym)`) unwrap to their held primitive; anything
+/// else is not a Symbol (spec 6.1.5 SymbolValue).
+pub(crate) fn symbol_unwrap(cx: &Context, v: &JSValue) -> Option<JSValue> {
+    match v {
+        JSValue::Symbol(_) => Some(v.clone()),
+        JSValue::Object(o) => match cx.heap.get(*o) {
+            Some(ObjectData::Wrapper { prim, .. }) => match prim {
+                JSValue::Symbol(_) => Some(prim.clone()),
+                _ => None,
+            },
+            Some(ObjectData::SymbolObj { .. }) => Some(v.clone()),
+            _ => None,
+        },
+        _ => None,
+    }
 }
 
 fn symbol_propkey(cx: &mut Context, sym: &JSValue) -> PropKey {
@@ -94,7 +121,12 @@ fn symbol_for_native(cx: &mut Context, _this: JSValue, args: &[JSValue], _f: JSO
 }
 
 fn symbol_keyfor_native(cx: &mut Context, _this: JSValue, args: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
-    let s = args.first().cloned().unwrap_or(JSValue::Undefined);
+    // spec 20.4.2.2: the argument must be a SymbolValue — wrapper objects do
+    // NOT unwrap here (`Symbol.keyFor(Object(sym))` ⇒ TypeError)
+    let s = match args.first() {
+        Some(v @ JSValue::Symbol(_)) => v.clone(),
+        _ => return Err(crate::error::JsError::type_err("not a Symbol")),
+    };
     match cx.symbol_key_for(s) {
         Some(k) => Ok(JSValue::from(k)),
         None => Ok(JSValue::Undefined),
@@ -102,22 +134,19 @@ fn symbol_keyfor_native(cx: &mut Context, _this: JSValue, args: &[JSValue], _f: 
 }
 
 fn description_get_native(cx: &mut Context, this: JSValue, _args: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
-    match cx.symbol_desc(this) {
+    let sym = symbol_unwrap(cx, &this)
+        .ok_or_else(|| crate::error::JsError::type_err("not a Symbol"))?;
+    match cx.symbol_desc(sym) {
         Some(d) => Ok(JSValue::from(d)),
         None => Ok(JSValue::Undefined),
     }
 }
 
 fn symbol_to_string_native(cx: &mut Context, this: JSValue, _args: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
-    // Symbol(obj) accepts primitives only; wrapper symbols are objects here.
-    let desc = match &this {
-        JSValue::Symbol(o) => cx.symbol_desc(JSValue::Symbol(*o)).map(|s| s.to_string()),
-        JSValue::Object(o) => match cx.heap.get(*o) {
-            Some(ObjectData::SymbolObj { desc: Some(d), .. }) => Some(d.to_string()),
-            _ => None,
-        },
-        _ => None,
-    };
+    // spec 20.4.4.1: this must be a SymbolValue (wrapper unwrapped)
+    let sym = symbol_unwrap(cx, &this)
+        .ok_or_else(|| crate::error::JsError::type_err("not a Symbol"))?;
+    let desc = cx.symbol_desc(sym).map(|s| s.to_string());
     let s = match desc {
         Some(d) => format!("Symbol({d})"),
         None => "Symbol()".to_string(),
@@ -126,19 +155,11 @@ fn symbol_to_string_native(cx: &mut Context, this: JSValue, _args: &[JSValue], _
 }
 
 fn symbol_valueof_native(cx: &mut Context, this: JSValue, _args: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
-    match &this {
-        JSValue::Symbol(_) => Ok(this.clone()),
-        JSValue::Object(o) => match cx.heap.get(*o) {
-            Some(ObjectData::SymbolObj { .. }) => {
-                // un-wrap: return the same symbol identity
-                Ok(this.clone())
-            }
-            _ => Err(crate::error::JsError::type_err("not a Symbol")),
-        },
-        _ => Err(crate::error::JsError::type_err("not a Symbol")),
-    }
+    // spec 20.4.4.2: unwrap the wrapper, identity preserved
+    symbol_unwrap(cx, &this).ok_or_else(|| crate::error::JsError::type_err("not a Symbol"))
 }
 
 fn symbol_to_primitive_native(cx: &mut Context, this: JSValue, _args: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
-    Ok(this)
+    // spec 20.4.3.7: returns the SymbolValue itself
+    symbol_unwrap(cx, &this).ok_or_else(|| crate::error::JsError::type_err("not a Symbol"))
 }
