@@ -43,7 +43,7 @@ Validated continuously against the upstream `quickjs/tests/*.js` corpus
   quantifiers raise `SyntaxError` rather than mis-matching). `\p{…}` covers
   general categories via generated unicode tables.
 - **Proxy trap edge cases**: all traps dispatch with their invariant suites
-  (incl. `apply`/`construct` delegation and revocable proxies); 26 of 311
+  (incl. `apply`/`construct` delegation and revocable proxies); 25 of 311
   test262 cases still fail on trap-call *ordering* and receiver-binding
   edges (e.g. `set` with a foreign receiver, define/delete on proxy-target
   chains) — honest failures under active triage, not missing traps.
