@@ -136,6 +136,9 @@ struct Parser<'a> {
     /// current class body has `extends`; read by `class_element` to decide
     /// whether a constructor body may contain `super()`
     cur_derived: bool,
+    /// currently inside a generator function/method body: `yield` is then an
+    /// operator, not an identifier
+    in_gen: bool,
 }
 
 struct PrivFrame {
@@ -148,7 +151,7 @@ impl<'a> Parser<'a> {
         if t.is_empty() {
             t.push(Token { kind: TokenKind::EOF, loc: Loc::UNKNOWN, lf: false, escaped: false, start: 0, end: 0 });
         }
-        Parser { cx, t, p: 0, strict: false, depth: Rc::new(std::cell::Cell::new(0)), no_in: false, has_with: false, priv_scopes: Vec::new(), home: Vec::new(), ctor: Vec::new(), cur_derived: false }
+        Parser { cx, t, p: 0, strict: false, depth: Rc::new(std::cell::Cell::new(0)), no_in: false, has_with: false, priv_scopes: Vec::new(), home: Vec::new(), ctor: Vec::new(), cur_derived: false, in_gen: false }
     }
 
     // ——— token primitives ———
@@ -1043,6 +1046,14 @@ impl<'a> Parser<'a> {
             // node-verified: `(fn) = function(){}` leaves fn.name === "")
             let lhs_paren = lhs_start_paren;
             let loc = self.bump().loc;
+            // ParenthesizedExpression is not an AssignmentTarget (spec 13.15.1):
+            // `({}) = x`, `([a]) = y` are SyntaxErrors — destructuring must
+            // wrap the WHOLE assignment (`({a} = obj)`), never just the
+            // pattern. A nested assign already consumed its own `=`, so the
+            // valid wrapped form lands here as Expr::Assign and passes.
+            if lhs_start_paren && matches!(lhs, Expr::Object { .. } | Expr::Array { .. }) {
+                return Err(self.syn_at("invalid destructuring target position: wrap the whole assignment, not the pattern", loc));
+            }
             let target = to_assign_target(lhs)?;
             // strict: eval/arguments may not be assigned (spec 13.15.1)
             self.check_restricted_assign(&target, loc)?;
@@ -1146,6 +1157,8 @@ impl<'a> Parser<'a> {
         let saved_no_in = std::mem::replace(&mut self.no_in, false);
         let saved_depth = self.depth.replace(1);
         let saved_strict = self.strict;
+        // an arrow is never a generator: `yield` closes to an identifier/error
+        let saved_in_gen = std::mem::replace(&mut self.in_gen, false);
         let (body, is_expr_body) = if self.at(TokenKind::LBrace) {
             (self.block_body()?, false)
         } else {
@@ -1159,8 +1172,10 @@ impl<'a> Parser<'a> {
         self.strict = saved_strict;
         self.no_in = saved_no_in;
         self.depth.set(saved_depth);
+        self.in_gen = saved_in_gen;
         check_strict_body_params(&params, body_strict, loc)?;
         check_param_dupes(&params, true, false, strict, loc)?;
+        check_lex_param_collision(&params, &body, loc)?;
         let scope = scope_of(&params, &body.stmts, strict, false);
         Ok(Expr::Arrow(
             Rc::new(FunctionDef {
@@ -1196,14 +1211,26 @@ impl<'a> Parser<'a> {
     }
 
     fn nullish(&mut self) -> JsResult<Expr> {
+        // spec 13.15: `??` may not have an un-parenthesized `||` / `&&`
+        // operand — `a || b ?? c`, `a ?? b || c` are SyntaxErrors, while
+        // `a ?? (b || c)` and `(a || b) ?? c` stay legal
+        let lp = self.at(TokenKind::LParen);
         let mut lhs = self.or()?;
+        let mut lhs_mixed = !lp && is_or_and_chain(&lhs);
         while self.at(TokenKind::Coalesce) {
+            if lhs_mixed {
+                return Err(self.syn_at("'??' cannot be mixed with '||' or '&&' without parentheses", self.loc()));
+            }
             self.p += 1;
+            let rp = self.at(TokenKind::LParen);
             let rhs = self.or()?;
+            if !rp && is_or_and_chain(&rhs) {
+                return Err(self.syn_at("'??' cannot be mixed with '||' or '&&' without parentheses", self.loc()));
+            }
             let lloc = first_loc(&lhs);
 
-            let lloc = first_loc(&lhs);
             lhs = Expr::Logical { op: LogicalOp::Coalesce, lhs: Box::new(lhs), rhs: Box::new(rhs), loc: lloc };
+            lhs_mixed = false;
         }
         Ok(lhs)
     }
@@ -1373,8 +1400,20 @@ impl<'a> Parser<'a> {
 
     /// `**` is right-associative and its left operand is unary-or-tighter.
     fn exponent(&mut self) -> JsResult<Expr> {
+        // spec ExponentiationExpression :: UpdateExpression [** ...]: the
+        // BASE may not START with a prefix unary operator (`-a ** 2`,
+        // `void 1 ** 2`) — ambiguity guard, spec 13.5.1.2, node-pinned.
+        // Token-level check (parens are transparent in this AST, so the
+        // valid wrapped form `(-a) ** 2` starts with `(` and passes).
+        let starts_unary = matches!(
+            self.cur().kind,
+            TokenKind::Not | TokenKind::Tilde | TokenKind::Bin(BinOpTok::Add | BinOpTok::Sub | BinOpTok::Pow)
+        ) || matches!(self.cur().kind, TokenKind::Keyword(kw) if matches!(kw, Keyword::TypeOf | Keyword::Void | Keyword::Delete));
         let lhs = self.unary()?;
         if self.at(TokenKind::Bin(BinOpTok::Pow)) {
+            if starts_unary {
+                return Err(self.syn_at("unary expression cannot be the base of '**' — parenthesize it", self.loc()));
+            }
             self.p += 1;
             let rhs = self.exponent()?;
             let lloc = first_loc(&lhs);
@@ -1439,11 +1478,7 @@ impl<'a> Parser<'a> {
             TokenKind::Inc | TokenKind::Dec => {
                 self.p += 1;
                 let arg = self.unary()?;
-                // a dynamic import is not an AssignmentExpression target
-                // (spec UpdateExpression, node-verified: `import('x')++`)
-                if matches!(arg, Expr::ImportCall(..)) {
-                    return Err(self.syn_at("invalid increment/decrement target", tk.loc));
-                }
+                self.check_update_target(&arg, tk.loc)?;
                 if let Expr::Ident(a, _) = &arg {
                     if self.ident_restricted(a) {
                         return Err(self.restricted_err(tk.loc));
@@ -1463,22 +1498,27 @@ impl<'a> Parser<'a> {
                 Ok(Expr::Await(Box::new(self.unary()?), tk.loc))
             }
             TokenKind::Keyword(Keyword::Yield) => {
-                // `yield` is a reserved word in strict code (this engine has
-                // no generator parse mode, so it never becomes a
-                // YieldExpression): `#field in yield;` and `x = yield;` inside
-                // a class body are early SyntaxErrors (node-pinned). Sloppy
-                // code keeps `yield` as an identifier.
-                if self.strict {
-                    return Err(self.syn_at("invalid identifier 'yield' in strict mode", tk.loc));
-                }
-                let n = self.ahead(1);
-                if n.lf || matches!(n.kind, TokenKind::Semi | TokenKind::Comma | TokenKind::Colon | TokenKind::RParen | TokenKind::RBracket | TokenKind::RBrace | TokenKind::Arrow | TokenKind::EOF) {
+                // `yield` is a reserved word outside generators (strict code,
+                // and any non-generator body — `yield x = 1;` juxtaposes to a
+                // SyntaxError exactly as in V8). Inside a generator it is the
+                // YieldExpression operator.
+                if !self.in_gen {
                     self.p += 1;
+                    if self.strict {
+                        return Err(self.syn_at("invalid identifier 'yield' in strict mode", tk.loc));
+                    }
                     let a = self.intern("yield");
                     return Ok(Expr::Ident(a, tk.loc));
                 }
+                // lookahead is relative to the (still unconsumed) `yield`
+                let n_kind = self.ahead(1).kind.clone();
+                let n_lf = self.ahead(1).lf;
                 self.p += 1;
-                let delegate = self.eat(TokenKind::Ellipsis);
+                if n_lf || matches!(n_kind, TokenKind::Semi | TokenKind::Comma | TokenKind::Colon | TokenKind::RParen | TokenKind::RBracket | TokenKind::RBrace | TokenKind::Arrow | TokenKind::EOF) {
+                    let a = self.intern("yield");
+                    return Ok(Expr::Ident(a, tk.loc));
+                }
+                let delegate = self.eat(TokenKind::Bin(BinOpTok::Mul));
                 let arg = if self.at(TokenKind::Semi) || self.at_eof() || matches!(self.cur().kind, TokenKind::RParen | TokenKind::RBracket | TokenKind::RBrace | TokenKind::Comma | TokenKind::Colon) {
                     None
                 } else {
@@ -1498,9 +1538,7 @@ impl<'a> Parser<'a> {
             let loc = tk.loc;
             let inc = tk.kind == TokenKind::Inc;
             self.p += 1;
-            if matches!(lhs, Expr::ImportCall(..)) {
-                return Err(self.syn_at("invalid increment/decrement target", loc));
-            }
+            self.check_update_target(&lhs, loc)?;
             if let Expr::Ident(a, _) = &lhs {
                 if self.ident_restricted(a) {
                     return Err(self.restricted_err(loc));
@@ -1511,6 +1549,18 @@ impl<'a> Parser<'a> {
         Ok(lhs)
     }
 
+    /// UpdateExpression targets (spec 13.3.1/13.4.1): only an
+    /// IdentifierReference or a MemberExpression (non-optional) may be
+    /// incremented — `++this`, `++new.target`, `f()++`, `(--x)++`,
+    /// `++a?.b` are early SyntaxErrors (node-pinned, parens don't help).
+    fn check_update_target(&self, e: &Expr, loc: Loc) -> JsResult<()> {
+        match e {
+            Expr::Ident(..) => Ok(()),
+            Expr::Member { optional, .. } if !optional => Ok(()),
+            _ => Err(self.syn_at("invalid increment/decrement target", loc)),
+        }
+    }
+
     fn call_member(&mut self) -> JsResult<Expr> {
         let _d = self.enter()?;
         let mut e = if self.at_kw(Keyword::New) {
@@ -1518,6 +1568,7 @@ impl<'a> Parser<'a> {
         } else {
             self.primary()?
         };
+        let mut chained = false;
         loop {
             let _d = self.enter()?;
             let tk = self.cur().clone();
@@ -1575,6 +1626,7 @@ impl<'a> Parser<'a> {
                         return Err(self.syn_at("optional chaining is not allowed after 'super'", tk.loc));
                     }
                     self.p += 1;
+                    chained = true;
                     match self.cur().kind {
                         TokenKind::LParen => {
                             let args = self.call_args()?;
@@ -1595,6 +1647,11 @@ impl<'a> Parser<'a> {
                     }
                 }
                 TokenKind::Template { head: true, .. } => {
+                    // spec OptionalChain: a tagged template may not be the
+                    // TAIL of an optional chain (`a?.fn\`x\``, `a?.[i]\`x\``)
+                    if chained {
+                        return Err(self.syn_at("tagged template is not allowed after optional chaining", tk.loc));
+                    }
                     let mut t = self.template()?;
                     if let Expr::Template { tag, .. } = &mut t {
                         *tag = Some(Box::new(e));
@@ -1991,7 +2048,10 @@ impl<'a> Parser<'a> {
         // (arrows are the only lexical scope that re-exposes it)
         self.home.push(false);
         self.ctor.push(false);
+        // generator body: `yield` becomes the YieldExpression operator
+        let saved_in_gen = std::mem::replace(&mut self.in_gen, is_gen);
         let body = self.block_body()?;
+        self.in_gen = saved_in_gen;
         self.home.pop();
         self.ctor.pop();
         let strict = self.strict;
@@ -2005,6 +2065,7 @@ impl<'a> Parser<'a> {
             }
         }
         check_param_dupes(&params, false, is_gen, strict, loc)?;
+        check_lex_param_collision(&params, &body, loc)?;
         let scope = scope_of(&params, &body.stmts, strict, false);
         Ok(FunctionDef { name, params, body, is_arrow: false, is_async, is_generator: is_gen, is_expr_body: false, is_strict: strict, scope, loc, span: (start_off, self.end_of_prev()) })
     }
@@ -2016,10 +2077,12 @@ impl<'a> Parser<'a> {
         // a method body provides a [[HomeObject]]: `super.x` is legal inside
         // it (spec 12.8.5); `super()` is gated separately by `ctor`, which
         // the class-element caller pushes around this call
+        // generator body: `yield` becomes the YieldExpression operator
+        let saved_in_gen = std::mem::replace(&mut self.in_gen, is_gen);
         self.home.push(true);
         let params = self.formals()?;
         let body = self.block_body()?;
-        self.home.pop();
+        self.in_gen = saved_in_gen;
         let body_strict = prologue_strict(&body);
         let strict = self.strict || body_strict;
         check_strict_body_params(&params, body_strict, loc)?;
@@ -2027,6 +2090,7 @@ impl<'a> Parser<'a> {
         // concise method rejects duplicate parameter names in ANY mode, even
         // sloppy `({ m(a, a) {} })` — unlike a plain sloppy `function`
         check_param_dupes(&params, false, is_gen, true, loc)?;
+        check_lex_param_collision(&params, &body, loc)?;
         let scope = scope_of(&params, &body.stmts, strict, false);
         Ok(FunctionDef { name: None, params, body, is_arrow: false, is_async, is_generator: is_gen, is_expr_body: false, is_strict: strict, scope, loc, span: (start_off, self.end_of_prev()) })
     }
@@ -2827,6 +2891,9 @@ fn to_assign_target(e: Expr) -> JsResult<AssignTarget> {
     let loc = first_loc(&e);
     match e {
         Expr::Ident(a, l) => Ok(AssignTarget::Ident(a, l)),
+        // spec 13.15: `a?.b = 1` is an early SyntaxError — an optional
+        // chain is not a MemberExpression AssignmentTarget
+        Expr::Member { optional: true, .. } => Err(JsError::syntax("optional chain is not a valid assignment target", loc)),
         Expr::Member { obj, prop, computed, optional, loc } => Ok(AssignTarget::Member { obj, prop, computed, optional, loc }),
         Expr::Array { .. } | Expr::Object { .. } => Ok(AssignTarget::Pattern(to_pattern(e)?, loc)),
         _ => Err(JsError::syntax("invalid assignment target", loc)),
@@ -2900,6 +2967,62 @@ fn pattern_item(e: Expr) -> JsResult<PatternItem> {
 
 fn prologue_strict(b: &Block) -> bool {
     matches!(b.stmts.first(), Some(Stmt::Expr { expr: Expr::Str(s, _), .. }) if s.as_ref() == "use strict")
+}
+
+/// Spec 10.2.1.2 / 15.1 static semantics: the LexicallyDeclaredNames of a
+/// FunctionBody may not contain any of the BoundNames of its Formals —
+/// `function f(p) { let p; }` / `({ m(p) { const p = 1; } })` /
+/// `(p => { class p {} })` are early SyntaxErrors. Only the body's TOP
+/// level counts (`{ let p; }` nested is a fresh scope; `for (let p;;)` and
+/// `var p` are fine) — node-pinned.
+fn check_lex_param_collision(params: &[FormalParam], body: &Block, loc: Loc) -> JsResult<()> {
+    let mut formal_names: Vec<String> = Vec::new();
+    for p in params {
+        match &p.pattern {
+            ParamPattern::Ident(a) => formal_names.push(a.as_str().to_string()),
+            ParamPattern::Destruct(pat) => pat_names(pat, &mut formal_names),
+        }
+    }
+    if formal_names.is_empty() {
+        return Ok(());
+    }
+    for st in &body.stmts {
+        let mut bound: Vec<String> = Vec::new();
+        match st {
+            Stmt::Var { decls, kind, .. } if matches!(kind, VarKind::Let | VarKind::Const | VarKind::Using | VarKind::AwaitUsing) => {
+                for d in decls {
+                    pat_names(&target_pattern_of(&d.target), &mut bound);
+                }
+            }
+            Stmt::ClassDef(c) => {
+                if let Some(n) = &c.name {
+                    bound.push(n.as_str().to_string());
+                }
+            }
+            _ => {}
+        }
+        for n in bound {
+            if formal_names.iter().any(|f| *f == n) {
+                return Err(JsError::syntax(&format!("'{}' has already been declared", n), loc));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Collect the bound names of an assignment target used as a pattern.
+fn target_pattern_of(t: &AssignTarget) -> Pattern {
+    match t {
+        AssignTarget::Ident(a, _) => Pattern::Ident(a.clone()),
+        AssignTarget::Pattern(p, _) => p.clone(),
+        AssignTarget::Member { .. } => Pattern::Array { items: Vec::new(), rest: None },
+    }
+}
+
+/// Does this expression form an un-parenthesized `||` / `&&` chain (the
+/// operand shape `??` may not sit next to, spec 13.15)?
+fn is_or_and_chain(e: &Expr) -> bool {
+    matches!(e, Expr::Logical { op: LogicalOp::Or | LogicalOp::And, .. })
 }
 
 /// Spec early error (ECMA-262 15.1 / 10.2.1.2): It is a Syntax Error if
@@ -3524,7 +3647,13 @@ mod tests {
     #[test]
     fn expression_positions() {
         assert!(matches!(last("new Foo().bar()"), Stmt::Expr { expr: Expr::Call { callee, .. }, .. } if matches!(*callee, Expr::Member { .. })));
-        assert!(matches!(last("-x ** 2"), Stmt::Expr { expr: Expr::Binary { op: BinaryOp::Pow, lhs, .. }, .. } if matches!(*lhs, Expr::Unary { op: UnaryOp::Neg, .. }))); // unary tighter than **
+        // spec ExponentiationExpression :: UpdateExpression: a prefix unary
+        // BASE is an early SyntaxError (ambiguity guard, node-pinned) —
+        // `(-x) ** 2` / `-(x ** 2)` parse, `-x ** 2` does not
+        assert!(matches!(last("(-x) ** 2"), Stmt::Expr { expr: Expr::Binary { op: BinaryOp::Pow, .. }, .. }));
+        assert!(matches!(last("2 ** -x"), Stmt::Expr { expr: Expr::Binary { op: BinaryOp::Pow, rhs, .. }, .. } if matches!(*rhs, Expr::Unary { op: UnaryOp::Neg, .. })));
+        bad("-x ** 2");
+        bad("void 1 ** 2");
         assert!(matches!(last("await p"), Stmt::Expr { expr: Expr::Await(..), .. }));
         assert!(matches!(last("let await = 1"), Stmt::Var { .. })); // sloppy: await ok as ident
         assert!(matches!(last("f`tpl`"), Stmt::Expr { expr: Expr::Template { tag: Some(_), .. }, .. }));
