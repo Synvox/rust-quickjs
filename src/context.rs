@@ -1858,7 +1858,12 @@ impl Context {
     }
 
     pub fn is_callable(&self, o: JSObject) -> bool {
-        matches!(self.heap.get(o), Some(ObjectData::Function { .. }))
+        match self.heap.get(o) {
+            Some(ObjectData::Function { .. }) => true,
+            // a Proxy is callable iff its target is (spec 10.5.8 [[Call]])
+            Some(ObjectData::Proxy { target, .. }) => self.is_callable(*target),
+            _ => false,
+        }
     }
 
     pub fn is_ctor(&self, o: JSObject) -> bool {
@@ -1874,9 +1879,9 @@ impl Context {
                 // a bound function is constructible iff its target is
                 FnFlavor::Bound { target, .. } => self.is_ctor(*target),
             },
-            // a Proxy is constructible iff its target is callable (spec
-            // 10.5.11: [[Construct]] exists exactly when the target has it)
-            Some(ObjectData::Proxy { target, .. }) => self.is_callable(*target),
+            // a Proxy is constructible iff its target is constructible
+            // (spec 10.5.9 [[Construct]]: IsConstructor(target))
+            Some(ObjectData::Proxy { target, .. }) => self.is_ctor(*target),
             _ => false,
         }
     }
@@ -1928,6 +1933,21 @@ impl Context {
                     D::Recurse(*target, bt.clone(), full)
                 }
             },
+            // Proxy [[Call]] (spec 10.5.8): the `apply` trap receives
+            // (target, thisArg, argsArray); absent trap delegates straight
+            // to the target. The proxy itself must be callable — its target
+            // must have [[Call]] (checked by the caller via is_callable).
+            Some(ObjectData::Proxy { target, handler, .. }) => {
+                let (t, h) = (*target, *handler);
+                let argv = self.new_array_of(args.to_vec());
+                match crate::builtins::proxy::get_trap(self, func, "apply")? {
+                    Some(f) => {
+                        let r = self.call(f, JSValue::Object(h), &[JSValue::Object(t), this, argv])?;
+                        return Ok(r);
+                    }
+                    None => return self.call(JSValue::Object(t), this, args),
+                }
+            }
             _ => return Err(JsError::type_err("not a function")),
         };
         match d {
@@ -2014,6 +2034,33 @@ impl Context {
                 Ok(v) if v.is_object() => Ok(v),
                 Ok(_) => Ok(inst),
                 Err(e) => Err(e),
+            }
+        } else if matches!(self.heap.get(o), Some(ObjectData::Proxy { .. })) {
+            // Proxy [[Construct]] (spec 10.5.9): the `construct` trap receives
+            // (target, argsArray, newTarget) and MUST return an object;
+            // absent trap → Reflect.construct(target, args, newTarget)
+            let (t, h) = match crate::builtins::proxy::parts(self, o) {
+                Some(p) => p,
+                None => return Err(JsError::type_err("not a constructor")),
+            };
+            let argv = self.new_array_of(args.to_vec());
+            match crate::builtins::proxy::get_trap(self, o, "construct")? {
+                Some(f) => {
+                    self.call_depth += 1;
+                    let r = self.call(f, JSValue::Object(h), &[JSValue::Object(t), argv, nt.clone()]);
+                    self.call_depth -= 1;
+                    let v = r?;
+                    if !v.is_object() {
+                        return Err(JsError::type_err("proxy: construct trap returned a non-object"));
+                    }
+                    Ok(v)
+                }
+                None => {
+                    self.call_depth += 1;
+                    let r = self.construct(JSValue::Object(t), args, Some(nt.clone()));
+                    self.call_depth -= 1;
+                    r
+                }
             }
         } else {
             // native namespace callable with a throwing [[Construct]] (`Symbol`)
