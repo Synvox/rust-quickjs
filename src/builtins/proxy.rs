@@ -458,7 +458,7 @@ fn ordinary_set_wod(cx: &mut Context, t: JSObject, k: &PropKey, value: JSValue, 
         Some(r) => r,
         None => return Ok(true),
     };
-    if ro != t && !crate::builtins::proxy::is_proxy(cx, ro) {
+            if ro != t && !crate::builtins::proxy::is_proxy(cx, ro) {
         return cx.set_with_receiver(receiver.clone(), key_value(k), value, receiver, true);
     }
     let rd = trapped_gopd(cx, ro, k)?;

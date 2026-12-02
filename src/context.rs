@@ -958,8 +958,23 @@ impl Context {
             crate::builtins::proxy::check_live(self, o)?;
             return crate::builtins::proxy::trapped_get(self, o, k, receiver);
         }
-        if let Some(ObjectData::Array { data, .. }) = self.heap.get(o) {
+        if let Some(ObjectData::Array { data, props, .. }) = self.heap.get(o) {
             if let PropKey::Index(i) = k {
+                // a redefined index (accessor / non-default flags) lives in
+                // `props` and shadows the dense slot (spec 10.4.1.4); a plain
+                // index reads the dense buffer
+                if let Some(p) = props.get(k) {
+                    return match p {
+                        Prop::Data { value, .. } => Ok(value.clone()),
+                        Prop::Accessor { get, .. } => {
+                            if get.is_undefined() {
+                                Ok(JSValue::Undefined)
+                            } else {
+                                self.call(get.clone(), receiver, &[])
+                            }
+                        }
+                    };
+                }
                 return Ok(data.elems.get(*i as usize).cloned().unwrap_or(JSValue::Undefined));
             }
             if let PropKey::Atom(a) = k {
@@ -1176,6 +1191,25 @@ impl Context {
             match k {
                 PropKey::Index(i) => {
                     let i = *i as usize;
+                    // a props-held index (redefined accessor / non-default
+                    // flags) owns the write through OrdinarySet semantics; the
+                    // dense buffer is not consulted
+                    if let Some(Prop::Accessor { set, .. }) = self.heap.own_prop(o, k).cloned() {
+                        if set.is_undefined() {
+                            return if strict { Err(JsError::type_err("Cannot set property with no setter")) } else { Ok(()) };
+                        }
+                        self.call(set, JSValue::Object(o), &[value])?;
+                        return Ok(());
+                    }
+                    if let Some(Prop::Data { flags, .. }) = self.heap.own_prop(o, k).cloned() {
+                        if !flags.writable {
+                            return if strict { Err(JsError::type_err("Cannot assign to read only property")) } else { Ok(()) };
+                        }
+                        // writable props-held index: overwrite, keeping its
+                        // flags (`define` routes plain back to dense)
+                        self.define_value(o, k.clone(), value, flags);
+                        return Ok(());
+                    }
                     let present = match self.heap.get(o) {
                         Some(ObjectData::Array { data, .. }) => i < data.elems.len() && !data.is_hole(i),
                         _ => false,
@@ -1326,8 +1360,71 @@ impl Context {
 
     /// DefineOwnProperty (unconditional set of a slot with flags).
     pub fn define(&mut self, o: JSObject, k: PropKey, p: Prop) {
+        // unified array index model (spec 10.4.1.4): a plain W/E/C data index
+        // lives in the dense buffer (props cleared); an index with any other
+        // flags or an accessor lives in `props` and punches its dense slot to
+        // a hole. One key lives in at most one space, so every reader agrees.
+        // `length` drives the dense size; non-default length flags (rare)
+        // ride in props and are merged by gopd.
         if let Some(od) = self.heap.get_mut(o) {
+            if let ObjectData::Array { data, props, .. } = od {
+                match (&k, &p) {
+                    (PropKey::Index(ii), Prop::Data { value, flags }) => {
+                        let i = *ii as usize;
+                        if flags.writable && flags.enumerable && flags.configurable {
+                            if i >= data.elems.len() {
+                                data.elems.resize(i, JSValue::Undefined);
+                                data.elems.push(value.clone());
+                            } else {
+                                data.elems[i] = value.clone();
+                            }
+                            data.clear_hole(i);
+                            if (i as u32) >= data.length {
+                                data.length = i as u32 + 1;
+                            }
+                            props.remove(&k);
+                            return;
+                        }
+                        if i < data.elems.len() {
+                            data.elems[i] = JSValue::Undefined;
+                            data.mark_hole(i);
+                        }
+                        if (i as u32) >= data.length {
+                            data.length = i as u32 + 1;
+                        }
+                    }
+                    (PropKey::Index(ii), Prop::Accessor { .. }) => {
+                        let i = *ii as usize;
+                        if i < data.elems.len() {
+                            data.elems[i] = JSValue::Undefined;
+                            data.mark_hole(i);
+                        }
+                        if (i as u32) >= data.length {
+                            data.length = i as u32 + 1;
+                        }
+                    }
+                    (PropKey::Atom(a), Prop::Data { value, flags }) if a.as_str() == "length" => {
+                        // length value is already numeric here (ToNumber ran
+                        // in the ODP/set builtin before defining)
+                        let n = value.as_number().map(|n| n as u32).unwrap_or(data.length);
+                        if (n as usize) < data.elems.len() {
+                            data.elems.truncate(n as usize);
+                            data.holes.retain(|h| *h < n);
+                        }
+                        data.length = n;
+                        // keep non-default length flags visible to gopd
+                        if !(flags.writable && !flags.enumerable && !flags.configurable) {
+                            own_set_any(od, k.clone(), Prop::data(JSValue::uint(n), *flags));
+                            return;
+                        }
+                        props.remove(&k);
+                        return;
+                    }
+                    _ => {}
+                }
+            }
             own_set_any(od, k, p);
+            return;
         }
     }
 
@@ -1917,7 +2014,32 @@ impl Context {
         let enu = if d_enu.is_undefined() { None } else { Some(Context::to_boolean(d_enu)) };
         let cnf = if d_cnf.is_undefined() { None } else { Some(Context::to_boolean(d_cnf)) };
         let wri = if d_wri.is_undefined() { None } else { Some(Context::to_boolean(d_wri)) };
-        let prev_flags = self.heap.own_prop(o, &k).map(|p| p.flags());
+        // prev flags come from props, else the array's dense exotic spaces
+        // (indices are W/E/C, `length` is W:true/E:false/C:false)
+        let prev_flags = match self.heap.own_prop(o, &k).map(|p| p.flags()) {
+            Some(f) => Some(f),
+            None => match (self.heap.get(o), &k) {
+                (Some(ObjectData::Array { data, .. }), PropKey::Index(i)) => {
+                    let i = *i as usize;
+                    if i < data.length as usize && !data.is_hole(i) {
+                        Some(PropFlags { writable: true, enumerable: true, configurable: true })
+                    } else {
+                        None
+                    }
+                }
+                (Some(ObjectData::Array { .. }), PropKey::Atom(a)) if a.as_str() == "length" => {
+                    Some(PropFlags { writable: true, enumerable: false, configurable: false })
+                }
+                (Some(ObjectData::TypedArray { view, .. }), PropKey::Index(i)) => {
+                    if (*i as usize) < view.length {
+                        Some(PropFlags { writable: true, enumerable: true, configurable: true })
+                    } else {
+                        None
+                    }
+                }
+                _ => None,
+            },
+        };
         let enu = enu.or(prev_flags.map(|f| f.enumerable)).unwrap_or(false);
         let cnf = cnf.or(prev_flags.map(|f| f.configurable)).unwrap_or(false);
         if has_get || has_set {
@@ -2880,17 +3002,34 @@ impl Context {
             }
             Some(ObjectData::Array { data, props, .. }) => {
                 // recorded (deleted) holes drop out; a normal Array(n) tail
-                // still enumerates, a degenerate virtual tail stops at the cap
+                // still enumerates, a degenerate virtual tail stops at the cap;
+                // a props-held index (redefined accessor / custom flags)
+                // shadows the dense slot and carries its own enumerability
                 for i in 0..data.enum_limit() {
-                    if data.recorded_hole(i) {
-                        continue;
+                    let id = std::rc::Rc::<str>::from(i.to_string().as_str());
+                    // props owns a redefined index (accessor / custom flags),
+                    // even one punched out of the dense buffer
+                    match props.get(&PropKey::Index(i as u32)) {
+                        Some(p) if p.flags().enumerable => enums.push(JSValue::from(id)),
+                        Some(_) => nonenums.push(JSValue::from(id)),
+                        None => {
+                            if data.recorded_hole(i) {
+                                continue;
+                            }
+                            enums.push(JSValue::from(id));
+                        }
                     }
-                    enums.push(JSValue::from(std::rc::Rc::<str>::from(i.to_string().as_str())));
                 }
                 for (k, p) in props.iter() {
                     let is_len = matches!(&k, PropKey::Atom(a) if a.as_str() == "length");
                     if is_len {
                         continue;
+                    }
+                    // dense-range indices were already partitioned above
+                    if let PropKey::Index(i) = k {
+                        if (i as usize) < data.enum_limit() {
+                            continue;
+                        }
                     }
                     let id = match k {
                         PropKey::Atom(a) => JSValue::Str(a.0.clone()),

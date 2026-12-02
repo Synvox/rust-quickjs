@@ -488,16 +488,26 @@ fn is_prototype_of(cx: &mut Context, this: JSValue, args: &[JSValue], _f: JSObje
 fn property_is_enumerable(cx: &mut Context, this: JSValue, args: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
     let o = receiver_obj(cx, this)?;
     let k = cx.to_property_key(arg(args, 0))?;
+    // a proxy's enumerability is owned by its [[GetOwnProperty]] trap (and
+    // its target's exotic spaces) — route through the trap-aware gopd
+    if crate::builtins::proxy::is_proxy(cx, o) {
+        let d = cx.get_own_descriptor(o, crate::builtins::proxy::key_value(&k))?;
+        return Ok(bool_v(!d.is_undefined() && Context::to_boolean(cx.get(d, JSValue::from("enumerable"))?)));
+    }
     if let Some(p) = cx.heap.own_prop(o, &k) {
         return Ok(bool_v(p.flags().enumerable));
     }
     // exotic index/length spaces
     match (cx.heap.get(o), &k) {
-        (Some(ObjectData::Array { data, .. }), PropKey::Index(i)) => {
+        (Some(ObjectData::Array { data, props, .. }), PropKey::Index(i)) => {
             let i = *i as usize;
+            // a props-held index (custom flags) decides; else dense W/E/C
+            if let Some(p) = props.get(&k) {
+                return Ok(bool_v(p.flags().enumerable));
+            }
             Ok(bool_v(i < data.length as usize && !data.is_hole(i)))
         }
-        (Some(ObjectData::Array { data, .. }), PropKey::Atom(a)) if a.as_str() == "length" => Ok(bool_v(false)),
+        (Some(ObjectData::Array { .. }), PropKey::Atom(a)) if a.as_str() == "length" => Ok(bool_v(false)),
         (Some(ObjectData::TypedArray { view, .. }), PropKey::Index(i)) => Ok(bool_v((*i as usize) < view.length)),
         (Some(ObjectData::TypedArray { .. }), PropKey::Atom(a)) if a.as_str() == "length" => Ok(bool_v(false)),
         (Some(ObjectData::Wrapper { prim: JSValue::Str(s), .. }), PropKey::Index(i)) => Ok(bool_v((*i as usize) < crate::context::utf16_len(s))),
