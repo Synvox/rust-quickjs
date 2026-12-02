@@ -83,7 +83,9 @@ fn call_target(cx: &Context, this: JSValue) -> JsResult<JSObject> {
 fn call(cx: &mut Context, this: JSValue, args: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
     let target = call_target(cx, this)?;
     let this_arg = arg(args, 0);
-    cx.call(JSValue::Object(target), this_arg, &args[1..])
+    // `f.call()` with no arguments at all: the empty rest slice
+    let rest: &[JSValue] = if args.is_empty() { &[] } else { &args[1..] };
+    cx.call(JSValue::Object(target), this_arg, rest)
 }
 
 fn apply(cx: &mut Context, this: JSValue, args: &[JSValue], _f: JSObject) -> JsResult<JSValue> {

@@ -254,12 +254,13 @@ pub(crate) fn trapped_set_proto(cx: &mut Context, o: JSObject, p: Option<JSObjec
             if !ok {
                 return Ok(false);
             }
-            // invariant 10: a truthy trap may not succeed on a
-            // non-extensible target
-            if !is_extensible_trapped(cx, t)? {
-                return Err(JsError::type_err("proxy: setPrototypeOf trap lied on non-extensible target"));
+            // invariants (spec 10.5.10 steps 9-11), in observable order:
+            // a truthy trap succeeds on an extensible target; a
+            // non-extensible target pins the answer to its own prototype
+            let ext = is_extensible_trapped(cx, t)?;
+            if ext {
+                return Ok(true);
             }
-            // invariant 11: the target's prototype must actually match
             let tp = trapped_get_proto(cx, t)?;
             let same = match (p, tp) {
                 (Some(a), Some(b)) => a.idx == b.idx && a.gen == b.gen,
@@ -267,7 +268,7 @@ pub(crate) fn trapped_set_proto(cx: &mut Context, o: JSObject, p: Option<JSObjec
                 _ => false,
             };
             if !same {
-                return Err(JsError::type_err("proxy: setPrototypeOf trap lied about the target"));
+                return Err(JsError::type_err("proxy: setPrototypeOf on a non-extensible target must match the target's prototype"));
             }
             Ok(true)
         }
