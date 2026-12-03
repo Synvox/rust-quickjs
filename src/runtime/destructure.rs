@@ -419,7 +419,24 @@ pub fn member_key_fast(cx: &mut Context, ec: &mut ExecCtx, prop: &MemberProp) ->
                 Some(i) => HeapKey::Index(i),
                 None => HeapKey::Atom(crate::value::Atom(s.clone())),
             })),
-            _ => Ok(MemberKey::Raw(canonical_key(ev(cx, ec, e)?))),
+            _ => {
+                let v = canonical_key(ev(cx, ec, e)?);
+                // number key with an in-range canonical integer index: map
+                // numerically (no string build) — the hot `tab[i]` where the
+                // index is a loop variable, not a literal
+                match v {
+                    JSValue::Number(n) => {
+                        if n == 0.0 {
+                            return Ok(MemberKey::Resolved(HeapKey::Index(0)));
+                        }
+                        if n.fract() == 0.0 && n > 0.0 && n < 4294967295.0 {
+                            return Ok(MemberKey::Resolved(HeapKey::Index(n as u32)));
+                        }
+                        Ok(MemberKey::Raw(v))
+                    }
+                    other => Ok(MemberKey::Raw(other)),
+                }
+            }
         },
         MemberProp::Private(a) => Ok(MemberKey::Raw(JSValue::Str(JsStr::new(Rc::from(
             format!("#{}", a.as_str()).as_str(),

@@ -14,7 +14,6 @@ use std::rc::Rc;
 pub struct Atom(pub Rc<str>);
 
 impl Atom {
-    #[inline]
     /// direct accessor (Deref also gives &str)
     #[inline]
     pub fn as_str(&self) -> &str {
@@ -103,7 +102,6 @@ impl JsStr {
         self.units as usize
     }
 
-    #[inline]
     /// direct accessor (Deref also gives &str)
     #[inline]
     pub fn as_str(&self) -> &str {

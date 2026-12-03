@@ -1528,8 +1528,14 @@ fn load_target(cx: &mut Context, ec: &mut ExecCtx, target: &AssignTarget) -> JsR
                 let key = member_key(cx, ec, prop)?;
                 return Err(JsError::type_err(crate::context::nullish_read_msg(cx, &base, &key)));
             }
-            let key = member_key(cx, ec, prop)?;
-            cx.get(base, key)
+            match member_key_fast(cx, ec, prop)? {
+                MemberKey::Resolved(k) if matches!(base, JSValue::Object(_)) => match base {
+                    JSValue::Object(o) => cx.get_obj_key(o, &k),
+                    _ => unreachable!(),
+                },
+                MemberKey::Resolved(k) => cx.get(base, key_to_value(k)),
+                MemberKey::Raw(kv) => cx.get(base, kv),
+            }
         }
         AssignTarget::Pattern(..) => Err(JsError::syntax("Destructuring target has no single value", crate::ast::Loc::UNKNOWN)),
     }
@@ -1552,7 +1558,6 @@ fn store_target(cx: &mut Context, ec: &mut ExecCtx, target: &AssignTarget, v: JS
                     if base.is_null() { "null" } else { "undefined" }
                 )));
             }
-            let key = member_key(cx, ec, prop)?;
             // `#name` writes resolve through the class chain (spec 13.3.4.5):
             // own/proto accessor ⇒ setter; writable data ⇒ own create/update
             // on the receiver; non-writable data (a private method) ⇒ TypeError
@@ -1588,8 +1593,27 @@ fn store_target(cx: &mut Context, ec: &mut ExecCtx, target: &AssignTarget, v: JS
                 }
                 return Ok(());
             }
-            cx.set(base, key, v, ec.in_strict)
+            // object base + canonical key: direct [[Set]] with the resolved
+            // PropKey (no re-canonicalization on every write)
+            match member_key_fast(cx, ec, prop)? {
+                MemberKey::Resolved(k) if matches!(base, JSValue::Object(_)) => match base {
+                    JSValue::Object(o) => cx.set_obj_key(o, &k, v, ec.in_strict),
+                    _ => unreachable!(),
+                },
+                MemberKey::Resolved(k) => cx.set(base, key_to_value(k), v, ec.in_strict),
+                MemberKey::Raw(kv) => cx.set(base, kv, v, ec.in_strict),
+            }
         }
+    }
+}
+
+/// A resolved canonical `PropKey` back to the `JSValue` key form (string
+/// or symbol) for the general `Context::set`/`get` entry points.
+fn key_to_value(k: HeapKey) -> JSValue {
+    match k {
+        HeapKey::Atom(a) => JSValue::Str(crate::value::JsStr::from(a.0)),
+        HeapKey::Index(i) => JSValue::Str(crate::value::JsStr::from(Rc::from(i.to_string().as_str()))),
+        HeapKey::Symbol(s) => JSValue::Symbol(s),
     }
 }
 
@@ -2623,6 +2647,9 @@ mod tests {
         Rc::new(FunctionScope { vars: Vec::new(), is_strict: false, has_with: false, param_count: 0 })
     }
     fn fdef(name: Option<&str>, params: Vec<FormalParam>, body: Block, is_arrow: bool, expr_body: bool) -> Rc<FunctionDef> {
+        // mirror the parser: a hand-built body that mentions `arguments`
+        // (or `eval`) still gets the per-call array bound
+        let needs_args = !is_arrow && crate::parser::needs_arguments_block(&body);
         Rc::new(FunctionDef {
             name: name.map(Atom::from),
             params,
@@ -2635,6 +2662,7 @@ mod tests {
             scope: scope(),
             loc: L,
             span: (0, 0),
+            needs_arguments: needs_args,
         })
     }
     fn fun(name: Option<&str>, params: Vec<FormalParam>, body: Vec<Stmt>) -> Expr {
