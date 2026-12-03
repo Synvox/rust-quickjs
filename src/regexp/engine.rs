@@ -866,6 +866,12 @@ pub struct RegExpData {
     flags: LreFlags,
     ncaps: usize,
     names: Vec<Option<String>>,
+    /// the entire pattern is a fixed UTF-16 sequence (chars only, no
+    /// groups/loops/classes/anchors, no `i` flag): matching degrades to a
+    /// substring search and never touches the CPS matcher (profile: the
+    /// backtracker allocated one `Rc` frame per node per start position —
+    /// ~500 allocs for a 19-char literal on a 44-char input)
+    literal: Option<Rc<[u16]>>,
 }
 
 impl std::fmt::Debug for RegExpData {
@@ -885,7 +891,24 @@ impl RegExpData {
         if p.i != p.p.len() {
             return Err(p.err("trailing characters in pattern"));
         }
-        Ok(RegExpData { root, nodes: p.nodes, flags, ncaps: p.ncaps, names: p.names })
+        // Fast path restricted to literals without LONE surrogate units:
+        // `AdvanceStringIndex` advances by CODE POINT under `u`, so a
+        // pattern half like /\udf06/u must not match mid-pair
+        // (`/\udf06/u.exec("\ud834\udf06") === null`) — the flat scan
+        // cannot reproduce that alignment. Valid surrogate PAIRS match only
+        // at pair starts anyway (a high surrogate is always a code-point
+        // start), so astral literals stay fast in both modes.
+        let literal = if flags.ignore_case {
+            None
+        } else {
+            let mut buf: Vec<u16> = Vec::new();
+            if collect_literal(&p.nodes, root, &mut buf) && paired_surrogates(&buf) {
+                Some(Rc::from(buf.into_boxed_slice()))
+            } else {
+                None
+            }
+        };
+        Ok(RegExpData { root, nodes: p.nodes, flags, ncaps: p.ncaps, names: p.names, literal })
     }
 
     pub fn group_name(&self, idx: usize) -> Option<&str> {
@@ -899,6 +922,34 @@ impl RegExpData {
     /// Find a match at or after `start`. Sticky mode only tries `start`.
     /// `MatchInfo.caps`: one entry per group, index 0 = whole match.
     pub fn execute(&self, input: &[u16], start: usize) -> Option<MatchInfo> {
+        // fixed-literal fast path: plain UTF-16 substring search
+        if let Some(pat) = &self.literal {
+            let start = start.min(input.len());
+            if pat.is_empty() {
+                // sticky/empty matches at start (zero-length); non-sticky
+                // empty always matches at the earliest position
+                return Some(MatchInfo { caps: vec![Some(Capture { start, end: start })] });
+            }
+            if pat.len() > input.len() - start {
+                return None;
+            }
+            if self.flags.sticky {
+                // sticky: the match must begin exactly at `start`
+                return if &input[start..start + pat.len()] == &pat[..] {
+                    Some(MatchInfo { caps: vec![Some(Capture { start, end: start + pat.len() })] })
+                } else {
+                    None
+                };
+            }
+            let mut pos = start;
+            while pos + pat.len() <= input.len() {
+                if input[pos] == pat[0] && &input[pos + 1..pos + pat.len()] == &pat[1..] {
+                    return Some(MatchInfo { caps: vec![Some(Capture { start: pos, end: pos + pat.len() })] });
+                }
+                pos += 1;
+            }
+            return None;
+        }
         let mut m = Matcher { steps: 0, flags: &self.flags, input, nodes: &self.nodes };
         if self.flags.sticky {
             let caps = vec![None; self.ncaps];
@@ -923,6 +974,62 @@ impl RegExpData {
                 }
             }
         }
+    }
+}
+
+/// True when every surrogate unit in `buf` is part of a valid pair; a lone
+/// half disqualifies the literal fast path (`u`-mode code-point alignment).
+fn paired_surrogates(buf: &[u16]) -> bool {
+    let mut i = 0;
+    while i < buf.len() {
+        let u = buf[i];
+        if (0xD800..=0xDBFF).contains(&u) {
+            match buf.get(i + 1) {
+                Some(&l) if (0xDC00..=0xDFFF).contains(&l) => i += 2,
+                _ => return false,
+            }
+        } else if (0xDC00..=0xDFFF).contains(&u) {
+            return false;
+        } else {
+            i += 1;
+        }
+    }
+    true
+}
+
+/// Fill `buf` with the pattern's fixed UTF-16 units; `false` if the
+/// subtree contains anything but literal chars (then nothing is fast and
+/// the CPS matcher takes over). `Empty` nodes are transparent.
+fn collect_literal(nodes: &[Node], id: u32, buf: &mut Vec<u16>) -> bool {
+    match &nodes[id as usize].kind {
+        NodeKind::Empty => true,
+        NodeKind::Char(c) => {
+            let ch = char::from_u32(*c);
+            match ch {
+                Some(ch) => {
+                    let mut tmp = [0u16; 2];
+                    buf.extend_from_slice(ch.encode_utf16(&mut tmp));
+                    true
+                }
+                // lone surrogate code point: exact unit
+                None if (0xD800..=0xDFFF).contains(c) => {
+                    buf.push(*c as u16);
+                    true
+                }
+                None => false,
+            }
+        }
+        NodeKind::Concat(children) => {
+            let mut tmp: Vec<u16> = Vec::with_capacity(children.len());
+            for &c in children {
+                if !collect_literal(nodes, c, &mut tmp) {
+                    return false;
+                }
+            }
+            buf.extend_from_slice(&tmp);
+            true
+        }
+        _ => false,
     }
 }
 
