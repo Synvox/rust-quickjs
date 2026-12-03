@@ -920,8 +920,8 @@ fn m_slice(cx: &mut Context, this: JSValue, a: &[JSValue], _f: JSObject) -> JsRe
             Some(r) => r,
             None => return Ok(JSValue::Str(JsStr::from_ascii(Rc::from("")))),
         };
-        let sub: Rc<str> = Rc::from(&src.as_str()[st..e]);
-        return Ok(JSValue::Str(JsStr::from_ascii(sub)));
+        // ASCII byte bounds == unit bounds: window the parent buffer, O(1)
+        return Ok(JSValue::Str(src.ascii_sub(st, e)));
     }
     let su = units(src.as_ref());
     let len = su.len() as f64;
@@ -948,8 +948,7 @@ fn m_slice(cx: &mut Context, this: JSValue, a: &[JSValue], _f: JSObject) -> JsRe
 
 fn m_substring(cx: &mut Context, this: JSValue, a: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
     let src = this_string(cx, this)?;
-    let su = units(src.as_str());
-    let len = su.len();
+    let len = src.ulen();
     let s0 = arg_int(cx, a.first())?;
     let mut st = if s0.is_nan() || s0 < 0.0 { 0usize } else { (s0 as usize).min(len) };
     let e0 = arg_int(cx, a.get(1))?;
@@ -961,12 +960,16 @@ fn m_substring(cx: &mut Context, this: JSValue, a: &[JSValue], _f: JSObject) -> 
     if st > e {
         std::mem::swap(&mut st, &mut e);
     }
+    if src.is_ascii() {
+        return Ok(JSValue::Str(src.ascii_sub(st, e)));
+    }
+    let su = units(src.as_str());
     Ok(s(&su[st..e]))
 }
 
 fn m_substr(cx: &mut Context, this: JSValue, a: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
-    let su = units(this_string(cx, this)?.as_ref());
-    let len = su.len();
+    let src = this_string(cx, this)?;
+    let len = src.ulen();
     let s0 = arg_int(cx, a.first())?;
     let st = if s0.is_nan() {
         0usize
@@ -977,6 +980,10 @@ fn m_substr(cx: &mut Context, this: JSValue, a: &[JSValue], _f: JSObject) -> JsR
     };
     let ee = arg_int(cx, a.get(1))?;
     let n = if ee.is_nan() || ee <= 0.0 { 0usize } else { (ee as usize).min(len - st) };
+    if src.is_ascii() {
+        return Ok(JSValue::Str(src.ascii_sub(st, st + n)));
+    }
+    let su = units(src.as_ref());
     Ok(s(&su[st..st + n]))
 }
 

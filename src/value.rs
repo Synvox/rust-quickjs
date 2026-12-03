@@ -68,9 +68,18 @@ impl From<Rc<str>> for Atom {
 /// construction. `ascii` and UTF-16 `units` let `length`, `slice`,
 /// `indexOf`, etc. skip the O(n) re-scan (the 64 KB `is_ascii` scan per
 /// call dominated `string_slice*` in the profile).
+///
+/// A `JsStr` may be a WINDOW (`off`/`len` over a shared `Rc<str>`):
+/// `slice`/`substring`/`substr`/`charAt` of an ASCII string hand back a
+/// header that pins the parent buffer instead of copying it (ng does the
+/// same; `string_slice3` — a 64 KiB `slice(1)` — is O(len) copies for a
+/// copying engine). Windows are ASCII-only by construction: byte offsets
+/// equal UTF-16 unit offsets there, so every accessor stays O(1)-sound.
 #[derive(Clone)]
 pub struct JsStr {
     s: Rc<str>,
+    off: u32,
+    len: u32,
     ascii: bool,
     units: u32,
 }
@@ -79,16 +88,28 @@ impl JsStr {
     #[inline]
     pub fn new(s: Rc<str>) -> JsStr {
         let ascii = s.is_ascii();
+        let len = s.len();
         let units: u64 =
-            if ascii { s.len() as u64 } else { s.chars().map(|c| c.len_utf16() as u64).sum() };
-        JsStr { s, ascii, units: units.min(u32::MAX as u64) as u32 }
+            if ascii { len as u64 } else { s.chars().map(|c| c.len_utf16() as u64).sum() };
+        JsStr { s, off: 0, len: len as u32, ascii, units: units.min(u32::MAX as u64) as u32 }
     }
 
     /// Caller asserts the text is ASCII (byte bounds == unit bounds).
     #[inline]
     pub fn from_ascii(s: Rc<str>) -> JsStr {
         let len = s.len();
-        JsStr { s, ascii: true, units: len as u32 }
+        JsStr { s, off: 0, len: len as u32, ascii: true, units: len as u32 }
+    }
+
+    /// ASCII sub-window of `self` (byte == unit bounds, caller-checked):
+    /// shares the parent buffer, O(1).
+    #[inline]
+    pub fn ascii_sub(&self, unit_start: usize, unit_end: usize) -> JsStr {
+        debug_assert!(self.ascii);
+        let off = self.off as usize + unit_start;
+        let len = unit_end.saturating_sub(unit_start);
+        debug_assert!(off + len <= self.s.len());
+        JsStr { s: self.s.clone(), off: off as u32, len: len as u32, ascii: true, units: len as u32 }
     }
 
     #[inline]
@@ -105,21 +126,30 @@ impl JsStr {
     /// direct accessor (Deref also gives &str)
     #[inline]
     pub fn as_str(&self) -> &str {
-        &self.s
+        let o = self.off as usize;
+        &self.s[o..o + self.len as usize]
     }
 
+    /// Exact-content `Rc<str>`: shares the buffer when `self` spans it
+    /// whole, otherwise materializes the window. Used by interning and any
+    /// consumer that must not see parent bytes.
     #[inline]
-    pub fn rc(&self) -> &Rc<str> {
-        &self.s
+    pub fn rc(&self) -> Rc<str> {
+        if self.off == 0 && self.len as usize == self.s.len() {
+            self.s.clone()
+        } else {
+            Rc::from(self.as_str())
+        }
     }
 
     /// UTF-16 code units (ASCII takes the byte-widening fast path).
     #[inline]
     pub fn utf16(&self) -> Vec<u16> {
+        let t = self.as_str();
         if self.ascii {
-            return self.s.bytes().map(|b| b as u16).collect();
+            return t.bytes().map(|b| b as u16).collect();
         }
-        self.s.encode_utf16().collect()
+        t.encode_utf16().collect()
     }
 }
 
@@ -127,21 +157,25 @@ impl std::ops::Deref for JsStr {
     type Target = str;
     #[inline]
     fn deref(&self) -> &str {
-        &self.s
+        self.as_str()
     }
 }
 
 impl AsRef<str> for JsStr {
     #[inline]
     fn as_ref(&self) -> &str {
-        &self.s
+        self.as_str()
     }
 }
 
 impl PartialEq for JsStr {
     #[inline]
     fn eq(&self, other: &Self) -> bool {
-        Rc::ptr_eq(&self.s, &other.s) || self.s == other.s
+        // identical window first (O(1)), then length, then bytes
+        if Rc::ptr_eq(&self.s, &other.s) && self.off == other.off && self.len == other.len {
+            return true;
+        }
+        self.len == other.len && self.as_str() == other.as_str()
     }
 }
 impl Eq for JsStr {}
@@ -149,20 +183,20 @@ impl Eq for JsStr {}
 impl std::hash::Hash for JsStr {
     #[inline]
     fn hash<H: std::hash::Hasher>(&self, st: &mut H) {
-        self.s.hash(st);
+        self.as_str().hash(st);
     }
 }
 
 impl std::fmt::Display for JsStr {
     #[inline]
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        self.s.fmt(f)
+        self.as_str().fmt(f)
     }
 }
 
 impl std::fmt::Debug for JsStr {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        self.s.fmt(f)
+        self.as_str().fmt(f)
     }
 }
 

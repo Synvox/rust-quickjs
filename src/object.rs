@@ -93,7 +93,7 @@ impl CollKey {
                 let n = if n.is_nan() { f64::NAN } else { n + 0.0 };
                 CollKey { tag: 3, bits: n.to_bits(), s: None }
             }
-            JSValue::Str(s) => CollKey { tag: 4, bits: 0, s: Some(s.rc().clone()) },
+            JSValue::Str(s) => CollKey { tag: 4, bits: 0, s: Some(s.rc()) },
             JSValue::Symbol(o) | JSValue::Object(o) => {
                 CollKey { tag: if matches!(v, JSValue::Symbol(_)) { 5 } else { 6 }, bits: (o.idx as u64) << 32 | o.gen as u64, s: None }
             }

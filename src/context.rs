@@ -1629,7 +1629,7 @@ impl Context {
             JSValue::Null => Ok(Rc::from("null")),
             JSValue::Bool(b) => Ok(Rc::from(if b { "true" } else { "false" })),
             JSValue::Number(n) => Ok(Rc::from(crate::number::to_js_string(n).as_str())),
-            JSValue::Str(s) => Ok(s.rc().clone()),
+            JSValue::Str(s) => Ok(s.rc()),
             JSValue::Symbol(_) => Err(JsError::type_err("Cannot convert a Symbol value to a string")),
             JSValue::Object(_) => {
                 let p = self.to_primitive(v, crate::runtime::PreferredType::String)?;
@@ -1712,7 +1712,7 @@ impl Context {
                 if let Some(i) = canonical_index(&s) {
                     Ok(PropKey::Index(i))
                 } else {
-                    Ok(PropKey::Atom(crate::value::Atom(s.rc().clone())))
+                    Ok(PropKey::Atom(crate::value::Atom(s.rc())))
                 }
             }
             // number keys canonicalize to their string form (array indices)
@@ -1736,7 +1736,7 @@ impl Context {
                         if let Some(i) = canonical_index(&s) {
                             Ok(PropKey::Index(i))
                         } else {
-                            Ok(PropKey::Atom(self.intern_rc(s.rc().clone())))
+                            Ok(PropKey::Atom(self.intern_rc(s.rc())))
                         }
                     }
                     _ => Err(JsError::type_err("invalid property key")),
