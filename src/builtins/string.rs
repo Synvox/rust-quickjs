@@ -286,8 +286,16 @@ fn number_prop(cx: &mut Context, o: JSObject, name: &str) -> JsResult<f64> {
     cx.to_number(v)
 }
 
-fn set_last_index(cx: &mut Context, rx: JSObject, i: f64) {
-    let _ = cx.set(JSValue::Object(rx), JSValue::from("lastIndex"), JSValue::number(i), false);
+/// `Set(rx, "lastIndex", i, true)`: the spec's lastIndex writes for
+/// `String.prototype.replace`/`match` (global) and `search` land on the
+/// USER receiver and are strict (node: frozen lastIndex ⇒ TypeError).
+/// Emulation details and writes to fresh species clones stay quiet.
+fn set_last_index(cx: &mut Context, rx: JSObject, i: f64) -> JsResult<()> {
+    cx.set(JSValue::Object(rx), JSValue::from("lastIndex"), JSValue::number(i), true)
+}
+
+fn set_last_index_quiet(cx: &mut Context, rx: JSObject, i: f64) {
+    let _ = set_last_index(cx, rx, i);
 }
 
 /// `RegExp.prototype.exec`-shaped result array; `meta` adds index/input/groups
@@ -445,7 +453,7 @@ fn replace_regexp(cx: &mut Context, rx: JSObject, sa: &JSValue, rf: JSValue, all
                     break;
                 }
                 let next = if me > ms { me } else { advance_index(&su, ms, fl.unicode) };
-                set_last_index(cx, rx, next as f64);
+                set_last_index(cx, rx, next as f64)?;
                 if next > su.len() {
                     break;
                 }
@@ -471,29 +479,26 @@ fn search_regexp(cx: &mut Context, rx: JSObject, sa: &JSValue) -> JsResult<JSVal
         None => return Err(engine_down()),
     };
     let su = units(this_string(cx, sa.clone())?.as_ref());
-    let li = number_prop(cx, rx, "lastIndex")?;
-    let from: usize = if li.is_nan() || li < 0.0 || (li as usize) > su.len() {
-        if fl.sticky {
-            return Ok(JSValue::int(-1));
-        }
-        set_last_index(cx, rx, 0.0);
-        0
-    } else {
-        if !fl.sticky && li != 0.0 {
-            set_last_index(cx, rx, 0.0);
-        }
-        li as usize
-    };
-    match re.execute(&su, from) {
-        Some(m) => {
-            let idx = m.caps[0].map(|c| c.start).unwrap_or(from);
-            if fl.sticky && idx != from {
-                return Ok(JSValue::int(-1));
-            }
-            Ok(JSValue::uint(idx as u32))
-        }
-        None => Ok(JSValue::int(-1)),
+    // RegExpSearch (spec 22.2.6.2.1): save lastIndex; when it differs from
+    // +0 `Set(rx, "lastIndex", 0, true)` (strict — node throws on a frozen
+    // non-zero lastIndex even for a plain search), match from 0, then
+    // restore the saved value with another strict Set.
+    let saved = number_prop(cx, rx, "lastIndex")?;
+    let moved = saved != 0.0;
+    if moved {
+        set_last_index(cx, rx, 0.0)?;
     }
+    let idx = match re.execute(&su, 0) {
+        Some(m) => {
+            let pos = m.caps[0].map(|c| c.start).unwrap_or(0);
+            if fl.sticky && pos != 0 { -1 } else { pos as i32 }
+        }
+        None => -1,
+    };
+    if moved {
+        set_last_index(cx, rx, saved)?;
+    }
+    Ok(JSValue::int(idx))
 }
 
 fn match_regexp(cx: &mut Context, rx: JSObject, sa: &JSValue) -> JsResult<JSValue> {
@@ -509,7 +514,7 @@ fn match_regexp(cx: &mut Context, rx: JSObject, sa: &JSValue) -> JsResult<JSValu
             None => Ok(JSValue::Null),
         };
     }
-    set_last_index(cx, rx, 0.0);
+    set_last_index(cx, rx, 0.0)?;
     let mut out: Vec<JSValue> = Vec::new();
     let mut i = 0usize;
     while i <= su.len() {
@@ -519,7 +524,7 @@ fn match_regexp(cx: &mut Context, rx: JSObject, sa: &JSValue) -> JsResult<JSValu
                 let me = m.caps[0].map(|c| c.end).unwrap_or(i);
                 out.push(s(&su[ms.min(su.len())..me.min(su.len())]));
                 let next = if me > ms { me } else { advance_index(&su, ms, fl.unicode) };
-                set_last_index(cx, rx, next as f64);
+                set_last_index(cx, rx, next as f64)?;
                 if next > su.len() {
                     break;
                 }
@@ -537,10 +542,33 @@ fn match_regexp(cx: &mut Context, rx: JSObject, sa: &JSValue) -> JsResult<JSValu
 /// MatchAll iterator: hidden `$re`/`$s`/`$i` state; `next` yields exec
 /// results (empty match advances, done at end resets lastIndex).
 pub(crate) fn match_all_regexp(cx: &mut Context, rx: JSObject, sa: &JSValue) -> JsResult<JSValue> {
-    let (_re, _) = match regexp_needle(cx, rx)? {
+    let (re, fl) = match regexp_needle(cx, rx)? {
         Some(x) => x,
         None => return Err(engine_down()),
     };
+    // NewRegExpStringIterator runs on a FRESH clone (same program, flags
+    // forced global): the user's receiver keeps its own `lastIndex`
+    // untouched, which only a separate receiver can guarantee (node)
+    let rx = {
+        let (source, flags) = match cx.heap.get(rx) {
+            Some(ObjectData::RegExp { source, flags, .. }) => (source.clone(), flags.clone()),
+            _ => return Ok(cx.new_array_of(Vec::new())),
+        };
+        let flags_s: Rc<str> = if fl.global { flags } else { Rc::from(format!("{}g", flags)) };
+        let mut props = PropMap::new();
+        let li = number_prop(cx, rx, "lastIndex")?.max(0.0);
+        props.set(PropKey::Atom(cx.intern("lastIndex")), Prop::data(JSValue::number(li), PropFlags { writable: true, enumerable: false, configurable: false }));
+        let m = cx.heap.alloc(ObjectData::RegExp {
+            shape: Shape::new(ObjKind::RegExp, Atom::from("RegExp")),
+            proto: Some(cx.realm().regexp_proto),
+            props,
+            source,
+            flags: flags_s,
+            re: Some(re.clone()),
+        });
+        JSValue::Object(m)
+    };
+    let rxo = rx.as_object().unwrap();
     let proto = cx.heap.alloc(ObjectData::Ordinary {
         shape: Shape::new(ObjKind::Ordinary, Atom::from("RegExp String Iterator")),
         proto: Some(cx.realm().iterator_proto),
@@ -550,11 +578,11 @@ pub(crate) fn match_all_regexp(cx: &mut Context, rx: JSObject, sa: &JSValue) -> 
     let it = cx.new_object(Some(proto));
     let io = it.as_object().unwrap();
     let k = PropKey::Atom(cx.intern("$re"));
-    cx.define_value(io,k, JSValue::Object(rx), PropFlags::HIDDEN);
+    cx.define_value(io,k, JSValue::Object(rxo), PropFlags::HIDDEN);
     let k = PropKey::Atom(cx.intern("$data"));
     cx.define_value(io,k, sa.clone(), PropFlags::HIDDEN);
     let k = PropKey::Atom(cx.intern("$idx"));
-    let li = number_prop(cx, rx, "lastIndex")?.max(0.0);
+    let li = number_prop(cx, rxo, "lastIndex")?.max(0.0);
     cx.define_value(io,k, JSValue::number(li), PropFlags::DEFAULT);
     Ok(it)
 }
@@ -580,12 +608,14 @@ fn string_iterator_next(cx: &mut Context, this: JSValue, _a: &[JSValue], _f: JSO
     let su = units(this_string(cx, sa.clone())?.as_ref());
     let out = cx.new_plain();
     let oo = out.as_object().unwrap();
-    if i >= su.len() {
+    // done only when lastIndex EXCEEDS length (a zero-length match AT the
+    // end is still a match; node: [..."bab".matchAll(/a*/g)] → 0,1,2,3)
+    if i > su.len() {
         let k = PropKey::Atom(cx.intern("value"));
         cx.define_value(oo,k, JSValue::Undefined, PropFlags::DEFAULT);
         let k = PropKey::Atom(cx.intern("done"));
         cx.define_value(oo,k, JSValue::TRUE, PropFlags::DEFAULT);
-        set_last_index(cx, rx, 0.0);
+        set_last_index_quiet(cx, rx, 0.0);
         return Ok(out);
     }
     let (re, fl) = match regexp_needle(cx, rx)? {
@@ -597,7 +627,7 @@ fn string_iterator_next(cx: &mut Context, this: JSValue, _a: &[JSValue], _f: JSO
             let ms = m.caps[0].map(|c| c.start).unwrap_or(i);
             let me = m.caps[0].map(|c| c.end).unwrap_or(i);
             let next = if me == ms { advance_index(&su, ms, fl.unicode) } else { me };
-            set_last_index(cx, rx, next as f64);
+            set_last_index_quiet(cx, rx, next as f64);
             let k = PropKey::Atom(cx.intern("$idx"));
             cx.define_value(io,k, JSValue::number(next as f64), PropFlags::HIDDEN);
             let k = PropKey::Atom(cx.intern("value"));
@@ -607,7 +637,7 @@ fn string_iterator_next(cx: &mut Context, this: JSValue, _a: &[JSValue], _f: JSO
             cx.define_value(oo,k, JSValue::FALSE, PropFlags::DEFAULT);
         }
         None => {
-            set_last_index(cx, rx, 0.0);
+            set_last_index_quiet(cx, rx, 0.0);
             let k = PropKey::Atom(cx.intern("value"));
             cx.define_value(oo,k, JSValue::Undefined, PropFlags::DEFAULT);
             let k = PropKey::Atom(cx.intern("done"));

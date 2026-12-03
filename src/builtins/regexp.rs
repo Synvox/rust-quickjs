@@ -200,9 +200,20 @@ fn last_index(cx: &mut Context, o: JSObject) -> JsResult<usize> {
     }
 }
 
-fn set_last_index(cx: &mut Context, o: JSObject, v: usize) {
+/// `Set(rx, "lastIndex", v, true)` — spec's [[Set]] for the lastIndex
+/// updates in RegExpBuiltinExec / the method loops is ALWAYS strict: a
+/// non-writable `lastIndex` is an observable TypeError, independent of the
+/// caller's code (node/ng agree; `builtin-success-y-set-lastindex-err.js`).
+fn set_last_index(cx: &mut Context, o: JSObject, v: usize) -> JsResult<()> {
     let k = cx.intern("lastIndex");
-    let _ = cx.set_obj(o, JSValue::Str(JsStr::new(k.0.clone())), JSValue::number(v as f64), false);
+    cx.set_obj(o, JSValue::Str(JsStr::new(k.0.clone())), JSValue::number(v as f64), true)
+}
+
+/// The same write where the receiver is a fresh species clone (split /
+/// matchAll matcher) or the write is an emulation detail the spec leaves
+/// unspecified — failures stay silent there.
+fn set_last_index_quiet(cx: &mut Context, o: JSObject, v: usize) {
+    let _ = set_last_index(cx, o, v);
 }
 
 /// Run the engine on (pattern owner `o`, receiver string). Zero-length
@@ -220,13 +231,18 @@ fn exec_one(cx: &mut Context, o: JSObject, re: &Rc<RegExpData>, flags: &LreFlags
         Some(mi) => {
             let end = mi.caps.first().and_then(|c| *c).map(|c| c.end).unwrap_or(start);
             if flags.global || flags.sticky {
-                set_last_index(cx, o, if end == start { start + 1 } else { end });
+                // BuiltinExec sets lastIndex to the match END only; the
+                // +1 bump for a zero-length match belongs to the calling
+                // loops (Symbol.match / matchAll / replace), not here —
+                // node: /a*/g stuck at 0 forever; `"bab".match(/a*/g)`
+                // advances in the match loop
+                set_last_index(cx, o, end)?;
             }
             Ok(build_match_array(cx, &mi, re, &utf, input))
         }
         None => {
             if flags.global || flags.sticky {
-                set_last_index(cx, o, 0);
+                set_last_index(cx, o, 0)?;
             }
             Ok(JSValue::Null)
         }
@@ -356,7 +372,7 @@ fn regexp_match_method(cx: &mut Context, this: JSValue, args: &[JSValue], f: JSO
     loop {
         let li = last_index(cx, o)?;
         if li > utf.len() {
-            set_last_index(cx, o, 0);
+            set_last_index(cx, o, 0)?;
             break;
         }
         let m = exec_one(cx, o, &re, &flags, &input)?;
@@ -368,7 +384,18 @@ fn regexp_match_method(cx: &mut Context, this: JSValue, args: &[JSValue], f: JSO
             let len = cx.array_len(ao);
             let _ = cx.set_obj(ao, JSValue::number(len as f64), full, false);
         }
-        // exec_one already advanced lastIndex (incl. zero-length +1 guard)
+        // RegExpMatch loop: on a zero-length match AdvanceStringIndex the
+        // receiver's lastIndex (exec itself only reaches the match end)
+        let li2 = last_index(cx, o)?;
+        if li2 == li {
+            let bump = if flags.unicode {
+                let c = utf.get(li).copied().unwrap_or(0);
+                if (0xD800..0xDC00).contains(&c) && utf.get(li + 1).is_some() { li + 2 } else { li + 1 }
+            } else {
+                li + 1
+            };
+            set_last_index(cx, o, bump)?;
+        }
     }
     Ok(out)
 }
@@ -412,7 +439,7 @@ fn regexp_replace_method(cx: &mut Context, this: JSValue, args: &[JSValue], f: J
     let mut last = 0usize;
     let flags0 = step_flags(cx)?;
     if flags0.global {
-        set_last_index(cx, o, 0);
+        set_last_index(cx, o, 0)?;
     }
     // quickjs's empty-replacement fast path first asks `constructor`
     // whether the receiver is a standard regexp — a user getter that plants
@@ -435,7 +462,7 @@ fn regexp_replace_method(cx: &mut Context, this: JSValue, args: &[JSValue], f: J
         let re = step_re(cx)?;
         if at > utf.len() {
             if flags.global || flags.sticky {
-                set_last_index(cx, o, 0);
+                set_last_index(cx, o, 0)?;
             }
             break;
         }
@@ -443,14 +470,14 @@ fn regexp_replace_method(cx: &mut Context, this: JSValue, args: &[JSValue], f: J
         let Some(mi) = matched else {
             // RegExpBuiltinExec resets lastIndex on a failed match
             if flags.global || flags.sticky {
-                set_last_index(cx, o, 0);
+                set_last_index(cx, o, 0)?;
             }
             break;
         };
         let (ms, me) = mi.caps[0].map(|c| (c.start, c.end)).unwrap_or((at, at));
         pos = if me == ms { ms + 1 } else { me };
         if flags.global || flags.sticky {
-            set_last_index(cx, o, pos);
+            set_last_index(cx, o, pos)?;
         }
         out.push_str(&String::from_utf16_lossy(&utf[last.min(utf.len())..ms.min(utf.len())]));
         let rep = build_replacement(cx, &re, &mi, &utf, &input, rf.clone())?;
@@ -670,9 +697,18 @@ fn regexp_search_method(cx: &mut Context, this: JSValue, args: &[JSValue], f: JS
     let o = as_regexp(cx, &this)?;
     let saved = last_index(cx, o)?;
     let input = cx.to_string(args.first().cloned().unwrap_or(JSValue::Undefined))?;
+    // RegExpSearch (spec 22.2.6.2.1): when the saved lastIndex differs
+    // from +0, `Set(rx, "lastIndex", 0, true)` first (strict — node throws
+    // on a frozen non-zero lastIndex even for a plain search)
+    let moved = (saved as f64) != 0.0;
+    if moved {
+        set_last_index(cx, o, 0)?;
+    }
     let m = regexp_exec(cx, this, &[JSValue::Str(JsStr::new(Rc::from(&*input)))], f)?;
-    // search leaves lastIndex untouched
-    set_last_index(cx, o, saved);
+    // ... and restore the saved value with another strict Set
+    if moved {
+        set_last_index(cx, o, saved)?;
+    }
     if m.is_null() {
         return Ok(JSValue::number(-1.0));
     }
