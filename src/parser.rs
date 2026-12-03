@@ -18,6 +18,32 @@ use std::rc::Rc;
 
 const MAX_DEPTH: u32 = 250;
 
+/// `RegExpFlags :: [no flags] | flags` — each flag exactly once, only from
+/// the grammar's set (spec 22.2.4.1 `new RegExp(_, "gg")` is a SyntaxError;
+/// the lexer accepts any letters after `/…/`, so the literal is validated
+/// here at parse time).
+fn regexp_flags_ok(f: &str) -> bool {
+    let mut seen = 0u32;
+    for c in f.chars() {
+        let bit = match c {
+            'd' => 1 << 0,
+            'g' => 1 << 1,
+            'i' => 1 << 2,
+            'm' => 1 << 3,
+            's' => 1 << 4,
+            'u' => 1 << 5,
+            'v' => 1 << 6,
+            'y' => 1 << 7,
+            _ => return false,
+        };
+        if seen & bit != 0 {
+            return false;
+        }
+        seen |= bit;
+    }
+    true
+}
+
 /// Directive prologue scan: does the token stream at `p` begin with
 /// ("use strict";)* ?
 fn prologue_strict_here(t: &[Token], p: usize) -> bool {
@@ -1790,6 +1816,19 @@ impl<'a> Parser<'a> {
             TokenKind::Template { .. } => self.template(false),
             TokenKind::RegExp(p, f) => {
                 self.p += 1;
+                // An invalid regexp LITERAL is an early (parse-time)
+                // SyntaxError (spec 12.6.2): `var x = /(/` must throw before
+                // any surrounding expression evaluates, so the harness's
+                // `$DONOTEVALUATE()` scripts report phase `parse`. Compiling
+                // at eval would run the statements that precede the literal
+                // first.
+                if !regexp_flags_ok(&f) {
+                    return Err(self.syn_at("invalid regular expression flags", tk.loc));
+                }
+                crate::regexp::compile(&p, crate::regexp::LreFlags::parse(&f))
+                    .map_err(|e| {
+                        JsError::syntax(format!("Invalid regular expression: {}", e), tk.loc)
+                    })?;
                 Ok(Expr::RegExp { pattern: p, flags: f, loc: tk.loc })
             }
             TokenKind::LParen => {

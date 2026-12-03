@@ -808,13 +808,25 @@ impl<'a> Lexer<'a> {
                 return Err(self.err("unterminated regexp literal"));
             }
             let b = match self.ch() {
-                None | Some(b'\n') => return Err(self.err("unterminated regexp literal")),
+                // line terminators (LF, CR, LS, PS) are NonTerminators only
+                // outside the literal body (spec 12.6.2.1, ng parity)
+                None | Some(b'\n') | Some(b'\r') => return Err(self.err("unterminated regexp literal")),
                 Some(b) => b,
             };
             if b == b'\\' {
                 pat.push(self.bump());
-                self.ch().filter(|c| *c != b'\n').ok_or_else(|| self.err("unterminated regexp literal"))?;
-                pat.push(self.bump());
+                // RegularExpressionBackslashSequence escapes a
+                // NonTerminator: CR, LF, LS or PS after `\` end the literal
+                // illegally (`/\<CR>/` — spec 12.6.2.1, ng parity)
+                if self.at_line_sep() {
+                    return Err(self.err("unterminated regexp literal"));
+                }
+                match self.ch() {
+                    None | Some(b'\n') | Some(b'\r') => {
+                        return Err(self.err("unterminated regexp literal"))
+                    }
+                    Some(_) => pat.push(self.bump()),
+                }
                 continue;
             }
             if b == b'[' {

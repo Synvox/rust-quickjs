@@ -38,13 +38,20 @@ struct Node {
     kind: NodeKind,
 }
 
+/// `Char`/`Test`/`Backref` carry the PARSE-time modifier state baked into
+/// their payload bits (`CI_FLAG` on chars/backrefs, `ML_FLAG` on `^`/`$`):
+/// a modifier-only group `(?i:…)` scopes exactly the nodes parsed inside it
+/// (ng/model parity — `(?i:a)a` matches "aA", `(?i:(a))\1` does not fold).
 #[derive(Debug)]
 enum NodeKind {
     Empty,
     Char(u32),
+    /// folded at parse: `ClassBuilder::finish` saw the live flags
     Class(Rc<ClassSet>),
-    Any,
-    Test(u8), // 0 ^, 1 $, 2 \b, 3 \B
+    /// `.` with the dotAll bit baked at parse
+    Any(bool),
+    /// 0 `^`, 1 `$` (+`ML_FLAG` when multiline), 2 `\b`, 3 `\B`
+    Test(u8),
     Concat(Vec<u32>),
     Alt(Vec<u32>),
     Capt { idx: u32, body: u32 },
@@ -52,6 +59,12 @@ enum NodeKind {
     Backref(u32),
     Look { neg: bool, body: u32 },
 }
+
+/// case-insensitive bit baked into Char/Backref payloads (code points and
+/// group indices live below 2^21, the bit is free)
+const CI_FLAG: u32 = 1 << 24;
+/// multiline bit baked into `^`/`$` Test payloads
+const ML_FLAG: u8 = 4;
 
 #[derive(Debug)]
 struct ClassSet {
@@ -74,6 +87,10 @@ struct Parser<'a> {
     i: usize,
     flags: LreFlags,
     ncaps: usize,
+    /// total capture groups in the pattern (pre-counted, ng style): a
+    /// DecimalEscape in u/v may forward-reference, so range checks use this
+    /// rather than the groups seen so far
+    total_caps: usize,
     names: Vec<Option<String>>,
     nodes: Vec<Node>,
     _src: &'a str,
@@ -84,14 +101,42 @@ struct Parser<'a> {
     scope: usize,
     named: Vec<(String, usize)>,
     has_named: bool,
+    /// `\k<name>` references whose group is declared LATER in the pattern
+    /// (forward references are legal): the node is emitted with a sentinel
+    /// index and patched once the whole pattern is parsed
+    pending_named: Vec<(Pid, String)>,
 }
 
 type Pid = u32;
 
+/// Outcome of scanning `{` at a quantifier position (see `parse_brace`).
+enum BraceScan {
+    Quant(u32, u32),
+    /// valid `{n,m}` shape with reversed bounds — a SyntaxError
+    Reversed,
+    /// not a quantifier: `{` is a literal outside unicode mode
+    NotQuantifier,
+}
+
+/// `ID_Start` (spec `IdentifierStart` minus the unicode-escape forms):
+/// Rust's `is_alphabetic` is the engine's Unicode-alphabetic approximation,
+/// with the two syntactic starts added. Leading digits — including astral
+/// digit characters, which are not `ID_Start` — fail the test.
+fn is_id_start_char(c: char) -> bool {
+    c.is_alphabetic()
+}
+
+fn is_id_continue_char(c: char) -> bool {
+    c.is_alphanumeric() || c == '_' || c == '\u{200C}' || c == '\u{200D}'
+}
+
 impl<'a> Parser<'a> {
     fn new(pattern: &'a str, flags: LreFlags) -> Parser<'a> {
+        let p: Vec<char> = pattern.chars().collect();
+        let total_caps = 1 + Self::count_capture_groups(&p);
         Parser {
-            p: pattern.chars().collect(),
+            total_caps,
+            p,
             src_len: pattern.chars().count(),
             i: 0,
             flags,
@@ -102,12 +147,26 @@ impl<'a> Parser<'a> {
             scope: 0,
             named: Vec::new(),
             has_named: false,
+            pending_named: Vec::new(),
         }
     }
 
     fn add(&mut self, kind: NodeKind) -> Pid {
         self.nodes.push(Node { kind });
         (self.nodes.len() - 1) as u32
+    }
+
+    /// `i` bit of the live modifier state, baked into Char/Backref payloads.
+    fn ci(&self) -> u32 {
+        u32::from(self.flags.ignore_case) * CI_FLAG
+    }
+    /// `s` bit baked into `.`
+    fn da(&self) -> bool {
+        self.flags.dot_all
+    }
+    /// `m` bit baked into `^`/`$`
+    fn ml(&self) -> u8 {
+        u8::from(self.flags.multiline) * ML_FLAG
     }
 
     fn err(&self, msg: &str) -> CompileError {
@@ -211,60 +270,88 @@ impl<'a> Parser<'a> {
                 self.expect(')')?;
                 return Ok(self.add(NodeKind::Capt { idx, body: b }));
             }
-            // inline flags (?imsuy) or (?imsuy:...)
-            let mut add = String::new();
-            while let Some(c) = self.peek() {
-                if "imsuy".contains(c) && !(c == 'g') {
-                    add.push(c);
-                    self.i += 1;
-                } else if c == 'g' {
-                    self.i += 1; // tolerated no-op inside groups
-                } else {
-                    break;
-                }
-            }
-            let saved = self.flags.clone();
-            if add.contains('i') {
-                self.flags.ignore_case = true;
-            }
-            if add.contains('m') {
-                self.flags.multiline = true;
-            }
-            if add.contains('s') {
-                self.flags.dot_all = true;
-            }
-            if add.contains('u') {
-                self.flags.unicode = true;
-            }
-            if add.contains('y') {
-                self.flags.sticky = true;
-            }
-            if self.eat('-') {
-                while let Some(c) = self.peek() {
-                    if "imsuy".contains(c) {
-                        self.i += 1;
-                        match c {
-                            'i' => self.flags.ignore_case = false,
-                            'm' => self.flags.multiline = false,
-                            's' => self.flags.dot_all = false,
-                            'u' => self.flags.unicode = false,
-                            _ => self.flags.sticky = false,
-                        }
-                    } else {
-                        break;
-                    }
-                }
-            }
             if self.eat(':') {
+                // plain non-capturing group
                 let b = self.parse_disjunction()?;
                 self.expect(')')?;
-                let g = self.add(NodeKind::Capt { idx: u32::MAX, body: b });
-                self.flags = saved;
-                return Ok(g);
+                return Ok(self.add(NodeKind::Capt { idx: u32::MAX, body: b }));
             }
+            // ModifierOnlyGroup `(?ims-ims:...)` (spec 22.2.1). Only `i`,
+            // `m`, `s` are modifier-able (`(?u:` / `(?g:` / `(?y:` are
+            // `Invalid group`), no flag may repeat — in either list or
+            // across the two — at least one flag must be present, and the
+            // `:` + disjunction is mandatory (`(?i)` is `Invalid group`).
+            let mut add_mask = 0u8;
+            let mut rem_mask = 0u8;
+            let mut saw_dash = false;
+            loop {
+                if self.peek() == Some('-') && !saw_dash {
+                    // start of the remove list (`(?-i:…)` / `(?i-m:…)`)
+                    saw_dash = true;
+                    self.i += 1;
+                    continue;
+                }
+                let c = match self.peek() {
+                    Some(c) if "ims".contains(c) => c,
+                    // the lists end at `:` (group body) or `)` (no-colon —
+                    // `Invalid group` below); `g`, `y`, `u`, `v`, `d` and any
+                    // other letter are not modifier-able
+                    Some(':') | Some(')') => break,
+                    Some(_) if !saw_dash => return Err(self.err("invalid group")),
+                    Some(_) => return Err(self.err("invalid modifiers")),
+                    None => break,
+                };
+                let bit = match c {
+                    'i' => 1,
+                    'm' => 2,
+                    _ => 4,
+                };
+                if !saw_dash {
+                    if add_mask & bit != 0 {
+                        return Err(self.err(&format!("duplicate modifier: '{c}'")));
+                    }
+                    add_mask |= bit;
+                } else {
+                    if rem_mask & bit != 0 {
+                        return Err(self.err(&format!("duplicate modifier: '{c}'")));
+                    }
+                    if add_mask & bit != 0 {
+                        return Err(self.err("invalid modifiers"));
+                    }
+                    rem_mask |= bit;
+                }
+                self.i += 1;
+            }
+            if add_mask == 0 && rem_mask == 0 {
+                return Err(self.err("invalid modifiers"));
+            }
+            if !self.eat(':') {
+                return Err(self.err(if saw_dash { "expecting ':'" } else { "invalid group" }));
+            }
+            let saved = self.flags.clone();
+            if add_mask & 1 != 0 {
+                self.flags.ignore_case = true;
+            }
+            if add_mask & 2 != 0 {
+                self.flags.multiline = true;
+            }
+            if add_mask & 4 != 0 {
+                self.flags.dot_all = true;
+            }
+            if rem_mask & 1 != 0 {
+                self.flags.ignore_case = false;
+            }
+            if rem_mask & 2 != 0 {
+                self.flags.multiline = false;
+            }
+            if rem_mask & 4 != 0 {
+                self.flags.dot_all = false;
+            }
+            let b = self.parse_disjunction()?;
             self.expect(')')?;
+            let g = self.add(NodeKind::Capt { idx: u32::MAX, body: b });
             self.flags = saved;
-            return Ok(self.add(NodeKind::Empty));
+            return Ok(g);
         }
         // capture
         let idx = self.new_group(None)?;
@@ -304,20 +391,58 @@ impl<'a> Parser<'a> {
 
     fn parse_name(&mut self) -> Result<String, CompileError> {
         let start = self.i;
+        let uni = self.flags.unicode || self.flags.unicode_sets;
+        // RegExpIdentifierStart: ID_Start, `$`, `_`, or (in u/v) a
+        // UnicodeEscapeSequence. A leading digit — astral digits included,
+        // they are not ID_Start — is an early SyntaxError (`(?<42a>…)`).
+        let mut name: Vec<char> = Vec::new();
+        // one identifier codepoint: `\u{…}` / `\uXXXX` in u/v, else a raw char
+        let mut one = |slf: &mut Self, start_ok: bool| -> Result<char, CompileError> {
+            if uni && slf.peek() == Some('\\') && slf.peek_at(1) == Some('u') {
+                slf.i += 2; // '\' 'u'
+                let v = slf.parse_u()?;
+                let c = char::from_u32(v).ok_or_else(|| slf.err("invalid capture group name"))?;
+                if start_ok && !is_id_start_char(c) || !start_ok && !is_id_continue_char(c) {
+                    return Err(slf.err("invalid capture group name"));
+                }
+                return Ok(c);
+            }
+            let c = slf.bump().ok_or_else(|| slf.err("invalid capture group name"))?;
+            if (start_ok && (c == '_' || c == '$' || is_id_start_char(c)))
+                || (!start_ok && (c == '_' || c == '$' || is_id_continue_char(c)))
+            {
+                Ok(c)
+            } else {
+                Err(slf.err("invalid capture group name"))
+            }
+        };
+        name.push(one(self, true)?);
         while let Some(c) = self.peek() {
-            if c.is_alphanumeric() || c == '_' || c == '$' {
+            if c == '}' || c == ')' {
+                break;
+            }
+            if uni && c == '\\' && self.peek_at(1) == Some('u') {
+                name.push(one(self, false)?);
+            } else if c == '$' || c == '_' || is_id_continue_char(c) {
                 self.i += 1;
+                name.push(c);
             } else {
                 break;
             }
         }
-        if self.i == start {
-            return Err(self.err("invalid capture group name"));
-        }
-        Ok(self.p[start..self.i].iter().collect())
+        let _ = start;
+        Ok(name.into_iter().collect())
     }
 
     fn quantify(&mut self, atom: Pid) -> Result<Pid, CompileError> {
+        self.quantify_with(atom, false)
+    }
+
+    /// `atom_start`: the atom is the empty prefix of the term (nothing for
+    /// a quantifier to quantify). A valid `{n}`/`{n,}`/`{n,m}` there is
+    /// `Nothing to repeat`, not a literal `{` (spec: the |{ QuantifierInputs
+    /// production only rewrites a VALID quantifier when nothing precedes).
+    fn quantify_with(&mut self, atom: Pid, atom_start: bool) -> Result<Pid, CompileError> {
         if matches!(self.nodes[atom as usize].kind, NodeKind::Empty) {
             // `()` then quantifier: still allowed as empty body
         }
@@ -338,8 +463,16 @@ impl<'a> Parser<'a> {
             Some('{') => {
                 let save = self.i;
                 match self.parse_brace() {
-                    Some(b) => b,
-                    None => {
+                    BraceScan::Quant(lo, hi) => {
+                        if atom_start {
+                            return Err(self.err("nothing to repeat"));
+                        }
+                        (lo, hi)
+                    }
+                    BraceScan::Reversed => {
+                        return Err(self.err("invalid repetition count"))
+                    }
+                    BraceScan::NotQuantifier => {
                         self.i = save;
                         if self.flags.unicode {
                             return Err(self.err("lone '{' in unicode pattern"));
@@ -367,26 +500,39 @@ impl<'a> Parser<'a> {
         Ok(self.add(NodeKind::Loop { body: atom, min, max, greedy }))
     }
 
-    fn parse_brace(&mut self) -> Option<(u32, u32)> {
+    /// Outcome of scanning `{`: a quantifier, a syntax error (`{2,1}` —
+    /// valid shape, reversed bounds), or "not a quantifier" (the `{` is a
+    /// literal in non-unicode mode).
+    fn parse_brace(&mut self) -> BraceScan {
         let save = self.i;
         self.i += 1;
-        let lo = self.parse_uint()?;
+        let Some(lo) = self.parse_uint() else {
+            self.i = save;
+            return BraceScan::NotQuantifier;
+        };
         if self.eat('}') {
-            return Some((lo, lo));
+            return BraceScan::Quant(lo, lo);
         }
         if !self.eat(',') {
             self.i = save;
-            return None;
+            return BraceScan::NotQuantifier;
         }
         if self.eat('}') {
-            return Some((lo, u32::MAX));
+            return BraceScan::Quant(lo, u32::MAX);
         }
-        let hi = self.parse_uint()?;
-        if !self.eat('}') || hi < lo {
+        let Some(hi) = self.parse_uint() else {
             self.i = save;
-            return None;
+            return BraceScan::NotQuantifier;
+        };
+        if !self.eat('}') {
+            self.i = save;
+            return BraceScan::NotQuantifier;
         }
-        Some((lo, hi))
+        if hi < lo {
+            self.i = save;
+            return BraceScan::Reversed;
+        }
+        BraceScan::Quant(lo, hi)
     }
 
     fn parse_uint(&mut self) -> Option<u32> {
@@ -407,14 +553,29 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_atom(&mut self) -> Result<Pid, CompileError> {
+        // A `{` at the start of a term: a syntactically valid quantifier has
+        // nothing to repeat (`{2}` — ng "nothing to repeat"); anything else
+        // is a literal `{` outside unicode mode
+        if self.peek() == Some('{') {
+            match self.parse_brace() {
+                BraceScan::Quant(..) | BraceScan::Reversed => {
+                    return Err(self.err("nothing to repeat"))
+                }
+                BraceScan::NotQuantifier => {
+                    if self.flags.unicode {
+                        return Err(self.err("lone '{' in unicode pattern"));
+                    }
+                }
+            }
+        }
         let c = match self.bump() {
             Some(c) => c,
             None => return Err(self.err("unexpected end of pattern")),
         };
         match c {
-            '.' => Ok(self.add(NodeKind::Any)),
-            '^' => Ok(self.add(NodeKind::Test(0))),
-            '$' => Ok(self.add(NodeKind::Test(1))),
+            '.' => Ok(self.add(NodeKind::Any(self.da()))),
+            '^' => Ok(self.add(NodeKind::Test(0 | self.ml()))),
+            '$' => Ok(self.add(NodeKind::Test(1 | self.ml()))),
             '\\' => self.parse_escape(),
             '(' | ')' | '[' | ']' | '{' | '}' | '*' | '+' | '?' | '|' => {
                 if self.flags.unicode {
@@ -424,10 +585,10 @@ impl<'a> Parser<'a> {
                 } else if matches!(c, '*' | '+' | '?') {
                     Err(self.err("nothing to repeat"))
                 } else {
-                    Ok(self.add(NodeKind::Char(c as u32)))
+                    Ok(self.add(NodeKind::Char(c as u32 | self.ci())))
                 }
             }
-            _ => Ok(self.add(NodeKind::Char(c as u32))),
+            _ => Ok(self.add(NodeKind::Char(c as u32 | self.ci()))),
         }
     }
 
@@ -442,18 +603,18 @@ impl<'a> Parser<'a> {
             }
             'b' => Ok(self.add(NodeKind::Test(2))),
             'B' => Ok(self.add(NodeKind::Test(3))),
-            'n' => Ok(self.add(NodeKind::Char('\n' as u32))),
-            'r' => Ok(self.add(NodeKind::Char('\r' as u32))),
-            't' => Ok(self.add(NodeKind::Char('\t' as u32))),
-            'v' => Ok(self.add(NodeKind::Char(0x0B))),
-            'f' => Ok(self.add(NodeKind::Char(0x0C))),
+            'n' => Ok(self.add(NodeKind::Char('\n' as u32 | self.ci()))),
+            'r' => Ok(self.add(NodeKind::Char('\r' as u32 | self.ci()))),
+            't' => Ok(self.add(NodeKind::Char('\t' as u32 | self.ci()))),
+            'v' => Ok(self.add(NodeKind::Char(0x0B | self.ci()))),
+            'f' => Ok(self.add(NodeKind::Char(0x0C | self.ci()))),
             'x' => {
                 let v = self.parse_hex(2)?;
-                Ok(self.add(NodeKind::Char(v)))
+                Ok(self.add(NodeKind::Char(v | self.ci())))
             }
             'u' => {
-                let v = self.parse_u()?;
-                Ok(self.add(NodeKind::Char(v)))
+                let v = self.parse_u_joined()?;
+                Ok(self.add(NodeKind::Char(v | self.ci())))
             }
             'p' | 'P' => {
                 let neg = c == 'P';
@@ -471,13 +632,25 @@ impl<'a> Parser<'a> {
                 let name = self.parse_name()?;
                 self.expect('>')?;
                 match self.names.iter().position(|x| x.as_deref() == Some(name.as_str())) {
-                    Some(idx) if idx >= 1 => Ok(self.add(NodeKind::Backref(idx as u32))),
-                    _ => Err(self.err(&format!("unknown capture group name '{name}'"))),
+                    Some(idx) if idx >= 1 => Ok(self.add(NodeKind::Backref(idx as u32 | self.ci()))),
+                    // forward reference (`\k<a>(?<a>x)`): resolve after the
+                    // whole pattern is parsed; still unresolved then the name
+                    // genuinely does not exist (ng "group name not defined")
+                    _ => {
+                        let pid = self.add(NodeKind::Backref(u32::MAX | self.ci()));
+                        self.pending_named.push((pid, name));
+                        Ok(pid)
+                    }
                 }
             }
             'c' => {
                 let cc = self.bump().ok_or_else(|| self.err("\\c at end of pattern"))?;
-                Ok(self.add(NodeKind::Char((cc.to_ascii_uppercase() as u32) & 0x1F)))
+                // ControlEscape is `\c` + ASCII letter only; `\c0`, `\c_` are
+                // SyntaxError in u/v (ng parity)
+                if !cc.is_ascii_alphabetic() && (self.flags.unicode || self.flags.unicode_sets) {
+                    return Err(self.err("invalid escape sequence in regular expression"));
+                }
+                Ok(self.add(NodeKind::Char((cc.to_ascii_uppercase() as u32) & 0x1F | self.ci())))
             }
             '0'..='9' => self.parse_backref_or_octal(c),
             _ => {
@@ -492,14 +665,76 @@ impl<'a> Parser<'a> {
                 } else if uni && c.is_alphanumeric() {
                     Err(self.err(&format!("invalid escape '\\{c}' in unicode pattern")))
                 } else {
-                    Ok(self.add(NodeKind::Char(c as u32)))
+                    Ok(self.add(NodeKind::Char(c as u32 | self.ci())))
                 }
             }
         }
     }
 
+    /// Count capture-group openings (`(` not `(?…`, plus `(?<name>`), ng
+    /// style: known before parsing so DecimalEscape range checks can
+    /// forward-reference groups that appear later in the pattern.
+    fn count_capture_groups(p: &[char]) -> usize {
+        let mut n = 0;
+        let mut i = 0;
+        while i < p.len() {
+            match p[i] {
+                '\\' => i += 2,
+                '[' => {
+                    i += 1;
+                    while i < p.len() && p[i] != ']' {
+                        i += if p[i] == '\\' { 2 } else { 1 };
+                    }
+                    i += 1;
+                }
+                '(' => {
+                    let capture = p.get(i + 1) != Some(&'?')
+                        || (p.get(i + 2) == Some(&'<')
+                            && !matches!(p.get(i + 3), Some('=') | Some('!')));
+                    if capture {
+                        n += 1;
+                    }
+                    i += 1;
+                }
+                _ => i += 1,
+            }
+        }
+        n
+    }
+
     fn parse_backref_or_octal(&mut self, first: char) -> Result<Pid, CompileError> {
         let d = first as u32 - '0' as u32;
+        if self.flags.unicode || self.flags.unicode_sets {
+            // UnicodeMode DecimalEscape: `\0` alone is NUL but `\00`/`\08`
+            // are SyntaxError (Annex B octal is sloppy-mode only); a
+            // non-zero digit run is greedy (`\11` never truncates to `\1`).
+            // Out-of-range references stay unresolved and match the empty
+            // string — this engine's documented backref contract (see the
+            // module header) — so the parse only rejects what ng rejects,
+            // the 3-digit overflow (`\100`+).
+            if d == 0 {
+                if matches!(self.peek(), Some(c) if c.is_ascii_digit()) {
+                    return Err(self.err("invalid decimal escape in unicode pattern"));
+                }
+                return Ok(self.add(NodeKind::Char(0 | self.ci())));
+            }
+            let mut num = d;
+            while let Some(c2) = self.peek() {
+                if !c2.is_ascii_digit() {
+                    break;
+                }
+                num = num.saturating_mul(10).saturating_add(c2 as u32 - '0' as u32);
+                self.i += 1;
+            }
+            // forward references are legal (`(?:\1)(a)`), so the bound is
+            // the pattern's TOTAL group count — groups that exist but have
+            // not captured yet match the empty string at runtime (live
+            // backref, ng parity)
+            if (num as usize) >= self.total_caps {
+                return Err(self.err("back reference out of range in regular expression"));
+            }
+            return Ok(self.add(NodeKind::Backref(num | self.ci())));
+        }
         if d >= 1 && (d as usize) < self.ncaps {
             let mut num = d;
             while let Some(c2) = self.peek() {
@@ -513,10 +748,10 @@ impl<'a> Parser<'a> {
                 num = cand;
                 self.i += 1;
             }
-            return Ok(self.add(NodeKind::Backref(num as u32)));
+            return Ok(self.add(NodeKind::Backref(num as u32 | self.ci())));
         }
         if d == 0 && self.flags.unicode {
-            return Ok(self.add(NodeKind::Char(0)));
+            return Ok(self.add(NodeKind::Char(0 | self.ci())));
         }
         // legacy octal (Annex B)
         let mut v = d;
@@ -533,7 +768,7 @@ impl<'a> Parser<'a> {
         if d >= 1 {
             v &= 0xFF;
         }
-        Ok(self.add(NodeKind::Char(v)))
+        Ok(self.add(NodeKind::Char(v | self.ci())))
     }
 
     fn parse_hex(&mut self, n: usize) -> Result<u32, CompileError> {
@@ -569,6 +804,39 @@ impl<'a> Parser<'a> {
         } else {
             self.parse_hex(4)
         }
+    }
+
+    /// `\uXXXX` escape with Annex B surrogate PAIR joining (`\uD834\uDC00`
+    /// in u/v compiles to the single code point U+10000 — ng/node parity).
+    /// The braced `\u{…}` form never joins; outside u/v the surrogates stay
+    /// separate code-unit members.
+    fn parse_u_joined(&mut self) -> Result<u32, CompileError> {
+        let braced = self.peek() == Some('{');
+        let v = self.parse_u()?;
+        if !(self.flags.unicode || self.flags.unicode_sets) || braced {
+            return Ok(v);
+        }
+        if !(0xD800..=0xDBFF).contains(&v) {
+            return Ok(v);
+        }
+        // tentatively read an adjacent `\uXXXX` trail surrogate
+        if self.peek() != Some('\\') || self.peek_at(1) != Some('u') || self.peek_at(2) == Some('{') {
+            return Ok(v);
+        }
+        let save = self.i;
+        self.i += 2; // '\' 'u'
+        let trail = match self.parse_hex(4) {
+            Ok(t) => t,
+            Err(_) => {
+                self.i = save;
+                return Ok(v);
+            }
+        };
+        if !(0xDC00..=0xDFFF).contains(&trail) {
+            self.i = save;
+            return Ok(v);
+        }
+        Ok(0x10000 + ((v - 0xD800) << 10) + (trail - 0xDC00))
     }
 
     fn parse_prop_name(&mut self) -> Result<String, CompileError> {
@@ -660,6 +928,14 @@ impl<'a> Parser<'a> {
                 let esc = self.bump().ok_or_else(|| self.err("\\ at end of class"))?;
                 match esc {
                     'd' | 'D' | 'w' | 'W' | 's' | 'S' => {
+                        // a ClassEscape may not be the start of a ClassRange
+                        // in u/v (`[\d-a]`, `[\s-\d]` — ng "invalid class range")
+                        if (self.flags.unicode || self.flags.unicode_sets)
+                            && self.peek() == Some('-')
+                            && !matches!(self.peek_at(1), None | Some(']'))
+                        {
+                            return Err(self.err("invalid class range"));
+                        }
                         cs.push_escape_simple(esc, &self.flags);
                         continue;
                     }
@@ -668,6 +944,12 @@ impl<'a> Parser<'a> {
                         self.expect('{')?;
                         let name = self.parse_prop_name()?;
                         self.expect('}')?;
+                        if (self.flags.unicode || self.flags.unicode_sets)
+                            && self.peek() == Some('-')
+                            && !matches!(self.peek_at(1), None | Some(']'))
+                        {
+                            return Err(self.err("invalid class range"));
+                        }
                         cs.push_property(&name, pneg, &self.flags)?;
                         continue;
                     }
@@ -678,9 +960,12 @@ impl<'a> Parser<'a> {
                     'v' => lo = 0x0B,
                     'f' => lo = 0x0C,
                     'x' => lo = self.parse_hex(2)?,
-                    'u' => lo = self.parse_u()?,
+                    'u' => lo = self.parse_u_joined()?,
                     'c' => {
                         let cc = self.bump().ok_or_else(|| self.err("\\c at end of class"))?;
+                        if !cc.is_ascii_alphabetic() && (self.flags.unicode || self.flags.unicode_sets) {
+                            return Err(self.err("invalid escape sequence in regular expression"));
+                        }
                         lo = (cc.to_ascii_uppercase() as u32) & 0x1F;
                     }
                     '0'..='9' => {
@@ -727,16 +1012,26 @@ impl<'a> Parser<'a> {
                     let esc2 = self.bump().ok_or_else(|| self.err("\\ at end of class"))?;
                     match esc2 {
                         'x' => self.parse_hex(2)?,
-                        'u' => self.parse_u()?,
+                        'u' => self.parse_u_joined()?,
                         'n' => '\n' as u32,
                         'r' => '\r' as u32,
                         't' => '\t' as u32,
                         'v' => 0x0B,
                         'f' => 0x0C,
-                        'b' => 0x08,
+                        'b' => {
+                            // `\b` is an acceptable range start only
+                            // (`[\b-x]` ok, `[\x-\b]` invalid — ng parity)
+                            if self.flags.unicode || self.flags.unicode_sets {
+                                return Err(self.err("invalid class range"));
+                            }
+                            0x08
+                        }
                         '\\' => 0x5C,
                         'c' => {
                             let cc = self.bump().ok_or_else(|| self.err("\\c at end of class"))?;
+                            if !cc.is_ascii_alphabetic() && (self.flags.unicode || self.flags.unicode_sets) {
+                                return Err(self.err("invalid escape sequence in regular expression"));
+                            }
                             (cc.to_ascii_uppercase() as u32) & 0x1F
                         }
                         _ => {
@@ -891,6 +1186,20 @@ impl RegExpData {
         if p.i != p.p.len() {
             return Err(p.err("trailing characters in pattern"));
         }
+        // forward `\k<name>` references resolve now that every group is
+        // declared (`\k<a>(?<a>x)` is legal; an unresolved name throws)
+        for (pid, name) in std::mem::take(&mut p.pending_named) {
+            match p.names.iter().position(|x| x.as_deref() == Some(name.as_str())) {
+                Some(idx) if idx >= 1 => {
+                    let ci = match p.nodes[pid as usize].kind {
+                        NodeKind::Backref(n) => n & CI_FLAG,
+                        _ => 0,
+                    };
+                    p.nodes[pid as usize].kind = NodeKind::Backref(idx as u32 | ci);
+                }
+                _ => return Err(p.err(&format!("group name not defined: '{name}'"))),
+            }
+        }
         // Fast path restricted to literals without LONE surrogate units:
         // `AdvanceStringIndex` advances by CODE POINT under `u`, so a
         // pattern half like /\udf06/u must not match mid-pair
@@ -1003,6 +1312,8 @@ fn paired_surrogates(buf: &[u16]) -> bool {
 fn collect_literal(nodes: &[Node], id: u32, buf: &mut Vec<u16>) -> bool {
     match &nodes[id as usize].kind {
         NodeKind::Empty => true,
+        // a locally case-insensitive literal disqualifies the flat scan
+        NodeKind::Char(c) if c & CI_FLAG != 0 => false,
         NodeKind::Char(c) => {
             let ch = char::from_u32(*c);
             match ch {
@@ -1119,7 +1430,8 @@ impl<'a> Matcher<'a> {
             NodeKind::Empty => self.run(rest, pos, caps),
             NodeKind::Char(c) => {
                 let (cp, w) = self.cp_at(pos)?;
-                if self.ch_eq(cp, *c) {
+                let ic = c & CI_FLAG != 0;
+                if self.ch_eq(cp, c & !CI_FLAG, ic) {
                     self.run(rest, pos + w, caps)
                 } else {
                     None
@@ -1134,9 +1446,9 @@ impl<'a> Matcher<'a> {
                     None
                 }
             }
-            NodeKind::Any => {
+            NodeKind::Any(dot_all) => {
                 let (cp, w) = self.cp_at(pos)?;
-                if self.flags.dot_all || !uni::is_line_terminator(cp) {
+                if *dot_all || !uni::is_line_terminator(cp) {
                     self.run(rest, pos + w, caps)
                 } else {
                     None
@@ -1194,14 +1506,15 @@ impl<'a> Matcher<'a> {
                     self.m(body, mk(1, pos, &rest), pos, caps)
                 }
             }
-            NodeKind::Backref(n) => {
-                let n = *n as usize;
+            NodeKind::Backref(raw) => {
+                let n = (raw & !CI_FLAG) as usize;
+                let ic = raw & CI_FLAG != 0;
                 let (s, e) = match caps.get(n).copied().flatten() {
                     Some(se) => se,
                     None => return self.run(rest, pos, caps), // unset ⇒ empty
                 };
                 let w = e - s;
-                if self.slice_eq(s, pos, w) {
+                if self.slice_eq(s, pos, w, ic) {
                     self.run(rest, pos + w, caps)
                 } else {
                     None
@@ -1295,18 +1608,18 @@ impl<'a> Matcher<'a> {
         }
     }
 
-    fn ch_eq(&self, a: u32, b: u32) -> bool {
-        a == b || (self.flags.ignore_case && uni::canonicalize(a, self.flags.unicode) == uni::canonicalize(b, self.flags.unicode))
+    fn ch_eq(&self, a: u32, b: u32, ic: bool) -> bool {
+        a == b || (ic && uni::canonicalize(a, self.flags.unicode) == uni::canonicalize(b, self.flags.unicode))
     }
 
-    fn slice_eq(&self, s: usize, at: usize, w: usize) -> bool {
+    fn slice_eq(&self, s: usize, at: usize, w: usize, ic: bool) -> bool {
         if at + w > self.input.len() || s + w > self.input.len() {
             return false;
         }
         for j in 0..w {
             let a = self.input[s + j] as u32;
             let b = self.input[at + j] as u32;
-            if a != b && !(self.flags.ignore_case && uni::canonicalize(a, self.flags.unicode) == uni::canonicalize(b, self.flags.unicode)) {
+            if a != b && !(ic && uni::canonicalize(a, self.flags.unicode) == uni::canonicalize(b, self.flags.unicode)) {
                 return false;
             }
         }
@@ -1314,11 +1627,12 @@ impl<'a> Matcher<'a> {
     }
 
     fn anchor(&self, t: u8, pos: usize) -> bool {
-        match t {
-            0 => pos == 0 || (self.flags.multiline && pos < self.input.len() && uni::is_line_terminator(self.input[pos - 1] as u32)),
+        let multiline = t & ML_FLAG != 0;
+        match t & 3 {
+            0 => pos == 0 || (multiline && pos < self.input.len() && uni::is_line_terminator(self.input[pos - 1] as u32)),
             1 => {
                 pos == self.input.len()
-                    || (self.flags.multiline && pos < self.input.len() && uni::is_line_terminator(self.input[pos] as u32))
+                    || (multiline && pos < self.input.len() && uni::is_line_terminator(self.input[pos] as u32))
             }
             2 => self.is_word_at(pos) != self.is_word_at(pos.saturating_sub(1)) || (pos == 0 && self.is_word_at(0)),
             _ => self.is_word_at(pos.saturating_sub(1)) == self.is_word_at(pos),
