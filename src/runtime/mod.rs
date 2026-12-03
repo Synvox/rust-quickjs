@@ -367,7 +367,7 @@ fn eval_script_inner(cx: &mut Context, src: &str, filename: &str) -> JsResult<JS
 fn ns_getter(cx: &mut Context, _this: JSValue, _args: &[JSValue], f: JSObject) -> JsResult<JSValue> {
     let d = cx.fn_data(f);
     let name: Rc<str> = match &d {
-        JSValue::Str(s) => s.rc(),
+        JSValue::Str(s) => s.rc().clone(),
         _ => Rc::from(""),
     };
     let env = cx.fn_env(f).ok_or_else(|| JsError::type_err("detached namespace"))?;
@@ -381,7 +381,7 @@ fn ns_getter(cx: &mut Context, _this: JSValue, _args: &[JSValue], f: JSObject) -
 fn ns_star_getter(cx: &mut Context, _this: JSValue, _args: &[JSValue], f: JSObject) -> JsResult<JSValue> {
     let d = cx.fn_data(f);
     let name: Rc<str> = match &d {
-        JSValue::Str(s) => s.rc(),
+        JSValue::Str(s) => s.rc().clone(),
         _ => Rc::from(""),
     };
     let home = cx.fn_home(f).ok_or_else(|| JsError::type_err("detached star namespace"))?;

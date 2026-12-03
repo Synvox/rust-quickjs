@@ -920,8 +920,8 @@ fn m_slice(cx: &mut Context, this: JSValue, a: &[JSValue], _f: JSObject) -> JsRe
             Some(r) => r,
             None => return Ok(JSValue::Str(JsStr::from_ascii(Rc::from("")))),
         };
-        // ASCII byte bounds == unit bounds: window the parent buffer, O(1)
-        return Ok(JSValue::Str(src.ascii_sub(st, e)));
+        let sub: Rc<str> = Rc::from(&src.as_str()[st..e]);
+        return Ok(JSValue::Str(JsStr::from_ascii(sub)));
     }
     let su = units(src.as_ref());
     let len = su.len() as f64;
@@ -948,7 +948,26 @@ fn m_slice(cx: &mut Context, this: JSValue, a: &[JSValue], _f: JSObject) -> JsRe
 
 fn m_substring(cx: &mut Context, this: JSValue, a: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
     let src = this_string(cx, this)?;
-    let len = src.ulen();
+    // ASCII byte bounds == unit bounds: slice the `str` directly instead of
+    // materializing the UTF-16 unit buffer per call
+    if src.is_ascii() {
+        let t = src.as_str();
+        let len = t.len();
+        let s0 = arg_int(cx, a.first())?;
+        let mut st = if s0.is_nan() || s0 < 0.0 { 0usize } else { (s0 as usize).min(len) };
+        let e0 = arg_int(cx, a.get(1))?;
+        let mut e = match a.get(1) {
+            None | Some(JSValue::Undefined) => len,
+            _ if e0.is_nan() || e0 < 0.0 => 0,
+            _ => (e0 as usize).min(len),
+        };
+        if st > e {
+            std::mem::swap(&mut st, &mut e);
+        }
+        return Ok(JSValue::Str(JsStr::from_ascii(Rc::from(&t[st..e]))));
+    }
+    let su = units(src.as_str());
+    let len = su.len();
     let s0 = arg_int(cx, a.first())?;
     let mut st = if s0.is_nan() || s0 < 0.0 { 0usize } else { (s0 as usize).min(len) };
     let e0 = arg_int(cx, a.get(1))?;
@@ -960,16 +979,28 @@ fn m_substring(cx: &mut Context, this: JSValue, a: &[JSValue], _f: JSObject) -> 
     if st > e {
         std::mem::swap(&mut st, &mut e);
     }
-    if src.is_ascii() {
-        return Ok(JSValue::Str(src.ascii_sub(st, e)));
-    }
-    let su = units(src.as_str());
     Ok(s(&su[st..e]))
 }
 
 fn m_substr(cx: &mut Context, this: JSValue, a: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
     let src = this_string(cx, this)?;
-    let len = src.ulen();
+    if src.is_ascii() {
+        let t = src.as_str();
+        let len = t.len();
+        let s0 = arg_int(cx, a.first())?;
+        let st = if s0.is_nan() {
+            0usize
+        } else if s0 < 0.0 {
+            ((len as f64) + s0).max(0.0) as usize
+        } else {
+            (s0 as usize).min(len)
+        };
+        let ee = arg_int(cx, a.get(1))?;
+        let n = if ee.is_nan() || ee <= 0.0 { 0usize } else { (ee as usize).min(len - st) };
+        return Ok(JSValue::Str(JsStr::from_ascii(Rc::from(&t[st..st + n]))));
+    }
+    let su = units(src.as_ref());
+    let len = su.len();
     let s0 = arg_int(cx, a.first())?;
     let st = if s0.is_nan() {
         0usize
@@ -980,10 +1011,6 @@ fn m_substr(cx: &mut Context, this: JSValue, a: &[JSValue], _f: JSObject) -> JsR
     };
     let ee = arg_int(cx, a.get(1))?;
     let n = if ee.is_nan() || ee <= 0.0 { 0usize } else { (ee as usize).min(len - st) };
-    if src.is_ascii() {
-        return Ok(JSValue::Str(src.ascii_sub(st, st + n)));
-    }
-    let su = units(src.as_ref());
     Ok(s(&su[st..st + n]))
 }
 

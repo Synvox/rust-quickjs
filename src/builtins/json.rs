@@ -473,7 +473,7 @@ fn internalize(cx: &mut Context, reviver: JSValue, holder: JSValue, key: &str, h
                 .own_keys(o)
                 .into_iter()
                 .filter_map(|k| match k {
-                    JSValue::Str(s) => Some(s.rc()),
+                    JSValue::Str(s) => Some(s.rc().clone()),
                     _ => None,
                 })
                 .collect();
@@ -543,10 +543,10 @@ fn json_stringify(cx: &mut Context, _this: JSValue, args: &[JSValue], _f: JSObje
             for i in 0..n {
                 let it = cx.get(JSValue::Object(ro), JSValue::uint(i))?;
                 let s: Option<Rc<str>> = match it {
-                    JSValue::Str(s) => Some(s.rc()),
+                    JSValue::Str(s) => Some(s.rc().clone()),
                     JSValue::Number(n) => Some(Rc::from(crate::number::to_js_string(n).as_str())),
                     JSValue::Object(oo) => match cx.heap.get(oo) {
-                        Some(ObjectData::Wrapper { prim: JSValue::Str(s), .. }) => Some(s.rc()),
+                        Some(ObjectData::Wrapper { prim: JSValue::Str(s), .. }) => Some(s.rc().clone()),
                         Some(ObjectData::Wrapper { prim: JSValue::Number(n), .. }) => {
                             Some(Rc::from(crate::number::to_js_string(*n).as_str()))
                         }
@@ -673,7 +673,7 @@ fn emit_container(cx: &mut Context, st: &mut StrCtx, o: JSObject, indent: &str, 
             .own_keys_trap(o, true)?
             .into_iter()
             .filter_map(|k| match k {
-                JSValue::Str(s) => Some(s.rc()),
+                JSValue::Str(s) => Some(s.rc().clone()),
                 _ => None,
             })
             .collect(),

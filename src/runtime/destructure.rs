@@ -212,7 +212,7 @@ pub fn leftover(cx: &mut Context, src: JSObject, used: &[HeapKey]) -> JsResult<J
         let hk = match &k {
             JSValue::Str(s) => match crate::object::canonical_index(s) {
                 Some(i) => HeapKey::Index(i),
-                None => HeapKey::Atom(cx.intern_rc(s.rc())),
+                None => HeapKey::Atom(cx.intern_rc(s.rc().clone())),
             },
             JSValue::Symbol(sym) | JSValue::Object(sym) => HeapKey::Symbol(*sym),
             _ => continue,
