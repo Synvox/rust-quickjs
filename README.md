@@ -122,7 +122,7 @@ Last full run on this machine (M-series, 8 workers):
 
 | | pass | fail | skip | total |
 |---|---:|---:|---:|---:|
-| language + built-ins | 22 445 | 6 887 | 18 327 | 47 708 |
+| language + built-ins | 22 449 | 6 883 | 18 327 | 47 708 |
 
 Skips are honest, not silent: generator/`async`/`await` body tests,
 `error-stack-accessor` (node lacks the accessor too),
@@ -137,27 +137,39 @@ plus spec-edge descriptor-ordering tests still under triage.
 `tests/microbench.js` (quickjs-ng's own benchmark, same script both
 engines), ns/iteration, lower is better:
 
+Both engines run the same script from the same machine, measured on one
+clock, in one sitting; ns per iteration:
+
 | bench | quickjs-ng | rust-quickjs | ratio |
 |---|---:|---:|---:|
-| empty_loop | 10.0 | 50 | 5× |
-| prop_read | 5.0 | 100 | 20× |
-| prop_write | 5.0 | 50 | 10× |
-| func_call | 12.5 | 250 | 20× |
-| int_arith | 10.0 | 100 | 10× |
-| array_read | 5.0 | 200 | 40× |
-| array_for_of | 10.0 | 200 | 20× |
-| string_concat1 | 40.0 | 400 | 10× |
-| string_slice1 | 40.0 | 2000 | 50× |
-| map_set | 100.0 | 1000 | 10× |
-| regexp_ascii | 100.0 | 2100 | 21× |
-| **total (57 benches)** | **3245** | **32 409** | **10.0×** |
+| empty_loop | 11.2 | 66 | 5.9× |
+| int_arith | 13.8 | 140 | 10.2× |
+| prop_read | 9.3 | 114 | 12.3× |
+| prop_write | 5.7 | 98 | 17.3× |
+| global_read | 6.1 | 96 | 15.8× |
+| func_call | 19.1 | 328 | 17.2× |
+| array_read | 7.3 | 223 | 30.4× |
+| array_write | 6.9 | 223 | 32.2× |
+| array_for_of | 23.2 | 245 | 10.6× |
+| typed_array_read | 10.4 | 245 | 23.6× |
+| string_concat1 | 55.3 | 457 | 8.3× |
+| string_slice1 | 42.0 | 2934 | 69.8× |
+| float_to_string | 163.5 | 349 | 2.1× |
+| map_set | 146.3 | 1074 | 7.3× |
+| map_delete | 152.2 | 1081 | 7.1× |
+| weak_map_set | 63.8 | 1101 | 17.2× |
+| weak_map_delete | 154.0 | 1684 | 10.9× |
+| regexp_ascii | 159.6 | 2096 | 13.1× |
+| **total (48 matched benches)** | **4199** | **33 984** | **8.1×** |
 
 An interpreted tree-walker against an optimized bytecode VM; the ratios are
 the honest cost of zero-FFI pure-Rust. The gap is narrowing batch by batch
 (profiled + fixed: LTO, `Number`/`Number` arithmetic fast path, single-walk
-scope access, in-place own-slot writes, native for-of step). Remaining
-hotspots: UTF-16 string model on slices (`string_slice*`), the regexp
-engine, and linear-scan collections.
+scope access, in-place own-slot writes, native for-of step, O(1)
+collection indexes). The collection benches now sit on a ~1 µs floor that is
+native-call dispatch, not lookup — that is the next target, along with the
+UTF-16 string model on slices (`string_slice*`, still 35–107×) and the
+regexp engine.
 
 ## Design notes
 

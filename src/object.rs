@@ -69,6 +69,67 @@ pub type FxBuildHasher = BuildHasherDefault<FxHasher>;
 /// the hot property-index map type
 pub type FxMap<K, V> = HashMap<K, V, FxBuildHasher>;
 
+/// Hash-key for Map/Set indexes: JS SameValueZero over primitives
+/// (NaN equals NaN, ±0 collapse), identity over objects and symbols
+/// (a symbol's identity IS its wrapper `JSObject`).
+#[derive(Clone, Debug)]
+pub struct CollKey {
+    tag: u8,
+    /// Number: bit pattern; Object/Symbol: heap handle; Str: ptr; other: 0
+    bits: u64,
+    /// string content only (Str keys; empty otherwise)
+    s: Option<Rc<str>>,
+}
+
+impl CollKey {
+    #[inline]
+    pub fn from(v: &JSValue) -> CollKey {
+        match v {
+            JSValue::Undefined => CollKey { tag: 0, bits: 0, s: None },
+            JSValue::Null => CollKey { tag: 1, bits: 0, s: None },
+            JSValue::Bool(b) => CollKey { tag: 2, bits: *b as u64, s: None },
+            JSValue::Number(n) => {
+                // SameValueZero: NaN is one key, +0 and −0 are the same key
+                let n = if n.is_nan() { f64::NAN } else { n + 0.0 };
+                CollKey { tag: 3, bits: n.to_bits(), s: None }
+            }
+            JSValue::Str(s) => CollKey { tag: 4, bits: 0, s: Some(s.clone()) },
+            JSValue::Symbol(o) | JSValue::Object(o) => {
+                CollKey { tag: if matches!(v, JSValue::Symbol(_)) { 5 } else { 6 }, bits: (o.idx as u64) << 32 | o.gen as u64, s: None }
+            }
+        }
+    }
+}
+
+impl PartialEq for CollKey {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        if self.tag != other.tag || self.bits != other.bits {
+            return false;
+        }
+        // strings that share a pointer are equal; distinct pointers still
+        // need a content compare (interning is not identity-guaranteed)
+        match (&self.s, &other.s) {
+            (Some(a), Some(b)) => Rc::ptr_eq(a, b) || a.as_ref() == b.as_ref(),
+            _ => true,
+        }
+    }
+}
+impl Eq for CollKey {}
+
+impl std::hash::Hash for CollKey {
+    #[inline]
+    fn hash<H: std::hash::Hasher>(&self, st: &mut H) {
+        st.write_u8(self.tag);
+        st.write_u64(self.bits);
+        // string keys hash by content: two distinct Rc allocations of the
+        // same text MUST land in the same bucket
+        if let Some(s) = &self.s {
+            s.hash(st);
+        }
+    }
+}
+
 /// Copyable object handle: slot index + generation.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub struct JSObject {
@@ -599,9 +660,17 @@ pub enum ObjectData {
     SymbolObj { desc: Option<Rc<str>>, proto: JSObject },
     Date { shape: Shape, proto: Option<JSObject>, props: PropMap, time: f64 },
     RegExp { shape: Shape, proto: Option<JSObject>, props: PropMap, source: Rc<str>, flags: Rc<str>, re: Option<Rc<crate::regexp::RegExpData>> },
-    Map { shape: Shape, proto: Option<JSObject>, props: PropMap, entries: Vec<(JSValue, JSValue)> },
-    Set { shape: Shape, proto: Option<JSObject>, props: PropMap, entries: Vec<JSValue> },
-    Weak { shape: Shape, proto: Option<JSObject>, props: PropMap },
+    /// Map/Set payloads: insertion-ordered slot list with tombstones (spec
+    /// record list: delete marks the slot empty, list length stays; the
+    /// live index turns key probes into O(1)). `size` counts live entries.
+    Map { shape: Shape, proto: Option<JSObject>, props: PropMap, entries: Vec<Option<(JSValue, JSValue)>>, index: FxMap<CollKey, usize>, size: usize },
+    Set { shape: Shape, proto: Option<JSObject>, props: PropMap, entries: Vec<Option<JSValue>>, index: FxMap<CollKey, usize>, size: usize },
+    /// Weak collections: `props["$entries"]` holds the `[key, value]` pair
+    /// array (hidden); `windex` maps weak-key identity (object/symbol
+    /// handle) to its slot, making get/set/has/delete O(1). Weak
+    /// collections have no iteration or size, so slot order is unobservable
+    /// and deletes swap-remove instead of tombstoning.
+    Weak { shape: Shape, proto: Option<JSObject>, props: PropMap, windex: FxMap<u64, usize> },
     ArrayBuffer { shape: Shape, proto: Option<JSObject>, props: PropMap, data: BufferData },
     TypedArray { shape: Shape, proto: Option<JSObject>, props: PropMap, view: View },
     DataView { shape: Shape, proto: Option<JSObject>, props: PropMap, view: View },
