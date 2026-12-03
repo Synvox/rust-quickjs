@@ -1652,13 +1652,25 @@ impl Context {
             JSValue::Object(o) if matches!(self.heap.get(o), Some(ObjectData::SymbolObj { .. })) => {
                 Ok(PropKey::Symbol(o))
             }
+            // string keys are already canonical (spec ToPropertyKey of a
+            // String is the string): reuse the Rc directly — `Atom` compares
+            // by content (ptr fast path), so skipping the intern table costs
+            // no correctness and removes a hash-probe from every access
+            // (profiled hottest literal-key path)
+            JSValue::Str(s) => {
+                if let Some(i) = canonical_index(&s) {
+                    Ok(PropKey::Index(i))
+                } else {
+                    Ok(PropKey::Atom(crate::value::Atom(s)))
+                }
+            }
             // number keys canonicalize to their string form (array indices)
             JSValue::Number(n) => {
                 let s = crate::number::to_js_string(n);
                 if let Some(i) = canonical_index(&s) {
                     Ok(PropKey::Index(i))
                 } else {
-                    Ok(PropKey::Atom(self.intern(&s)))
+                    Ok(PropKey::Atom(crate::value::Atom(Rc::from(s.as_str()))))
                 }
             }
             _ => {

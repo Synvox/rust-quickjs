@@ -1132,6 +1132,36 @@ fn eval_update(cx: &mut Context, ec: &mut ExecCtx, prefix: bool, inc: bool, arg:
 // ——— binary ———
 
 fn binary_op(cx: &mut Context, op: BinaryOp, l: JSValue, r: JSValue) -> JsResult<JSValue> {
+    // fast path: two canonical numbers skip the double to_primitive walk and
+    // the string branch (profiled: hottest arithmetic in loops)
+    if let (JSValue::Number(a), JSValue::Number(b)) = (&l, &r) {
+        let (a, b) = (*a, *b);
+        return Ok(match op {
+            BinaryOp::Add => JSValue::number(a + b),
+            BinaryOp::Sub => JSValue::number(a - b),
+            BinaryOp::Mul => JSValue::number(a * b),
+            BinaryOp::Div => JSValue::number(a / b),
+            BinaryOp::Mod => JSValue::number(a % b),
+            BinaryOp::Pow => JSValue::number(a.powf(b)),
+            BinaryOp::Lt => JSValue::from(a < b),
+            BinaryOp::Le => JSValue::from(a <= b),
+            BinaryOp::Gt => JSValue::from(a > b),
+            BinaryOp::Ge => JSValue::from(a >= b),
+            BinaryOp::Eq | BinaryOp::Seq => JSValue::from(a == b),
+            BinaryOp::Ne | BinaryOp::SNe => JSValue::from(a != b),
+            BinaryOp::Shl => JSValue::number((crate::number::to_int32(a) << (crate::number::to_uint32(b) & 31)) as f64),
+            BinaryOp::Shr => JSValue::number(crate::number::to_int32(a).wrapping_shr(crate::number::to_uint32(b) & 31) as f64),
+            BinaryOp::Ushr => JSValue::number(((crate::number::to_uint32(a) as u64) >> (crate::number::to_uint32(b) & 31)) as f64),
+            BinaryOp::BitAnd => JSValue::number((crate::number::to_int32(a) & crate::number::to_int32(b)) as f64),
+            BinaryOp::BitOr => JSValue::number((crate::number::to_int32(a) | crate::number::to_int32(b)) as f64),
+            BinaryOp::BitXor => JSValue::number((crate::number::to_int32(a) ^ crate::number::to_int32(b)) as f64),
+            _ => return binary_op_general(cx, op, l, r),
+        });
+    }
+    binary_op_general(cx, op, l, r)
+}
+
+fn binary_op_general(cx: &mut Context, op: BinaryOp, l: JSValue, r: JSValue) -> JsResult<JSValue> {
     match op {
         BinaryOp::Add => {
             let lp = cx.to_primitive(l, PreferredType::Default)?;

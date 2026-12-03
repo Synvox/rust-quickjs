@@ -172,13 +172,17 @@ impl Environment {
         match &self.parent {
             Some(p) => p.get(cx, name),
             None => {
-                // root: global object is the outermost scope
+                // root: global object is the outermost scope. ONE chain walk
+                // (profiled: `has`+`get` walked it twice per global read);
+                // accessors get the global as receiver, spec 9.1.9.1.2
                 let g = cx.realm().global;
-                let k = JSValue::from(name.as_str());
-                if cx.has(JSValue::Object(g), k.clone())? {
-                    cx.get(JSValue::Object(g), k)
-                } else {
-                    Err(JsError::reference_err(format!("'{}' is not defined", name.as_str())))
+                let k = crate::object::PropKey::from_atom(name.clone());
+                match cx.find_own(g, &k) {
+                    Some((_, Prop::Data { value, .. })) => Ok(value),
+                    Some((_, Prop::Accessor { get, .. })) if !get.is_undefined() => {
+                        cx.call(get, JSValue::Object(g), &[])
+                    }
+                    _ => Err(JsError::reference_err(format!("'{}' is not defined", name.as_str()))),
                 }
             }
         }

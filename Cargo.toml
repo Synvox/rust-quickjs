@@ -13,3 +13,8 @@ path = "src/bin/qjs.rs"
 
 [profile.release]
 opt-level = 3
+# whole-program optimization pays off on a tree-walking interpreter: the
+# hot recursive eval loops inline across module boundaries (measured:
+# loop/props benchmarks). Keep build time bounded with thin-local LTO.
+lto = "thin"
+codegen-units = 1
