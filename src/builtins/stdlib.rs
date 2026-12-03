@@ -22,7 +22,7 @@ use crate::builtins::{attach_ctor, def_getter};
 use crate::context::{Context, NativeFn, Realm};
 use crate::error::{JsError, JsResult};
 use crate::object::*;
-use crate::value::{Atom, JSValue};
+use crate::value::{JsStr,Atom, JSValue};
 use std::rc::Rc;
 
 /// `(name, CODE_NAME)` in spec index order; the index+1 *is* the legacy code.

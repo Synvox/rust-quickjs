@@ -27,7 +27,7 @@ use std::rc::Rc;
 
 use crate::error::{JsError, JsResult};
 use crate::object::{JSObject, ObjectData, ObjKind, Prop, PropFlags, PropKey, Shape};
-use crate::value::{Atom, JSValue};
+use crate::value::{JsStr,Atom, JSValue};
 
 pub fn install(cx: &mut Context, realm: &mut Realm) {
     // class-style ctor: `new Proxy(t, h)` only — a plain call raises
@@ -130,7 +130,7 @@ pub(crate) fn is_proxy(cx: &Context, o: JSObject) -> bool {
 /// Canonical property-key value for trap arguments ("a", "0", Symbol).
 pub(crate) fn key_value(k: &PropKey) -> JSValue {
     match k {
-        PropKey::Atom(a) => JSValue::Str(a.0.clone()),
+        PropKey::Atom(a) => JSValue::Str(JsStr::new(a.0.clone())),
         PropKey::Index(i) => JSValue::from(std::rc::Rc::<str>::from(i.to_string().as_str())),
         PropKey::Symbol(s) => JSValue::Symbol(*s),
     }

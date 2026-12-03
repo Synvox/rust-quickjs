@@ -1,7 +1,7 @@
 //! Errors: thrown JS values, control-flow signals, engine result type.
 
 use crate::runtime::Flow;
-use crate::value::JSValue;
+use crate::value::{JSValue, JsStr};
 use std::fmt;
 
 /// A thrown JS value (`throw <anything>`).

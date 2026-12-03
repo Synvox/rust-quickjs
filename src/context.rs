@@ -5,7 +5,7 @@
 use crate::error::{JsError, JsResult};
 use crate::object::*;
 use crate::runtime::Environment;
-use crate::value::{Atom, JSValue};
+use crate::value::{JsStr,Atom, JSValue};
 use std::rc::Rc;
 
 /// native fn signature: (`this`, args, the-function-object).

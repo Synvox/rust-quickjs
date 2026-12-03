@@ -72,7 +72,7 @@ pub enum JSValue {
     /// IEEE-754 double: integers, -0.0, NaN, infinities.
     Number(f64),
     /// String primitive.
-    Str(Rc<str>),
+    Str(JsStr),
     /// Symbol primitive (symbols are heap objects, refcounted).
     Symbol(JSObject),
     /// Any heap object: ordinary, function, array, error, wrapper, exotic.

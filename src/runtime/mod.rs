@@ -5,7 +5,7 @@ use crate::ast::{AssignTarget, ExportDecl, Expr, Program, Stmt, VarKind};
 use crate::context::Context;
 use crate::error::{JsError, JsResult};
 use crate::object::{FnBody, JSObject, Prop, PropFlags, PropKey};
-use crate::value::{Atom, JSValue};
+use crate::value::{JsStr,Atom, JSValue};
 use std::cell::RefCell;
 use std::rc::Rc;
 

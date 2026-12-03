@@ -47,7 +47,7 @@ use crate::runtime::destructure::{
 use crate::runtime::{
     hoist_var_scope, make_function, Environment, ExecCtx, Flow, PreferredType, SlotKind, VarSlot,
 };
-use crate::value::{Atom, JSValue};
+use crate::value::{JsStr,Atom, JSValue};
 use std::cell::Cell;
 use std::rc::Rc;
 

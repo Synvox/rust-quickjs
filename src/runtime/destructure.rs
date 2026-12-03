@@ -22,7 +22,7 @@ use crate::context::Context;
 use crate::error::{JsError, JsResult};
 use crate::object::{ObjectData, Prop, PropFlags, PropKey as HeapKey, JSObject};
 use crate::runtime::{Environment, ExecCtx, SlotKind, VarSlot};
-use crate::value::{Atom, JSValue};
+use crate::value::{JsStr,Atom, JSValue};
 use std::rc::Rc;
 
 /// How pattern leaves take their value.

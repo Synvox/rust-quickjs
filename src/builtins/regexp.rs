@@ -4,7 +4,7 @@ use crate::context::{Context, Realm};
 use crate::error::{JsError, JsResult};
 use crate::object::*;
 use crate::regexp::{self, LreFlags, MatchInfo, RegExpData};
-use crate::value::JSValue;
+use crate::value::{JSValue, JsStr};
 use std::rc::Rc;
 
 pub fn install(cx: &mut Context, realm: &mut Realm) {
