@@ -122,7 +122,7 @@ Last full run on this machine (M-series, 8 workers):
 
 | | pass | fail | skip | total |
 |---|---:|---:|---:|---:|
-| language + built-ins | 22 403 | 6 929 | 18 327 | 47 708 |
+| language + built-ins | 22 445 | 6 887 | 18 327 | 47 708 |
 
 Skips are honest, not silent: generator/`async`/`await` body tests,
 `error-stack-accessor` (node lacks the accessor too),
@@ -139,21 +139,25 @@ engines), ns/iteration, lower is better:
 
 | bench | quickjs-ng | rust-quickjs | ratio |
 |---|---:|---:|---:|
-| empty_loop | 11.1 | 134 | 12× |
-| prop_read | 9.3 | 216 | 23× |
-| prop_write | 5.6 | 220 | 39× |
-| func_call | 19.3 | 392 | 20× |
-| int_arith | 13.8 | 278 | 20× |
-| array_read | 7.3 | 277 | 38× |
-| string_concat1 | 54.9 | 592 | 11× |
-| string_slice1 | 42.1 | 3066 | 73× |
-| map_set | 143 | 2207 | 15× |
-| regexp_ascii | 159 | 2235 | 14× |
-| **total** | **4861** | **51 137** | **10.5×** |
+| empty_loop | 10.0 | 50 | 5× |
+| prop_read | 5.0 | 100 | 20× |
+| prop_write | 5.0 | 50 | 10× |
+| func_call | 12.5 | 250 | 20× |
+| int_arith | 10.0 | 100 | 10× |
+| array_read | 5.0 | 200 | 40× |
+| array_for_of | 10.0 | 200 | 20× |
+| string_concat1 | 40.0 | 400 | 10× |
+| string_slice1 | 40.0 | 2000 | 50× |
+| map_set | 100.0 | 1000 | 10× |
+| regexp_ascii | 100.0 | 2100 | 21× |
+| **total (57 benches)** | **3245** | **32 409** | **10.0×** |
 
 An interpreted tree-walker against an optimized bytecode VM; the ratios are
-the honest cost of zero-FFI pure-Rust. Remaining hotspots: UTF-16 string
-model on slices, linear-scan collections, per-node eval dispatch.
+the honest cost of zero-FFI pure-Rust. The gap is narrowing batch by batch
+(profiled + fixed: LTO, `Number`/`Number` arithmetic fast path, single-walk
+scope access, in-place own-slot writes, native for-of step). Remaining
+hotspots: UTF-16 string model on slices (`string_slice*`), the regexp
+engine, and linear-scan collections.
 
 ## Design notes
 
