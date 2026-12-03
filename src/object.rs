@@ -215,6 +215,12 @@ impl PropMap {
         self.index.get(k).map(|&i| &self.entries[i].1)
     }
 
+    #[inline]
+    pub fn get_mut(&mut self, k: &PropKey) -> Option<&mut Prop> {
+        let i = *self.index.get(k)?;
+        self.entries.get_mut(i).map(|e| &mut e.1)
+    }
+
     pub fn set(&mut self, k: PropKey, p: Prop) {
         match self.index.get(&k).copied() {
             Some(i) => self.entries[i].1 = p,
@@ -723,6 +729,30 @@ impl Heap {
             | ObjectData::Promise { props, .. } => props.get(k),
             ObjectData::Proxy { target, .. } => self.own_prop(*target, k),
             ObjectData::SymbolObj { .. } | ObjectData::Dead => None,
+        }
+    }
+
+    /// Mutable own-slot view. `set_obj_key`'s hot write path uses this to
+    /// overwrite a writable data slot's value in place — no `Prop` clone,
+    /// no re-index through `define` (the flag-preserving semantics are the
+    /// same: only the value moves).
+    pub fn own_prop_mut(&mut self, o: JSObject, k: &PropKey) -> Option<&mut Prop> {
+        match self.get_mut(o)? {
+            ObjectData::Ordinary { props, .. }
+            | ObjectData::Array { props, .. }
+            | ObjectData::Function { props, .. }
+            | ObjectData::Error { props, .. }
+            | ObjectData::Wrapper { props, .. }
+            | ObjectData::Date { props, .. }
+            | ObjectData::RegExp { props, .. }
+            | ObjectData::Map { props, .. }
+            | ObjectData::Set { props, .. }
+            | ObjectData::Weak { props, .. }
+            | ObjectData::ArrayBuffer { props, .. }
+            | ObjectData::TypedArray { props, .. }
+            | ObjectData::DataView { props, .. }
+            | ObjectData::Promise { props, .. } => props.get_mut(k),
+            _ => None,
         }
     }
 

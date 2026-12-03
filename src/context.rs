@@ -1273,20 +1273,25 @@ impl Context {
                 _ => {}
             }
         }
-        let own = self.heap.own_prop(o, k).cloned();
-        if let Some(Prop::Data { flags, .. }) = &own {
-            if !flags.writable {
-                return if strict { Err(JsError::type_err("Cannot assign to read only property")) } else { Ok(()) };
+        // own slot: ONE mutable probe decides both arms (data: move the
+        // value in place keeping flags; accessor: run the setter)
+        match self.heap.own_prop_mut(o, k) {
+            Some(Prop::Data { value: slot, flags }) => {
+                if !flags.writable {
+                    return if strict { Err(JsError::type_err("Cannot assign to read only property")) } else { Ok(()) };
+                }
+                *slot = value;
+                return Ok(());
             }
-            self.define(o, k.clone(), Prop::data(value, *flags));
-            return Ok(());
-        }
-        if let Some(Prop::Accessor { set, .. }) = &own {
-            if set.is_undefined() {
-                return if strict { Err(JsError::type_err("Cannot set property with no setter")) } else { Ok(()) };
+            Some(Prop::Accessor { set, .. }) => {
+                let set = set.clone();
+                if set.is_undefined() {
+                    return if strict { Err(JsError::type_err("Cannot set property with no setter")) } else { Ok(()) };
+                }
+                self.call(set, JSValue::Object(o), &[value])?;
+                return Ok(());
             }
-            self.call(set.clone(), JSValue::Object(o), &[value])?;
-            return Ok(());
+            None => {}
         }
         // OrdinarySet (spec 10.4.4.5 step 4): walk the proto chain; a
         // Proxy ancestor's [[Set]] is RECURSED into (its trap must run — a
