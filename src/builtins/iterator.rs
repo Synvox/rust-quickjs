@@ -9,7 +9,7 @@
 
 use crate::context::{Context, NativeFn, Realm};
 use crate::error::{JsError, JsResult};
-use crate::object::{JSObject, ObjKind, ObjectData, Prop, PropFlags, PropKey, PropMap, Shape};
+use crate::object::{FnFlavor, JSObject, ObjKind, ObjectData, Prop, PropFlags, PropKey, PropMap, Shape};
 use crate::value::{Atom, JSValue};
 use std::rc::Rc;
 
@@ -40,12 +40,17 @@ pub fn iterator_proto(cx: &Context) -> JSObject {
 }
 
 /// `IteratorResult` step object `{done, value}` (ordinary, fresh per call).
+/// Built in one shot: the two slots go straight into the `PropMap` at
+/// alloc, no define round-trips (profiled hot: allocated every iteration).
 pub fn iterator_result(cx: &mut Context, done: bool, value: JSValue) -> JSValue {
-    let o = cx.new_plain().as_object().unwrap();
-    let kd = key(cx, "done");
-    let kv = key(cx, "value");
-    cx.define_value(o, kd, JSValue::Bool(done), PropFlags::DEFAULT);
-    cx.define_value(o, kv, value, PropFlags::DEFAULT);
+    let mut props = PropMap::new();
+    props.set(PropKey::from_atom(Atom::from("done")), Prop::data(JSValue::Bool(done), PropFlags::DEFAULT));
+    props.set(PropKey::from_atom(Atom::from("value")), Prop::data(value, PropFlags::DEFAULT));
+    let o = cx.heap.alloc(ObjectData::Ordinary {
+        shape: Shape::new(ObjKind::Ordinary, Atom::from("Object")),
+        proto: Some(cx.realm().object_proto),
+        props,
+    });
     JSValue::Object(o)
 }
 
@@ -100,7 +105,95 @@ fn iter_self(
     Ok(this)
 }
 
-fn simple_iter_next(
+/// Outcome of the native values-iterator probe (tri-state: a plain
+/// `Option<JSValue>` cannot tell "done" from "not ours, use generic path").
+pub(crate) enum NativeStep {
+    /// produced a value
+    Value(JSValue),
+    /// the iterator is exhausted (authoritative)
+    Done,
+    /// not our native values-iterator, or its shape was tampered with —
+    /// the caller must run the generic `next` invocation
+    Generic,
+}
+
+/// Native values-iterator fast step for `Context::iter_step_rec`: when the
+/// captured `next` is *this* engine's array-iterator function (fn-pointer
+/// identity pins the semantics; the kind lives in the function's `$data`
+/// slot), advance the `$idx` cursor and read the dense element directly —
+/// no call frame, no `{done,value}` object. keys yields the index; entries
+/// and foreign/tampered shapes answer `Generic`.
+pub(crate) fn values_iter_step(cx: &mut Context, it: JSObject, next: &JSValue) -> NativeStep {
+    let nf = match next {
+        JSValue::Object(o) => *o,
+        _ => return NativeStep::Generic,
+    };
+    // resolve (fn-pointer, kind) with all heap borrows closed first
+    let fast = match cx.heap.get(nf) {
+        Some(ObjectData::Function { func: fd, .. }) => match &fd.flavor {
+            FnFlavor::Native { call, .. } => {
+                let p = *call as usize;
+                if p == simple_iter_next as usize {
+                    Some(true)
+                } else if p == crate::builtins::array::iter_next as usize {
+                    Some(matches!(&cx.fn_data(nf), JSValue::Str(s) if &**s == "values") || cx.fn_data(nf).is_undefined())
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        },
+        _ => None,
+    };
+    if fast != Some(true) {
+        return NativeStep::Generic;
+    }
+    // iterator itself: $arr/$idx hidden slots; if either is missing or the
+    // shape changed (user tampered), fall back to the generic invocation
+    let (arr, idx) = match cx.heap.get(it) {
+        Some(ObjectData::Ordinary { props, .. }) => {
+            let a = match props.get(&hkey("$arr")) {
+                Some(Prop::Data { value: v, .. }) => v.clone(),
+                _ => return NativeStep::Done,
+            };
+            let i = match props.get(&hkey("$idx")) {
+                Some(Prop::Data { value: v, .. }) => match v.as_number() {
+                    Some(n) => n,
+                    None => return NativeStep::Done,
+                },
+                _ => return NativeStep::Done,
+            };
+            (a, i)
+        }
+        _ => return NativeStep::Generic,
+    };
+    let ao = match arr.as_object() {
+        Some(o) => o,
+        None => return NativeStep::Done, // `$arr` cleared ⇒ iterator is spent
+    };
+    let len = match cx.heap.get(ao) {
+        Some(ObjectData::Array { data, .. }) => data.length as f64,
+        _ => return NativeStep::Generic, // non-dense target: generic path
+    };
+    if !(idx >= 0.0) || idx >= len {
+        return NativeStep::Done;
+    }
+    let cur = idx as usize;
+    if let Some(ObjectData::Ordinary { props, .. }) = cx.heap.get_mut(it) {
+        if let Some(Prop::Data { value, .. }) = props.get_mut(&hkey("$idx")) {
+            *value = JSValue::from(idx + 1.0);
+        }
+    }
+    let v = match cx.heap.get(ao) {
+        Some(ObjectData::Array { data, .. }) => data.elems.get(cur).cloned().unwrap_or(JSValue::Undefined),
+        _ => JSValue::Undefined,
+    };
+    NativeStep::Value(v)
+}
+
+/// Values iterator's native `next` (exposed for `Context::iter_step_rec`'s
+/// fn-pointer identity check — the fast driver).
+pub(crate) fn simple_iter_next(
     cx: &mut Context,
     this: JSValue,
     _args: &[JSValue],
@@ -126,12 +219,19 @@ fn simple_iter_next(
     }
     let cur = idx as usize;
     idx += 1.0;
-    cx.set(
-        JSValue::Object(thiso),
-        JSValue::from("$idx"),
-        JSValue::from(idx),
-        false,
-    )?;
+    // hidden cursor slot: in-place move (HIDDEN data slot), no generic set
+    // machinery — profiled hot in for-of over arrays
+    match cx.heap.own_prop_mut(thiso, &hkey("$idx")) {
+        Some(Prop::Data { value, .. }) => *value = JSValue::from(idx),
+        _ => {
+            cx.set(
+                JSValue::Object(thiso),
+                JSValue::from("$idx"),
+                JSValue::from(idx),
+                false,
+            )?;
+        }
+    }
     let v = match cx.heap.get(ao) {
         Some(ObjectData::Array { data, .. }) => {
             data.elems.get(cur).cloned().unwrap_or(JSValue::Undefined)
