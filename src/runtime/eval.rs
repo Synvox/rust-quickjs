@@ -228,7 +228,49 @@ fn body_is_loop(b: &Stmt) -> bool {
 
 /// Run a block in a fresh lexical env: `let` appears in TDZ; `var`/function
 /// declarations hoist to the enclosing var scope.
+/// True when a statement list creates bindings that need a fresh lexical
+/// scope at block entry, or hoists `var`s that must exist *before* any
+/// statement runs (`{ print(x); var x = 1; }` ⇒ undefined, not TDZ — so
+/// var counts too). Descends through control-flow bodies; stops at
+/// function/class boundaries (var does not cross them). Binding-free blocks
+/// — the overwhelmingly common loop body — skip the per-entry Rc alloc
+/// (profiled).
+fn block_needs_env(stmts: &[Stmt]) -> bool {
+    stmts.iter().any(|st| match st {
+        Stmt::Var { .. } | Stmt::FunctionDef(_) | Stmt::ClassDef(_) => true,
+        Stmt::Block(b) => block_needs_env(&b.stmts),
+        Stmt::If { then, els, .. } => {
+            block_needs_env_stmt(then) || els.as_deref().is_some_and(block_needs_env_stmt)
+        }
+        Stmt::DoWhile { body, .. } | Stmt::While { body, .. } => block_needs_env_stmt(body),
+        Stmt::For(f) => {
+            block_needs_env_stmt(&f.body)
+                || matches!(&f.init, Some(ForInit::Var { .. }))
+        }
+        Stmt::Switch { cases, .. } => {
+            cases.iter().any(|c| block_needs_env(&c.body))
+        }
+        Stmt::Try { body, catch, finally, .. } => {
+            block_needs_env(&body.stmts)
+                || catch.as_ref().is_some_and(|c| block_needs_env(&c.body.stmts))
+                || finally.as_ref().is_some_and(|f| block_needs_env(&f.stmts))
+        }
+        Stmt::Labeled { body, .. } => block_needs_env_stmt(body),
+        _ => false,
+    })
+}
+
+fn block_needs_env_stmt(st: &Stmt) -> bool {
+    match st {
+        Stmt::Block(b) => block_needs_env(&b.stmts),
+        other => block_needs_env(std::slice::from_ref(other)),
+    }
+}
+
 fn eval_block(cx: &mut Context, ec: &mut ExecCtx, b: &Block) -> JsResult<JSValue> {
+    if !block_needs_env(&b.stmts) {
+        return run_seq(cx, ec, &b.stmts);
+    }
     let env = Environment::new(Some(ec.env.clone()), false);
     hoist_var_scope(cx, &b.stmts, &var_scope(&ec.env));
     declare_let(&b.stmts, &env);
@@ -423,12 +465,43 @@ fn eval_for(cx: &mut Context, ec: &mut ExecCtx, f: &ForStmt) -> JsResult<JSValue
         }
         None => ec.env.clone(),
     };
+    if lexical.is_none() {
+        // var / expression / empty head: the spec runs every iteration on
+        // the SAME environment (CreatePerIterationEnvironment is lexical-head
+        // only) — one ExecCtx for the whole loop instead of two clones per
+        // iteration (profiled: the hot loop's biggest allocator)
+        let mut child = ec.clone();
+        child.env = base;
+        let mine = child.labels.pop().flatten();
+        let labels = child.labels.clone();
+        loop {
+            child.labels.clone_from(&labels);
+            if let Some(t) = &f.test {
+                if !Context::to_boolean(eval_expr(cx, &mut child, t)?) {
+                    break;
+                }
+            }
+            match eval_stmt(cx, &mut child, &f.body) {
+                Ok(_) => {}
+                Err(JsError::Flow(fl)) => match absorb_loop(mine.as_ref(), fl) {
+                    LoopFlow::Break => break,
+                    LoopFlow::Continue => {}
+                    LoopFlow::Bubble(fl) => return Err(JsError::Flow(fl)),
+                },
+                Err(e) => return Err(e),
+            }
+            if let Some(u) = &f.update {
+                eval_expr(cx, &mut child, u)?;
+            }
+        }
+        return Ok(JSValue::Undefined);
+    }
     let mut prev = base.clone();
     loop {
         let (mut child, mine) = loop_child(ec);
         // per-iteration binding: a fresh copy so closures capture *this*
         // iteration's value, untouched by the update that follows
-        child.env = if lexical.is_some() { carry_head(cx, &base, &prev, &head_names) } else { prev.clone() };
+        child.env = carry_head(cx, &base, &prev, &head_names);
         if let Some(t) = &f.test {
             if !Context::to_boolean(eval_expr(cx, &mut child, t)?) {
                 break;

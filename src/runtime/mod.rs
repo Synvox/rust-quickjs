@@ -233,14 +233,17 @@ impl Environment {
             None => {
                 // global env: existing global-object properties ARE bindings
                 // (spec 9.1.1.4.6 — HasBinding delegates to the global
-                // object); strict only rejects writes to ABSENT names
+                // object); strict only rejects writes to ABSENT names.
+                // ONE walk: OrdinarySet on the global object answers every
+                // case the old `has`-then-`set` pair did, and the key is an
+                // Rc bump instead of a fresh string JSValue per write
+                // (profiled: hottest path in `for (i…) i++` loops)
                 let g = cx.realm().global;
-                let key = JSValue::from(name.as_str());
-                if !strict || cx.has(JSValue::Object(g), key.clone())? {
-                    cx.set(JSValue::Object(g), key, v, strict)
-                } else {
-                    Err(JsError::reference_err(format!("'{}' is not defined", name.as_str())))
+                let k = crate::object::PropKey::from_atom(name.clone());
+                if strict && cx.find_own(g, &k).is_none() {
+                    return Err(JsError::reference_err(format!("'{}' is not defined", name.as_str())));
                 }
+                cx.set_obj_key(g, &k, v, strict)
             }
         }
     }
