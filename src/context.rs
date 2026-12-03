@@ -477,11 +477,11 @@ impl Context {
             self.define_value(o, PropKey::Atom(Atom::from("$line")), JSValue::Null, hidden);
             self.define_value(o, PropKey::Atom(Atom::from("$col")), JSValue::Null, hidden);
         } else {
-            self.define_value(o, PropKey::Atom(Atom::from("$file")), JSValue::Str(file), hidden);
+            self.define_value(o, PropKey::Atom(Atom::from("$file")), JSValue::Str(JsStr::new(file)), hidden);
             self.define_value(o, PropKey::Atom(Atom::from("$line")), JSValue::number(line as f64), hidden);
             self.define_value(o, PropKey::Atom(Atom::from("$col")), JSValue::number(col as f64), hidden);
         }
-        self.define_value(o, PropKey::Atom(Atom::from("$fname")), name.map(JSValue::Str).unwrap_or(JSValue::Null), hidden);
+        self.define_value(o, PropKey::Atom(Atom::from("$fname")), name.map(|s| JSValue::Str(JsStr::new(s))).unwrap_or(JSValue::Null), hidden);
         self.define_value(o, PropKey::Atom(Atom::from("$native")), JSValue::Bool(native), hidden);
         self.define_value(o, PropKey::Atom(Atom::from("$ctor")), JSValue::Bool(ctor), hidden);
         JSValue::Object(o)
@@ -753,7 +753,7 @@ impl Context {
         let lk = PropKey::Atom(self.intern("length"));
         self.define(f, lk, Prop::data(JSValue::int(length as i32), PropFlags { writable: false, enumerable: false, configurable: true }));
         let nk = PropKey::Atom(self.intern("name"));
-        self.define(f, nk, Prop::data(JSValue::Str(name_a.0.clone()), PropFlags { writable: false, enumerable: false, configurable: true }));
+        self.define(f, nk, Prop::data(JSValue::Str(JsStr::new(name_a.0.clone())), PropFlags { writable: false, enumerable: false, configurable: true }));
         if !data.is_undefined() {
             let dk = PropKey::Atom(self.intern("$data"));
             self.define(f, dk, Prop::data(data, PropFlags::HIDDEN));
@@ -789,7 +789,7 @@ impl Context {
         let lk = PropKey::Atom(self.intern("length"));
         self.define(f, lk, Prop::data(JSValue::int(length as i32), PropFlags { writable: false, enumerable: false, configurable: true }));
         let nk = PropKey::Atom(self.intern("name"));
-        self.define(f, nk, Prop::data(JSValue::Str(name_a.0.clone()), PropFlags { writable: false, enumerable: false, configurable: true }));
+        self.define(f, nk, Prop::data(JSValue::Str(JsStr::new(name_a.0.clone())), PropFlags { writable: false, enumerable: false, configurable: true }));
         let po = self.alloc_proto(pk, pc, Some(self.realm.object_proto));
         let proto_key = PropKey::Atom(self.intern("prototype"));
         self.define(f, proto_key, Prop::data(JSValue::Object(po), PropFlags { writable: true, enumerable: false, configurable: false }));
@@ -1456,7 +1456,7 @@ impl Context {
             _ => false,
         };
         if anon {
-            self.define(o, nk, Prop::data(JSValue::Str(Rc::from(name)), PropFlags { writable: false, enumerable: false, configurable: true }));
+            self.define(o, nk, Prop::data(JSValue::Str(JsStr::new(Rc::from(name))), PropFlags { writable: false, enumerable: false, configurable: true }));
         }
     }
 
@@ -1583,7 +1583,7 @@ impl Context {
             JSValue::Null => Ok(Rc::from("null")),
             JSValue::Bool(b) => Ok(Rc::from(if b { "true" } else { "false" })),
             JSValue::Number(n) => Ok(Rc::from(crate::number::to_js_string(n).as_str())),
-            JSValue::Str(s) => Ok(s.clone()),
+            JSValue::Str(s) => Ok(s.rc().clone()),
             JSValue::Symbol(_) => Err(JsError::type_err("Cannot convert a Symbol value to a string")),
             JSValue::Object(_) => {
                 let p = self.to_primitive(v, crate::runtime::PreferredType::String)?;
@@ -1622,7 +1622,7 @@ impl Context {
     }
 
     pub fn to_string_value(&mut self, v: JSValue) -> JsResult<JSValue> {
-        Ok(JSValue::Str(self.to_string(v)?))
+        Ok(JSValue::Str(JsStr::new(self.to_string(v)?)))
     }
 
     pub fn to_object(&mut self, v: JSValue) -> JsResult<JSObject> {
@@ -1666,7 +1666,7 @@ impl Context {
                 if let Some(i) = canonical_index(&s) {
                     Ok(PropKey::Index(i))
                 } else {
-                    Ok(PropKey::Atom(crate::value::Atom(s)))
+                    Ok(PropKey::Atom(crate::value::Atom(s.rc().clone())))
                 }
             }
             // number keys canonicalize to their string form (array indices)
@@ -1690,7 +1690,7 @@ impl Context {
                         if let Some(i) = canonical_index(&s) {
                             Ok(PropKey::Index(i))
                         } else {
-                            Ok(PropKey::Atom(self.intern_rc(s)))
+                            Ok(PropKey::Atom(self.intern_rc(s.rc().clone())))
                         }
                     }
                     _ => Err(JsError::type_err("invalid property key")),
@@ -1819,7 +1819,7 @@ impl Context {
                     match k {
                         PropKey::Atom(a) => {
                             if !internal_slot(a.as_str()) {
-                                strs.push(JSValue::Str(a.0.clone()));
+                                strs.push(JSValue::Str(JsStr::new(a.0.clone())));
                             }
                         }
                         PropKey::Index(i) => idx_keys.push(i),
@@ -2757,7 +2757,7 @@ impl Context {
                     if p.flags().enumerable {
                         if let PropKey::Atom(a) = &k {
                             if a.as_str() != "length" {
-                                out.push(JSValue::Str(a.0.clone()));
+                                out.push(JSValue::Str(JsStr::new(a.0.clone())));
                             }
                         } else if let PropKey::Symbol(s) = k {
                             out.push(JSValue::Symbol(s));
@@ -2776,7 +2776,7 @@ impl Context {
                         continue;
                     }
                     match k {
-                        PropKey::Atom(a) => out.push(JSValue::Str(a.0.clone())),
+                        PropKey::Atom(a) => out.push(JSValue::Str(JsStr::new(a.0.clone()))),
                         PropKey::Index(i) => out.push(JSValue::from(std::rc::Rc::<str>::from(i.to_string().as_str()))),
                         PropKey::Symbol(s) => out.push(JSValue::Symbol(s)),
                     }
@@ -2807,7 +2807,7 @@ impl Context {
                         continue;
                     }
                     match k {
-                        PropKey::Atom(a) => strs.push(JSValue::Str(a.0.clone())),
+                        PropKey::Atom(a) => strs.push(JSValue::Str(JsStr::new(a.0.clone()))),
                         PropKey::Index(i) => idx_keys.push(i),
                         PropKey::Symbol(s) => syms.push(JSValue::Symbol(s)),
                     }
@@ -2858,7 +2858,7 @@ impl Context {
                 for (k, _) in props.iter() {
                     if let PropKey::Atom(a) = &k {
                         if !internal_slot(a.as_str()) {
-                            out.push(JSValue::Str(a.0.clone()));
+                            out.push(JSValue::Str(JsStr::new(a.0.clone())));
                         }
                     } else if let PropKey::Symbol(s) = k {
                         out.push(JSValue::Symbol(s));
@@ -2875,7 +2875,7 @@ impl Context {
                     match k {
                         PropKey::Atom(a) => {
                             if !internal_slot(a.as_str()) {
-                                out.push(JSValue::Str(a.0.clone()));
+                                out.push(JSValue::Str(JsStr::new(a.0.clone())));
                             }
                         }
                         PropKey::Index(i) => out.push(JSValue::from(std::rc::Rc::<str>::from(i.to_string().as_str()))),
@@ -2892,7 +2892,7 @@ impl Context {
                     match k {
                         PropKey::Atom(a) => {
                             if !internal_slot(a.as_str()) {
-                                out.push(JSValue::Str(a.0.clone()));
+                                out.push(JSValue::Str(JsStr::new(a.0.clone())));
                             }
                         }
                         PropKey::Index(i) => out.push(JSValue::from(std::rc::Rc::<str>::from(i.to_string().as_str()))),
@@ -2937,7 +2937,7 @@ impl Context {
                     match k {
                         PropKey::Atom(a) => {
                             if !internal_slot(a.as_str()) {
-                                strs.push(JSValue::Str(a.0.clone()));
+                                strs.push(JSValue::Str(JsStr::new(a.0.clone())));
                             }
                         }
                         PropKey::Index(i) => {
@@ -3025,7 +3025,7 @@ impl Context {
                         }
                     }
                     let id = match k {
-                        PropKey::Atom(a) => JSValue::Str(a.0.clone()),
+                        PropKey::Atom(a) => JSValue::Str(JsStr::new(a.0.clone())),
                         PropKey::Index(i) => JSValue::from(std::rc::Rc::<str>::from(i.to_string().as_str())),
                         PropKey::Symbol(sy) => JSValue::Symbol(sy),
                     };
@@ -3049,7 +3049,7 @@ impl Context {
                         }
                     }
                     let id = match k {
-                        PropKey::Atom(a) => JSValue::Str(a.0.clone()),
+                        PropKey::Atom(a) => JSValue::Str(JsStr::new(a.0.clone())),
                         PropKey::Index(i) => JSValue::from(std::rc::Rc::<str>::from(i.to_string().as_str())),
                         PropKey::Symbol(sy) => JSValue::Symbol(sy),
                     };
@@ -3093,7 +3093,7 @@ impl Context {
                         }
                     }
                     let id = match k {
-                        PropKey::Atom(a) => JSValue::Str(a.0.clone()),
+                        PropKey::Atom(a) => JSValue::Str(JsStr::new(a.0.clone())),
                         PropKey::Index(i) => JSValue::from(std::rc::Rc::<str>::from(i.to_string().as_str())),
                         PropKey::Symbol(s) => JSValue::Symbol(s),
                     };
@@ -3128,7 +3128,7 @@ impl Context {
                     match k {
                         PropKey::Atom(a) => {
                             if !internal_slot(a.as_str()) {
-                                strs.push((JSValue::Str(a.0.clone()), p.flags().enumerable));
+                                strs.push((JSValue::Str(JsStr::new(a.0.clone())), p.flags().enumerable));
                             }
                         }
                         PropKey::Index(i) => idx_keys.push((i, p.flags().enumerable)),

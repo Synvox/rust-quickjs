@@ -152,7 +152,7 @@ impl Environment {
     pub fn get(&self, cx: &mut Context, name: &Atom) -> JsResult<JSValue> {
         if let Some((_, ns, en)) = self.fwd.borrow().iter().find(|(n, _, _)| n == name) {
             let (ns, en) = (ns.clone(), en.clone());
-            return cx.get(ns, JSValue::Str(en.0.clone()));
+            return cx.get(ns, JSValue::Str(JsStr::new(en.0.clone())));
         }
         if let Some((_, slot)) = self.vars.borrow().iter().find(|(n, _)| n == name) {
             if !slot.initialized {
@@ -354,7 +354,7 @@ fn eval_script_inner(cx: &mut Context, src: &str, filename: &str) -> JsResult<JS
 fn ns_getter(cx: &mut Context, _this: JSValue, _args: &[JSValue], f: JSObject) -> JsResult<JSValue> {
     let d = cx.fn_data(f);
     let name: Rc<str> = match &d {
-        JSValue::Str(s) => s.clone(),
+        JSValue::Str(s) => s.rc().clone(),
         _ => Rc::from(""),
     };
     let env = cx.fn_env(f).ok_or_else(|| JsError::type_err("detached namespace"))?;
@@ -368,11 +368,11 @@ fn ns_getter(cx: &mut Context, _this: JSValue, _args: &[JSValue], f: JSObject) -
 fn ns_star_getter(cx: &mut Context, _this: JSValue, _args: &[JSValue], f: JSObject) -> JsResult<JSValue> {
     let d = cx.fn_data(f);
     let name: Rc<str> = match &d {
-        JSValue::Str(s) => s.clone(),
+        JSValue::Str(s) => s.rc().clone(),
         _ => Rc::from(""),
     };
     let home = cx.fn_home(f).ok_or_else(|| JsError::type_err("detached star namespace"))?;
-    cx.get(JSValue::Object(home), JSValue::Str(name))
+    cx.get(JSValue::Object(home), JSValue::Str(JsStr::new(name)))
 }
 
 /// Module namespace object: getter accessors over the live module env
@@ -417,16 +417,16 @@ fn make_namespace(cx: &mut Context, program: &Program, env: &Rc<Environment>) ->
     }
     for (local, exported) in &declared {
         let data = if exported.as_str() == "default" || local.as_str() == "default" {
-            JSValue::Str(Rc::from(""))
+            JSValue::Str(JsStr::new(Rc::from("")))
         } else {
-            JSValue::Str(local.0.clone())
+            JSValue::Str(JsStr::new(local.0.clone()))
         };
         let g = cx.new_native_fn_in_env("get", 0, ns_getter, data, Some(env.clone()));
         let k = PropKey::Atom(cx.intern(exported.as_str()));
         cx.define_accessor(o, k, g, JSValue::Undefined, PropFlags { writable: false, enumerable: true, configurable: false });
     }
     if has_default && !declared.iter().any(|(_, e)| e.as_str() == "default") {
-        let g = cx.new_native_fn_in_env("get", 0, ns_getter, JSValue::Str(Rc::from("")), Some(env.clone()));
+        let g = cx.new_native_fn_in_env("get", 0, ns_getter, JSValue::Str(JsStr::new(Rc::from(""))), Some(env.clone()));
         let k = PropKey::Atom(cx.intern("default"));
         cx.define_accessor(o, k, g, JSValue::Undefined, PropFlags { writable: false, enumerable: true, configurable: false });
     }

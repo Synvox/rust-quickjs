@@ -793,7 +793,7 @@ pub fn eval_expr_link(cx: &mut Context, ec: &mut ExecCtx, e: &Expr) -> JsResult<
     match e {
         Expr::Bool(b, _) => Ok(JSValue::from(*b)),
         Expr::Number(n, _) => Ok(JSValue::Number(*n)),
-        Expr::Str(s, _) => Ok(JSValue::Str(s.clone())),
+        Expr::Str(s, _) => Ok(JSValue::Str(JsStr::new(s.clone()))),
         Expr::Null(_) => Ok(JSValue::Null),
         Expr::Ident(a, l) => ec.env.get(cx, a).map_err(|e| e.with_loc(*l)),
         Expr::This(_) => Ok(ec.this.clone()),
@@ -1245,7 +1245,7 @@ fn binary_op_general(cx: &mut Context, op: BinaryOp, l: JSValue, r: JSValue) -> 
                 let mut s = String::with_capacity(a.len() + b.len());
                 s.push_str(&a);
                 s.push_str(&b);
-                Ok(JSValue::Str(Rc::from(s.as_str())))
+                Ok(JSValue::Str(JsStr::new(Rc::from(s.as_str()))))
             } else {
                 num(cx, lp, rp, |a, b| a + b)
             }
@@ -1791,9 +1791,9 @@ fn eval_template(cx: &mut Context, ec: &mut ExecCtx, parts: &[Rc<str>], cooked: 
         // carries the COOKED parts; an invalid escape means cooked is None —
         // the template object creation is a TypeError (spec 12.8.6.1)
         let cooked = cooked.ok_or_else(|| JsError::type_err("invalid escape sequence in template literal"))?;
-        let strs = cx.new_array_of(cooked.iter().map(|p| JSValue::Str(p.clone())).collect());
+        let strs = cx.new_array_of(cooked.iter().map(|p| JSValue::Str(JsStr::new(p.clone()))).collect());
         let so = strs.as_object().unwrap();
-        let raw = cx.new_array_of(parts.iter().map(|p| JSValue::Str(p.clone())).collect());
+        let raw = cx.new_array_of(parts.iter().map(|p| JSValue::Str(JsStr::new(p.clone()))).collect());
         let raw_key = cx.intern("raw");
         cx.define(so, HeapKey::Atom(raw_key), Prop::data(raw, PropFlags::READ_ONLY));
         let mut argv = vec![strs];
@@ -1815,7 +1815,7 @@ fn eval_template(cx: &mut Context, ec: &mut ExecCtx, parts: &[Rc<str>], cooked: 
             s.push_str(&cx.to_string(v)?);
         }
     }
-    Ok(JSValue::Str(Rc::from(s.as_str())))
+    Ok(JSValue::Str(JsStr::new(Rc::from(s.as_str()))))
 }
 
 fn compile_regexp(cx: &mut Context, pattern: &str, flags: &str, loc: crate::ast::Loc) -> JsResult<JSValue> {
@@ -1901,7 +1901,7 @@ fn eval_import_call(cx: &mut Context, ec: &mut ExecCtx, spec: &Expr) -> JsResult
                         for (local, exported) in exports {
                             let v = seec.env.get(cx, &local).unwrap_or(JSValue::Undefined);
                             let ek = exported.0.clone();
-                            let hk = cx.to_property_key(JSValue::Str(ek))?;
+                            let hk = cx.to_property_key(JSValue::Str(JsStr::new(ek)))?;
                             cx.define(nso, hk, Prop::data(v, PropFlags::DEFAULT));
                         }
                     }

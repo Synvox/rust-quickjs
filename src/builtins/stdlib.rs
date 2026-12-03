@@ -126,14 +126,14 @@ fn dom_slots(cx: &Context, this: JSValue) -> Option<&DomData> {
 
 fn get_name(cx: &mut Context, this: JSValue, _args: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
     Ok(match dom_slots(cx, this) {
-        Some(d) => JSValue::Str(d.name.clone()),
+        Some(d) => JSValue::Str(JsStr::new(d.name.clone())),
         None => JSValue::from(""),
     })
 }
 
 fn get_message(cx: &mut Context, this: JSValue, _args: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
     Ok(match dom_slots(cx, this) {
-        Some(d) => JSValue::Str(d.message.clone()),
+        Some(d) => JSValue::Str(JsStr::new(d.message.clone())),
         None => JSValue::from(""),
     })
 }
@@ -438,7 +438,7 @@ fn suppressed_construct(cx: &mut Context, inst: JSObject, args: &[JSValue], _f: 
     let iv = JSValue::Object(inst);
     if let Some(m) = message {
         let k = PropKey::Atom(cx.intern("message"));
-        cx.define(inst, k, Prop::data(JSValue::Str(m), RW_HID));
+        cx.define(inst, k, Prop::data(JSValue::Str(JsStr::from(m)), RW_HID));
     }
     let k_err = PropKey::Atom(cx.intern("error"));
     cx.define(inst, k_err, Prop::data(args.first().cloned().unwrap_or(JSValue::Undefined), RW_HID));
@@ -601,7 +601,7 @@ fn recs(cx: &Context, o: JSObject) -> JsResult<JSObject> {
 fn push_rec(cx: &mut Context, recs: JSObject, rec: JSValue) -> JsResult<()> {
     let n = cx.array_len(recs);
     let ks: Rc<str> = Rc::from(n.to_string());
-    cx.set(JSValue::Object(recs), JSValue::Str(ks), rec, false)
+    cx.set(JSValue::Object(recs), JSValue::Str(JsStr::new(ks)), rec, false)
 }
 
 /// Pop the top of the stack (LIFO), consuming the record.

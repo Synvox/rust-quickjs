@@ -26,6 +26,7 @@ use crate::context::{Context, NativeFn, Realm};
 use crate::error::{JsError, JsResult};
 use crate::object::{JSObject, ObjectData, Prop, PropFlags, PropKey};
 use crate::runtime::Flow;
+use crate::value::JsStr;
 use crate::value::{Atom, JSValue};
 use std::rc::Rc;
 
@@ -80,13 +81,13 @@ fn bump(cx: &mut Context, cap: JSObject, name: &str, by: f64) -> JsResult<f64> {
 fn push_elem(cx: &mut Context, arr: JSObject, v: JSValue) -> JsResult<()> {
     let n = cx.array_len(arr);
     let ks: Rc<str> = Rc::from(n.to_string());
-    cx.set(JSValue::Object(arr), JSValue::Str(ks), v, false)
+    cx.set(JSValue::Object(arr), JSValue::Str(JsStr::from(ks)), v, false)
 }
 
 /// Write a dense slot by index.
 fn set_elem(cx: &mut Context, arr: JSObject, i: usize, v: JSValue) -> JsResult<()> {
     let ks: Rc<str> = Rc::from(i.to_string());
-    cx.set(JSValue::Object(arr), JSValue::Str(ks), v, false)
+    cx.set(JSValue::Object(arr), JSValue::Str(JsStr::from(ks)), v, false)
 }
 
 /// The value a rejected promise carries when the engine raised `e`.

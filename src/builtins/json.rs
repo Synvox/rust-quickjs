@@ -19,7 +19,7 @@
 use crate::context::{Context, Realm};
 use crate::error::{JsError, JsResult};
 use crate::object::*;
-use crate::value::JSValue;
+use crate::value::{JSValue, JsStr};
 use std::rc::Rc;
 
 pub fn install(cx: &mut Context, realm: &mut Realm) {
@@ -169,7 +169,7 @@ impl<'a> JP<'a> {
                 Ok((JRec::List { val: v.clone(), children }, v))
             }
             Some('"') => {
-                let v = JSValue::Str(self.parse_string()?);
+                let v = JSValue::Str(JsStr::new(self.parse_string()?));
                 let len = self.byte_at(self.pos).saturating_sub(start);
                 Ok((JRec::Prim { val: v.clone(), start, len }, v))
             }
@@ -441,7 +441,7 @@ fn json_parse(cx: &mut Context, _this: JSValue, args: &[JSValue], _f: JSObject) 
             let wrapper = cx.new_plain();
             let k = PropKey::Atom(cx.intern(""));
             cx.define_value(wrapper.as_object().unwrap(), k, val.clone(), PropFlags::DEFAULT);
-            let text_v = JSValue::Str(text);
+            let text_v = JSValue::Str(JsStr::new(text));
             // quickjs's root layout: the holder record maps "" -> the root
             // record; internalize narrows by key at every level
             let holder_rec = JRec::Node { val: val.clone(), children: vec![(String::new(), rec)] };
@@ -473,7 +473,7 @@ fn internalize(cx: &mut Context, reviver: JSValue, holder: JSValue, key: &str, h
                 .own_keys(o)
                 .into_iter()
                 .filter_map(|k| match k {
-                    JSValue::Str(s) => Some(s),
+                    JSValue::Str(s) => Some(s.rc().clone()),
                     _ => None,
                 })
                 .collect();
@@ -543,10 +543,10 @@ fn json_stringify(cx: &mut Context, _this: JSValue, args: &[JSValue], _f: JSObje
             for i in 0..n {
                 let it = cx.get(JSValue::Object(ro), JSValue::uint(i))?;
                 let s: Option<Rc<str>> = match it {
-                    JSValue::Str(s) => Some(s),
+                    JSValue::Str(s) => Some(s.rc().clone()),
                     JSValue::Number(n) => Some(Rc::from(crate::number::to_js_string(n).as_str())),
                     JSValue::Object(oo) => match cx.heap.get(oo) {
-                        Some(ObjectData::Wrapper { prim: JSValue::Str(s), .. }) => Some(s.clone()),
+                        Some(ObjectData::Wrapper { prim: JSValue::Str(s), .. }) => Some(s.rc().clone()),
                         Some(ObjectData::Wrapper { prim: JSValue::Number(n), .. }) => {
                             Some(Rc::from(crate::number::to_js_string(*n).as_str()))
                         }
@@ -581,7 +581,7 @@ fn json_stringify(cx: &mut Context, _this: JSValue, args: &[JSValue], _f: JSObje
     let checked = json_check(cx, &mut st, wrapper.clone(), "", val)?;
     let mut out = String::new();
     match emit(cx, &mut st, checked, "", &mut out)? {
-        Emit::Done => Ok(JSValue::Str(Rc::from(out.as_str()))),
+        Emit::Done => Ok(JSValue::Str(JsStr::new(Rc::from(out.as_str())))),
         Emit::Skip => Ok(JSValue::Undefined),
     }
 }
@@ -673,7 +673,7 @@ fn emit_container(cx: &mut Context, st: &mut StrCtx, o: JSObject, indent: &str, 
             .own_keys_trap(o, true)?
             .into_iter()
             .filter_map(|k| match k {
-                JSValue::Str(s) => Some(s),
+                JSValue::Str(s) => Some(s.rc().clone()),
                 _ => None,
             })
             .collect(),
@@ -681,7 +681,7 @@ fn emit_container(cx: &mut Context, st: &mut StrCtx, o: JSObject, indent: &str, 
     out.push('{');
     let mut has_content = false;
     for ks in keys {
-        let child = cx.get(JSValue::Object(o), JSValue::Str(ks.clone()))?;
+        let child = cx.get(JSValue::Object(o), JSValue::Str(JsStr::new(ks.clone())))?;
         let cv = json_check(cx, st, JSValue::Object(o), &ks, child)?;
         if cv.is_undefined() {
             continue;

@@ -101,13 +101,13 @@ fn flags_of(cx: &mut Context, this: &JSValue) -> JsResult<Rc<str>> {
 fn acc_source(cx: &mut Context, this: JSValue, _args: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
     let o = as_regexp(cx, &this)?;
     match cx.heap.get(o) {
-        Some(ObjectData::RegExp { source, .. }) => Ok(JSValue::Str(source.clone())),
+        Some(ObjectData::RegExp { source, .. }) => Ok(JSValue::Str(JsStr::new(source.clone()))),
         _ => Err(JsError::type_err("not a RegExp")),
     }
 }
 
 fn acc_flags(cx: &mut Context, this: JSValue, _args: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
-    Ok(JSValue::Str(flags_of(cx, &this)?))
+    Ok(JSValue::Str(JsStr::new(flags_of(cx, &this)?)))
 }
 
 macro_rules! flag_getter {
@@ -187,7 +187,7 @@ fn str_of_flags(cx: &mut Context, v: JSValue) -> JsResult<Rc<str>> {
 
 fn last_index(cx: &mut Context, o: JSObject) -> JsResult<usize> {
     let k = cx.intern("lastIndex");
-    let v = cx.get_obj(o, JSValue::Str(k.0.clone())).ok();
+    let v = cx.get_obj(o, JSValue::Str(JsStr::new(k.0.clone()))).ok();
     let n = match v {
         Some(v) => cx.to_number(v)?,
         None => 0.0,
@@ -202,7 +202,7 @@ fn last_index(cx: &mut Context, o: JSObject) -> JsResult<usize> {
 
 fn set_last_index(cx: &mut Context, o: JSObject, v: usize) {
     let k = cx.intern("lastIndex");
-    let _ = cx.set_obj(o, JSValue::Str(k.0.clone()), JSValue::number(v as f64), false);
+    let _ = cx.set_obj(o, JSValue::Str(JsStr::new(k.0.clone())), JSValue::number(v as f64), false);
 }
 
 /// Run the engine on (pattern owner `o`, receiver string). Zero-length
@@ -307,7 +307,7 @@ fn regexp_to_string(cx: &mut Context, this: JSValue, _args: &[JSValue], _f: JSOb
         _ => return Err(JsError::type_err("not a RegExp")),
     };
     let full = format!("/{src_s}/{flags}");
-    Ok(JSValue::Str(Rc::from(full.as_str())))
+    Ok(JSValue::Str(JsStr::new(Rc::from(full.as_str()))))
 }
 
 /// `RegExp.escape(S)` (ES2025): `ToString` the argument, then prefix a
@@ -327,7 +327,7 @@ fn regexp_escape(cx: &mut Context, _this: JSValue, args: &[JSValue], _f: JSObjec
         }
         out.push(c);
     }
-    Ok(JSValue::Str(Rc::from(out.as_str())))
+    Ok(JSValue::Str(JsStr::new(Rc::from(out.as_str()))))
 }
 
 fn this_nothing(cx: &Context) -> JSObject {
@@ -383,7 +383,7 @@ fn regexp_match_all_method(cx: &mut Context, this: JSValue, args: &[JSValue], _f
     let input = cx.to_string(args.first().cloned().unwrap_or(JSValue::Undefined))?;
     let o = as_regexp(cx, &this)?;
     // spec: the iterator starts at regexp.lastIndex (after the entry check)
-    crate::builtins::string::match_all_regexp(cx, o, &JSValue::Str(input))
+    crate::builtins::string::match_all_regexp(cx, o, &JSValue::Str(JsStr::new(input)))
 }
 
 /// @@replace(str, replaceValue): engine-driven; replacement string honors
@@ -464,7 +464,7 @@ fn regexp_replace_method(cx: &mut Context, this: JSValue, args: &[JSValue], f: J
         }
     }
     out.push_str(&String::from_utf16_lossy(&utf[last.min(utf.len())..]));
-    Ok(JSValue::Str(Rc::from(out.as_str())))
+    Ok(JSValue::Str(JsStr::new(Rc::from(out.as_str()))))
 }
 
 /// `SpeciesConstructor` (quickjs `JS_SpeciesConstructor`): `constructor` →
@@ -518,7 +518,7 @@ fn regexp_compile(cx: &mut Context, this: JSValue, args: &[JSValue], _f: JSObjec
         *rx = Some(re);
     }
     let lk = cx.intern("lastIndex");
-    cx.set_obj(o, JSValue::Str(lk.0.clone()), JSValue::number(0.0), false)?;
+    cx.set_obj(o, JSValue::Str(JsStr::new(lk.0.clone())), JSValue::number(0.0), false)?;
     Ok(this)
 }
 
@@ -530,13 +530,13 @@ fn build_replacement(cx: &mut Context, re: &Rc<RegExpData>, mi: &MatchInfo, utf:
                 argv.push(match c {
                     Some(cap) => {
                         let s = String::from_utf16_lossy(&utf[cap.start.min(utf.len())..cap.end.min(utf.len())]);
-                        JSValue::Str(Rc::from(s.as_str()))
+                        JSValue::Str(JsStr::new(Rc::from(s.as_str())))
                     }
                     None => JSValue::Undefined,
                 });
             }
             argv.push(JSValue::number(mi.caps[0].map(|c| c.start).unwrap_or(0) as f64));
-            argv.push(JSValue::Str(Rc::from(input)));
+            argv.push(JSValue::Str(JsStr::new(Rc::from(input))));
             // named groups object (spec: extra arg when named groups exist)
             let mut named = false;
             for gi in 1..mi.caps.len() {
@@ -553,7 +553,7 @@ fn build_replacement(cx: &mut Context, re: &Rc<RegExpData>, mi: &MatchInfo, utf:
                             let val = match mi.caps.get(gi) {
                                 Some(Some(cap)) => {
                                     let s = String::from_utf16_lossy(&utf[cap.start.min(utf.len())..cap.end.min(utf.len())]);
-                                    JSValue::Str(Rc::from(s.as_str()))
+                                    JSValue::Str(JsStr::new(Rc::from(s.as_str())))
                                 }
                                 _ => JSValue::Undefined,
                             };
@@ -670,7 +670,7 @@ fn regexp_search_method(cx: &mut Context, this: JSValue, args: &[JSValue], f: JS
     let o = as_regexp(cx, &this)?;
     let saved = last_index(cx, o)?;
     let input = cx.to_string(args.first().cloned().unwrap_or(JSValue::Undefined))?;
-    let m = regexp_exec(cx, this, &[JSValue::Str(Rc::from(&*input))], f)?;
+    let m = regexp_exec(cx, this, &[JSValue::Str(JsStr::new(Rc::from(&*input)))], f)?;
     // search leaves lastIndex untouched
     set_last_index(cx, o, saved);
     if m.is_null() {
@@ -723,19 +723,19 @@ fn regexp_split_method(cx: &mut Context, this: JSValue, args: &[JSValue], _f: JS
         if ms == me {
             // zero-length at pos: emit text since last, advance pos by 1
             if ms != last || elems.is_empty() {
-                elems.push(JSValue::Str(Rc::from(String::from_utf16_lossy(&utf[last.min(utf.len())..ms.min(utf.len())]).as_str())));
+                elems.push(JSValue::Str(JsStr::new(Rc::from(String::from_utf16_lossy(&utf[last.min(utf.len())..ms.min(utf.len())]).as_str()))));
             }
             last = ms;
             pos = ms + 1;
             continue;
         }
-        elems.push(JSValue::Str(Rc::from(String::from_utf16_lossy(&utf[last.min(utf.len())..ms.min(utf.len())]).as_str())));
+        elems.push(JSValue::Str(JsStr::new(Rc::from(String::from_utf16_lossy(&utf[last.min(utf.len())..ms.min(utf.len())]).as_str()))));
         for c in mi.caps.iter().skip(1) {
             if elems.len() >= limit {
                 break;
             }
             elems.push(match c {
-                Some(cap) => JSValue::Str(Rc::from(String::from_utf16_lossy(&utf[cap.start.min(utf.len())..cap.end.min(utf.len())]).as_str())),
+                Some(cap) => JSValue::Str(JsStr::new(Rc::from(String::from_utf16_lossy(&utf[cap.start.min(utf.len())..cap.end.min(utf.len())]).as_str()))),
                 None => JSValue::Undefined,
             });
         }
@@ -743,7 +743,7 @@ fn regexp_split_method(cx: &mut Context, this: JSValue, args: &[JSValue], _f: JS
         pos = me;
     }
     if elems.len() < limit {
-        elems.push(JSValue::Str(Rc::from(String::from_utf16_lossy(&utf[last.min(utf.len())..]).as_str())));
+        elems.push(JSValue::Str(JsStr::new(Rc::from(String::from_utf16_lossy(&utf[last.min(utf.len())..]).as_str()))));
     }
     if let Some(ao) = out.as_object() {
         for (i, e) in elems.into_iter().enumerate() {

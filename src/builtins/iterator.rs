@@ -10,7 +10,7 @@
 use crate::context::{Context, NativeFn, Realm};
 use crate::error::{JsError, JsResult};
 use crate::object::{FnFlavor, JSObject, ObjKind, ObjectData, Prop, PropFlags, PropKey, PropMap, Shape};
-use crate::value::{Atom, JSValue};
+use crate::value::{JsStr,Atom, JSValue};
 use std::rc::Rc;
 
 // ——————————————————————————————————————————————————————————— helpers ———
@@ -238,7 +238,7 @@ pub(crate) fn simple_iter_next(
         }
         _ => {
             let ks: Rc<str> = Rc::from(cur.to_string());
-            cx.get(JSValue::Object(ao), JSValue::Str(ks))?
+            cx.get(JSValue::Object(ao), JSValue::Str(JsStr::from(ks)))?
         }
     };
     Ok(iterator_result(cx, false, v))
@@ -953,7 +953,7 @@ fn it_concat(cx: &mut Context, _this: JSValue, args: &[JSValue], _f: JSObject) -
                     if ci >= len {
                         return Ok(iterator_result(cx, true, JSValue::Undefined));
                     }
-                    let v = cx.get(JSValue::Object(io), JSValue::Str(std::rc::Rc::from(ci.to_string())))?;
+                    let v = cx.get(JSValue::Object(io), JSValue::Str(JsStr::new(std::rc::Rc::from(ci.to_string()))))?;
                     hprop(cx, th, "$ci", JSValue::from(ci + 1.0));
                     let ino = from_iterable(cx, v)?;
                     let ino = JSValue::Object(ino);

@@ -17,7 +17,7 @@
 use crate::context::{Context, Realm};
 use crate::error::{JsError, JsResult};
 use crate::object::*;
-use crate::value::{Atom, JSValue};
+use crate::value::{JsStr,Atom, JSValue};
 use std::rc::Rc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -550,7 +550,7 @@ fn date_string(t: f64, format: usize, part: usize) -> JsResult<JSValue> {
             )),
         }
     }
-    Ok(JSValue::Str(Rc::from(out.as_str())))
+    Ok(JSValue::Str(JsStr::new(Rc::from(out.as_str()))))
 }
 
 fn date_string_native(cx: &mut Context, this: JSValue, _args: &[JSValue], f: JSObject) -> JsResult<JSValue> {

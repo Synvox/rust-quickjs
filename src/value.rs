@@ -15,6 +15,8 @@ pub struct Atom(pub Rc<str>);
 
 impl Atom {
     #[inline]
+    /// direct accessor (Deref also gives &str)
+    #[inline]
     pub fn as_str(&self) -> &str {
         &self.0
     }
@@ -60,6 +62,151 @@ impl From<&str> for Atom {
 impl From<Rc<str>> for Atom {
     fn from(s: Rc<str>) -> Self {
         Atom(s)
+    }
+}
+
+/// String primitive payload: the text plus metadata computed ONCE at
+/// construction. `ascii` and UTF-16 `units` let `length`, `slice`,
+/// `indexOf`, etc. skip the O(n) re-scan (the 64 KB `is_ascii` scan per
+/// call dominated `string_slice*` in the profile).
+#[derive(Clone)]
+pub struct JsStr {
+    s: Rc<str>,
+    ascii: bool,
+    units: u32,
+}
+
+impl JsStr {
+    #[inline]
+    pub fn new(s: Rc<str>) -> JsStr {
+        let ascii = s.is_ascii();
+        let units: u64 =
+            if ascii { s.len() as u64 } else { s.chars().map(|c| c.len_utf16() as u64).sum() };
+        JsStr { s, ascii, units: units.min(u32::MAX as u64) as u32 }
+    }
+
+    /// Caller asserts the text is ASCII (byte bounds == unit bounds).
+    #[inline]
+    pub fn from_ascii(s: Rc<str>) -> JsStr {
+        let len = s.len();
+        JsStr { s, ascii: true, units: len as u32 }
+    }
+
+    #[inline]
+    pub fn is_ascii(&self) -> bool {
+        self.ascii
+    }
+
+    /// length in UTF-16 code units (JS `String#length`)
+    #[inline]
+    pub fn ulen(&self) -> usize {
+        self.units as usize
+    }
+
+    #[inline]
+    /// direct accessor (Deref also gives &str)
+    #[inline]
+    pub fn as_str(&self) -> &str {
+        &self.s
+    }
+
+    #[inline]
+    pub fn rc(&self) -> &Rc<str> {
+        &self.s
+    }
+
+    /// UTF-16 code units (ASCII takes the byte-widening fast path).
+    #[inline]
+    pub fn utf16(&self) -> Vec<u16> {
+        if self.ascii {
+            return self.s.bytes().map(|b| b as u16).collect();
+        }
+        self.s.encode_utf16().collect()
+    }
+}
+
+impl std::ops::Deref for JsStr {
+    type Target = str;
+    #[inline]
+    fn deref(&self) -> &str {
+        &self.s
+    }
+}
+
+impl AsRef<str> for JsStr {
+    #[inline]
+    fn as_ref(&self) -> &str {
+        &self.s
+    }
+}
+
+impl PartialEq for JsStr {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        Rc::ptr_eq(&self.s, &other.s) || self.s == other.s
+    }
+}
+impl Eq for JsStr {}
+
+impl std::hash::Hash for JsStr {
+    #[inline]
+    fn hash<H: std::hash::Hasher>(&self, st: &mut H) {
+        self.s.hash(st);
+    }
+}
+
+impl std::fmt::Display for JsStr {
+    #[inline]
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.s.fmt(f)
+    }
+}
+
+impl std::fmt::Debug for JsStr {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.s.fmt(f)
+    }
+}
+
+impl From<&str> for JsStr {
+    fn from(s: &str) -> Self {
+        JsStr::new(Rc::from(s))
+    }
+}
+impl From<String> for JsStr {
+    fn from(s: String) -> Self {
+        JsStr::new(Rc::from(s))
+    }
+}
+impl From<Rc<str>> for JsStr {
+    fn from(s: Rc<str>) -> Self {
+        JsStr::new(s)
+    }
+}
+impl From<JsStr> for Rc<str> {
+    fn from(s: JsStr) -> Self {
+        s.s
+    }
+}
+impl From<&JsStr> for Rc<str> {
+    fn from(s: &JsStr) -> Self {
+        s.s.clone()
+    }
+}
+impl From<JsStr> for Atom {
+    fn from(s: JsStr) -> Self {
+        Atom(s.s)
+    }
+}
+impl From<&JsStr> for Atom {
+    fn from(s: &JsStr) -> Self {
+        Atom(s.s.clone())
+    }
+}
+
+impl From<&Rc<str>> for JsStr {
+    fn from(s: &Rc<str>) -> Self {
+        JsStr::new(s.clone())
     }
 }
 
@@ -171,9 +318,9 @@ impl JSValue {
     }
 
     #[inline]
-    pub fn as_rc_str(&self) -> Option<&Rc<str>> {
+    pub fn as_rc_str(&self) -> Option<JsStr> {
         match self {
-            JSValue::Str(s) => Some(s),
+            JSValue::Str(s) => Some(s.clone()),
             _ => None,
         }
     }
@@ -260,12 +407,12 @@ impl From<()> for JSValue {
 }
 impl From<Rc<str>> for JSValue {
     fn from(s: Rc<str>) -> Self {
-        JSValue::Str(s)
+        JSValue::Str(JsStr::new(s))
     }
 }
 impl From<&str> for JSValue {
     fn from(s: &str) -> Self {
-        JSValue::Str(Rc::from(s))
+        JSValue::Str(JsStr::new(Rc::from(s)))
     }
 }
 impl From<JSObject> for JSValue {

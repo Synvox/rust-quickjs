@@ -23,7 +23,7 @@ use crate::error::{JsError, JsResult};
 use crate::number::{to_integer, to_length, to_uint16, trim_js};
 use crate::object::*;
 use crate::regexp::{self, Capture, LreFlags, RegExpData};
-use crate::value::{Atom, JSValue};
+use crate::value::{JsStr,Atom, JSValue};
 use std::cmp::Ordering;
 use std::rc::Rc;
 
@@ -40,7 +40,7 @@ fn units(s: &str) -> Vec<u16> {
 /// `slice` half) become U+FFFD in Rust's `str` representation.
 #[inline]
 fn s(u: &[u16]) -> JSValue {
-    JSValue::Str(Rc::from(String::from_utf16_lossy(u).as_str()))
+    JSValue::Str(JsStr::new(Rc::from(String::from_utf16_lossy(u).as_str())))
 }
 
 #[inline]
@@ -84,7 +84,7 @@ fn advance_index(u: &[u16], i: usize, unicode: bool) -> usize {
 
 /// Require a string-like `this`: the primitive, or a String wrapper carrying
 /// the hidden `$prim` installed at construction.
-fn this_string(cx: &Context, this: JSValue) -> JsResult<Rc<str>> {
+fn this_string(cx: &Context, this: JSValue) -> JsResult<JsStr> {
     match &this {
         JSValue::Str(s) => Ok(s.clone()),
         JSValue::Object(o) => {
@@ -159,7 +159,7 @@ fn string_ctor(cx: &mut Context, this: JSValue, args: &[JSValue], _f: JSObject) 
             }
             let u = units(&prim);
             let k = PropKey::Atom(cx.intern("$prim"));
-            cx.define_value(to,k, JSValue::Str(prim.clone()), PropFlags::HIDDEN);
+            cx.define_value(to,k, JSValue::Str(JsStr::new(prim.clone())), PropFlags::HIDDEN);
             let k = PropKey::Atom(cx.intern("length"));
             cx.define_value(to,k, JSValue::uint(u.len() as u32), PropFlags::READ_ONLY);
             for (i, cu) in u.iter().enumerate() {
@@ -168,7 +168,7 @@ fn string_ctor(cx: &mut Context, this: JSValue, args: &[JSValue], _f: JSObject) 
             return Ok(this);
         }
     }
-    Ok(JSValue::Str(prim))
+    Ok(JSValue::Str(JsStr::new(prim)))
 }
 
 // ——— statics ———
@@ -221,7 +221,7 @@ fn s_raw(cx: &mut Context, _this: JSValue, args: &[JSValue], _f: JSObject) -> Js
     let lenv = cx.get(raw.clone(), JSValue::from("length"))?;
     let lit = to_length(cx.to_number(lenv)?) as usize;
     if lit == 0 {
-        return Ok(JSValue::Str(Rc::from("")));
+        return Ok(JSValue::Str(JsStr::new(Rc::from(""))));
     }
     let args_count = args.len().saturating_sub(1);
     let mut out = String::new();
@@ -235,7 +235,7 @@ fn s_raw(cx: &mut Context, _this: JSValue, args: &[JSValue], _f: JSObject) -> Js
     }
     let tail = cx.get(raw.clone(), JSValue::from((lit - 1).to_string().as_str()))?;
     out.push_str(&cx.to_string(tail)?);
-    Ok(JSValue::Str(Rc::from(out.as_str())))
+    Ok(JSValue::Str(JsStr::new(Rc::from(out.as_str()))))
 }
 
 // ——— regexp bridge ———
@@ -336,7 +336,7 @@ fn subst(cx: &mut Context, re: Option<&RegExpData>, su: &[u16], caps: &[Option<C
             let mut argv: Vec<JSValue> = Vec::with_capacity(caps.len() + 3);
             argv.push(match whole {
                 Some(c) => s(&su[c.start.min(su.len())..c.end.min(su.len())]),
-                None => JSValue::Str(Rc::from("")),
+                None => JSValue::Str(JsStr::new(Rc::from(""))),
             });
             for c in caps.iter().skip(1) {
                 argv.push(match c {
@@ -414,7 +414,7 @@ fn subst(cx: &mut Context, re: Option<&RegExpData>, su: &[u16], caps: &[Option<C
             }
         }
     }
-    Ok(JSValue::Str(Rc::from(out.as_str())))
+    Ok(JSValue::Str(JsStr::new(Rc::from(out.as_str()))))
 }
 
 // ——— regexp-needle entry points (reachable once the engine compiles) ———
@@ -462,7 +462,7 @@ fn replace_regexp(cx: &mut Context, rx: JSObject, sa: &JSValue, rf: JSValue, all
         last = me;
     }
     out.push_str(&String::from_utf16_lossy(&su[last.min(su.len())..]));
-    Ok(JSValue::Str(Rc::from(out.as_str())))
+    Ok(JSValue::Str(JsStr::new(Rc::from(out.as_str()))))
 }
 
 fn search_regexp(cx: &mut Context, rx: JSObject, sa: &JSValue) -> JsResult<JSValue> {
@@ -679,7 +679,7 @@ fn split_regexp(cx: &mut Context, rx: JSObject, sa: &JSValue, limit: Option<&JSV
 // ——— prototype methods ———
 
 fn get_length(cx: &mut Context, this: JSValue, _a: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
-    Ok(JSValue::uint(utf16_len(this_string(cx, this)?.as_ref()) as u32))
+    Ok(JSValue::uint(this_string(cx, this)?.ulen() as u32))
 }
 
 fn m_to_string(cx: &mut Context, this: JSValue, _a: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
@@ -722,7 +722,7 @@ fn m_char_at(cx: &mut Context, this: JSValue, a: &[JSValue], _f: JSObject) -> Js
     let u = units(this_string(cx, this)?.as_ref());
     let p = arg_int(cx, a.first())?;
     if p.is_nan() || p < 0.0 || (p as usize) >= u.len() {
-        return Ok(JSValue::Str(Rc::from("")));
+        return Ok(JSValue::Str(JsStr::new(Rc::from(""))));
     }
     Ok(c1(u[p as usize]))
 }
@@ -755,7 +755,7 @@ fn m_concat(cx: &mut Context, this: JSValue, a: &[JSValue], _f: JSObject) -> JsR
     for v in a {
         out.push_str(&cx.to_string(v.clone())?);
     }
-    Ok(JSValue::Str(Rc::from(out.as_str())))
+    Ok(JSValue::Str(JsStr::new(Rc::from(out.as_str()))))
 }
 
 fn first_needle(su: &[u16], nu: &[u16], from: usize) -> Option<usize> {
@@ -873,11 +873,14 @@ fn ascii_slice_bounds(cx: &mut Context, a: &[JSValue], len: usize) -> JsResult<O
 fn m_slice(cx: &mut Context, this: JSValue, a: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
     let src = this_string(cx, this)?;
     if src.is_ascii() {
-        let (st, e) = match ascii_slice_bounds(cx, a, src.len())? {
+        let (st, e) = match ascii_slice_bounds(cx, a, src.ulen())? {
             Some(r) => r,
-            None => return Ok(JSValue::Str(Rc::from(""))),
+            None => return Ok(JSValue::Str(JsStr::from_ascii(Rc::from("")))),
         };
-        return Ok(JSValue::Str(Rc::from(&src[st..e])));
+        // ASCII slice: byte bounds == unit bounds, result stays ASCII —
+        // build the payload WITHOUT re-scanning the substring
+        let sub: Rc<str> = Rc::from(&src.as_str()[st..e]);
+        return Ok(JSValue::Str(JsStr::from_ascii(sub)));
     }
     let su = units(src.as_ref());
     let len = su.len() as f64;
@@ -897,7 +900,7 @@ fn m_slice(cx: &mut Context, this: JSValue, a: &[JSValue], _f: JSObject) -> JsRe
         _ => (int_e as usize).min(su.len()),
     };
     if e <= st {
-        return Ok(JSValue::Str(Rc::from("")));
+        return Ok(JSValue::Str(JsStr::new(Rc::from(""))));
     }
     Ok(s(&su[st..e]))
 }
@@ -978,7 +981,7 @@ fn m_repeat(cx: &mut Context, this: JSValue, a: &[JSValue], _f: JSObject) -> JsR
             if this.is_nullish() {
                 return Err(JsError::type_err("null or undefined are forbidden"));
             }
-            cx.to_string(this)?
+            JsStr::new(cx.to_string(this)?)
         }
     };
     let n = cx.to_number(a.first().cloned().unwrap_or(JSValue::Undefined))?;
@@ -1006,7 +1009,7 @@ fn m_repeat(cx: &mut Context, this: JSValue, a: &[JSValue], _f: JSObject) -> JsR
     for _ in 0..count as usize {
         out.push_str(&s0);
     }
-    Ok(JSValue::Str(Rc::from(out.as_str())))
+    Ok(JSValue::Str(JsStr::new(Rc::from(out.as_str()))))
 }
 
 fn m_includes(cx: &mut Context, this: JSValue, a: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
@@ -1020,11 +1023,11 @@ fn m_includes(cx: &mut Context, this: JSValue, a: &[JSValue], _f: JSObject) -> J
 }
 
 fn m_to_lower_case(cx: &mut Context, this: JSValue, _a: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
-    Ok(JSValue::Str(Rc::from(this_string(cx, this)?.to_lowercase().as_str())))
+    Ok(JSValue::Str(JsStr::new(Rc::from(this_string(cx, this)?.to_lowercase().as_str()))))
 }
 
 fn m_to_upper_case(cx: &mut Context, this: JSValue, _a: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
-    Ok(JSValue::Str(Rc::from(this_string(cx, this)?.to_uppercase().as_str())))
+    Ok(JSValue::Str(JsStr::new(Rc::from(this_string(cx, this)?.to_uppercase().as_str()))))
 }
 
 fn m_normalize(cx: &mut Context, this: JSValue, a: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
@@ -1141,7 +1144,7 @@ fn m_replace(cx: &mut Context, this: JSValue, a: &[JSValue], _f: JSObject) -> Js
     out.push_str(&String::from_utf16_lossy(&su[..ms]));
     out.push_str(&reps);
     out.push_str(&String::from_utf16_lossy(&su[ms + nu.len()..]));
-    Ok(JSValue::Str(Rc::from(out.as_str())))
+    Ok(JSValue::Str(JsStr::new(Rc::from(out.as_str()))))
 }
 
 fn m_replace_all(cx: &mut Context, this: JSValue, a: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
@@ -1186,7 +1189,7 @@ fn m_replace_all(cx: &mut Context, this: JSValue, a: &[JSValue], _f: JSObject) -
                 out.push_str(&String::from_utf16_lossy(&su[i..i + 1]));
             }
         }
-        return Ok(JSValue::Str(Rc::from(out.as_str())));
+        return Ok(JSValue::Str(JsStr::new(Rc::from(out.as_str()))));
     }
     let mut out = String::new();
     let mut p = 0usize;
@@ -1204,7 +1207,7 @@ fn m_replace_all(cx: &mut Context, this: JSValue, a: &[JSValue], _f: JSObject) -
         }
     }
     out.push_str(&String::from_utf16_lossy(&su[p..]));
-    Ok(JSValue::Str(Rc::from(out.as_str())))
+    Ok(JSValue::Str(JsStr::new(Rc::from(out.as_str()))))
 }
 
 fn m_search(cx: &mut Context, this: JSValue, a: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
@@ -1405,17 +1408,17 @@ pub fn install(cx: &mut Context, realm: &mut Realm) {
 
 fn m_trim(cx: &mut Context, this: JSValue, _a: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
     let s0 = this_string(cx, this)?;
-    Ok(JSValue::Str(Rc::from(trim_js(s0.as_ref()))))
+    Ok(JSValue::Str(JsStr::new(Rc::from(trim_js(s0.as_ref())))))
 }
 
 fn m_trim_start(cx: &mut Context, this: JSValue, _a: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
     let s0 = this_string(cx, this)?;
-    Ok(JSValue::Str(Rc::from(s0.trim_start_matches(is_js_ws))))
+    Ok(JSValue::Str(JsStr::new(Rc::from(s0.trim_start_matches(is_js_ws)))))
 }
 
 fn m_trim_end(cx: &mut Context, this: JSValue, _a: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
     let s0 = this_string(cx, this)?;
-    Ok(JSValue::Str(Rc::from(s0.trim_end_matches(is_js_ws))))
+    Ok(JSValue::Str(JsStr::new(Rc::from(s0.trim_end_matches(is_js_ws)))))
 }
 
 fn is_js_ws(c: char) -> bool {
@@ -1446,7 +1449,7 @@ mod tests {
     }
 
     fn cs(cx: &mut Context, this: &str, m: &str, args: &[JSValue]) -> JsResult<JSValue> {
-        call(cx, JSValue::Str(Rc::from(this)), m, args)
+        call(cx, JSValue::Str(JsStr::new(Rc::from(this))), m, args)
     }
 
     fn csu(cx: &mut Context, this: &str, m: &str, args: &[JSValue]) -> JSValue {
@@ -1508,7 +1511,7 @@ mod tests {
     }
 
     fn st_lit(s: &str) -> JSValue {
-        JSValue::Str(Rc::from(s))
+        JSValue::Str(JsStr::new(Rc::from(s)))
     }
 
     #[test]

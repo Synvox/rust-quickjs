@@ -62,11 +62,11 @@ fn ev(cx: &mut Context, ec: &mut ExecCtx, e: &Expr) -> JsResult<JSValue> {
 /// Resolve a literal/pattern key to a property-key value.
 pub fn obj_key_value(cx: &mut Context, ec: &mut ExecCtx, k: &PropKey) -> JsResult<JSValue> {
     match k {
-        PropKey::Ident(a) => Ok(JSValue::Str(a.0.clone())),
-        PropKey::Str(s) => Ok(JSValue::Str(s.clone())),
+        PropKey::Ident(a) => Ok(JSValue::Str(JsStr::new(a.0.clone()))),
+        PropKey::Str(s) => Ok(JSValue::Str(JsStr::new(s.clone()))),
         PropKey::Num(n) => cx.to_string_value(JSValue::Number(*n)),
         PropKey::Computed(e) => Ok(canonical_key(ev(cx, ec, e)?)),
-        PropKey::Private(a) => Ok(JSValue::Str(Rc::from(format!("#{}", a.as_str()).as_str()))),
+        PropKey::Private(a) => Ok(JSValue::Str(JsStr::new(Rc::from(format!("#{}", a.as_str()).as_str())))),
     }
 }
 
@@ -212,7 +212,7 @@ pub fn leftover(cx: &mut Context, src: JSObject, used: &[HeapKey]) -> JsResult<J
         let hk = match &k {
             JSValue::Str(s) => match crate::object::canonical_index(s) {
                 Some(i) => HeapKey::Index(i),
-                None => HeapKey::Atom(cx.intern_rc(s.clone())),
+                None => HeapKey::Atom(cx.intern_rc(s.rc().clone())),
             },
             JSValue::Symbol(sym) | JSValue::Object(sym) => HeapKey::Symbol(*sym),
             _ => continue,
@@ -348,7 +348,7 @@ pub fn bind_expr_pat(cx: &mut Context, ec: &mut ExecCtx, e: &Expr, value: JSValu
             for p in props {
                 match &p.kind {
                     ObjectPropKind::Shorthand(a) => {
-                        let key = JSValue::Str(a.0.clone());
+                        let key = JSValue::Str(JsStr::new(a.0.clone()));
                         let hk = cx.to_property_key(key.clone())?;
                         used.retain(|u| *u != hk);
                         used.push(hk);
@@ -382,9 +382,9 @@ pub fn bind_expr_pat(cx: &mut Context, ec: &mut ExecCtx, e: &Expr, value: JSValu
 /// Property-key value for a member access (`obj.k`, `obj[e]`, `obj.#p`).
 pub fn member_key(cx: &mut Context, ec: &mut ExecCtx, prop: &MemberProp) -> JsResult<JSValue> {
     let k = match prop {
-        MemberProp::Ident(a) => JSValue::Str(a.0.clone()),
+        MemberProp::Ident(a) => JSValue::Str(JsStr::new(a.0.clone())),
         MemberProp::Expr(e) => ev(cx, ec, e)?,
-        MemberProp::Private(a) => JSValue::Str(Rc::from(format!("#{}", a.as_str()).as_str())),
+        MemberProp::Private(a) => JSValue::Str(JsStr::new(Rc::from(format!("#{}", a.as_str()).as_str()))),
     };
     Ok(canonical_key(k))
 }
@@ -394,7 +394,7 @@ pub fn member_key(cx: &mut Context, ec: &mut ExecCtx, prop: &MemberProp) -> JsRe
 /// (`arr[0]`, `true in o`), while strings/symbols pass through untouched.
 pub fn canonical_key(v: JSValue) -> JSValue {
     match v {
-        JSValue::Number(x) => JSValue::Str(Rc::from(crate::number::to_js_string(x).as_str())),
+        JSValue::Number(x) => JSValue::Str(JsStr::new(Rc::from(crate::number::to_js_string(x).as_str()))),
         JSValue::Bool(b) => JSValue::from(if b { "true" } else { "false" }),
         JSValue::Null => JSValue::from("null"),
         JSValue::Undefined => JSValue::from("undefined"),

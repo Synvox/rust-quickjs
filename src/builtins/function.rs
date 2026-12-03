@@ -10,6 +10,7 @@ use crate::context::{Context, Realm};
 use crate::error::{JsError, JsResult};
 use crate::object::*;
 use crate::runtime::{Environment, SlotKind, VarSlot};
+use crate::value::JsStr;
 use crate::value::{Atom, JSValue};
 use std::rc::Rc;
 
@@ -65,7 +66,7 @@ fn to_string(cx: &mut Context, this: JSValue, _args: &[JSValue], _f: JSObject) -
     }
     // parsed JS functions return the exact source slice of their definition
     if let Some(src) = cx.fn_source(o) {
-        return Ok(JSValue::Str(src));
+        return Ok(JSValue::Str(JsStr::new(src)));
     }
     native_to_string(cx, o)
 }

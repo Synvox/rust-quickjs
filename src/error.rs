@@ -80,9 +80,9 @@ impl JsError {
             JsError::Type(m)
             | JsError::Range(m)
             | JsError::Reference(m, _)
-            | JsError::Syntax(m, _) => JSValue::Str(std::rc::Rc::from(m.as_str())),
-            JsError::StackOverflow => JSValue::Str(std::rc::Rc::from("Maximum call stack size exceeded")),
-            JsError::OutOfMemory => JSValue::Str(std::rc::Rc::from("out of memory")),
+            | JsError::Syntax(m, _) => JSValue::Str(JsStr::new(std::rc::Rc::from(m.as_str()))),
+            JsError::StackOverflow => JSValue::Str(JsStr::new(std::rc::Rc::from("Maximum call stack size exceeded"))),
+            JsError::OutOfMemory => JSValue::Str(JsStr::new(std::rc::Rc::from("out of memory"))),
             JsError::Flow(_) => JSValue::Undefined,
         }
     }

@@ -533,7 +533,7 @@ fn snapshot(cx: &Context, o: JSObject) -> Option<Shot> {
         ObjectData::Error { err, props, .. } => Some(Shot::Err(
             err.kind,
             match props.get(&PropKey::Atom(Atom::from("message"))) {
-                Some(Prop::Data { value: JSValue::Str(m), .. }) if !m.is_empty() => Some(m.clone()),
+                Some(Prop::Data { value: JSValue::Str(m), .. }) if !m.is_empty() => Some(m.rc().clone()),
                 _ => None,
             },
         )),
