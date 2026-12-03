@@ -419,12 +419,12 @@ fn eval_for(cx: &mut Context, ec: &mut ExecCtx, f: &ForStmt) -> JsResult<JSValue
     if let Some((target, iter_expr)) = &f.enumerate {
         return if f.is_of {
             let src = eval_expr(cx, ec, iter_expr)?;
-            let it = cx.get_iterator(src)?;
+            let rec = cx.get_iterator_record(src)?;
             // quickjs destructures a non-array head value inline: the
             // pattern opens iterators while binding, then OP_iterator_close
             // (behind OP_source_loc at the loop position) closes them
             let destructure = matches!(target, AssignTarget::Pattern(Pattern::Array { .. }, _));
-            run_enumeration(cx, ec, target, &f.body, Some(it), None, f.loc, destructure)
+            run_enumeration(cx, ec, target, &f.body, Some(rec), None, f.loc, destructure)
         } else {
             let v = eval_expr(cx, ec, iter_expr)?;
             if v.is_undefined() || v.is_null() {
@@ -547,7 +547,7 @@ fn carry_head(cx: &mut Context, base: &Rc<Environment>, prev: &Rc<Environment>, 
 /// Shared for-in / for-of driver. The AST carries no `VarKind` on
 /// enumeration heads, so an unbound head name is treated as a fresh `let`
 /// (per-iteration copies); otherwise the head assigns to what exists.
-fn run_enumeration(cx: &mut Context, ec: &mut ExecCtx, target: &AssignTarget, body: &Stmt, it: Option<JSObject>, keys: Option<Vec<JSValue>>, loop_loc: crate::ast::Loc, destructure: bool) -> JsResult<JSValue> {
+fn run_enumeration(cx: &mut Context, ec: &mut ExecCtx, target: &AssignTarget, body: &Stmt, it: Option<(JSObject, JSValue)>, keys: Option<Vec<JSValue>>, loop_loc: crate::ast::Loc, destructure: bool) -> JsResult<JSValue> {
     let names = crate::runtime::bind_names(target);
     let lexical = !matches!(target, AssignTarget::Member { .. }) && names.iter().any(|n| !ec.env.has(cx, n));
     // the spine installs `__proto__` enumerable on Object.prototype; the spec
@@ -573,7 +573,7 @@ fn run_enumeration(cx: &mut Context, ec: &mut ExecCtx, target: &AssignTarget, bo
             }
         } else {
             match it {
-                Some(o) if !iter_done => match cx.iter_step(o) {
+                Some((o, ref next)) if !iter_done => match cx.iter_step_rec(o, next) {
                     Ok(Some(v)) => v,
                     Ok(None) => {
                         iter_done = true;
@@ -620,7 +620,7 @@ fn run_enumeration(cx: &mut Context, ec: &mut ExecCtx, target: &AssignTarget, bo
         prev = child.env.clone();
     }
     if !iter_done {
-        if let Some(o) = it {
+        if let Some((o, _)) = it {
             // spec IteratorClose at the loop's position: the caller frame
             // ticks to `loop_loc` before `return()` runs, so an error made
             // inside `return()` reports the loop line as its caller row;

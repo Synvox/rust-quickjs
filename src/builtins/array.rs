@@ -264,7 +264,8 @@ fn iter_self(_cx: &mut Context, this: JSValue, _args: &[JSValue], _f: JSObject) 
     Ok(this)
 }
 
-fn iter_next(cx: &mut Context, this: JSValue, _args: &[JSValue], f: JSObject) -> JsResult<JSValue> {
+// module-external identity: the for-of native fast driver compares fn pointers (iterator::values_iter_step).
+pub(crate) fn iter_next(cx: &mut Context, this: JSValue, _args: &[JSValue], f: JSObject) -> JsResult<JSValue> {
     let thiso = recv(cx, this)?;
     let ak = PropKey::from_atom(cx.intern("$arr"));
     let ik = PropKey::from_atom(cx.intern("$idx"));

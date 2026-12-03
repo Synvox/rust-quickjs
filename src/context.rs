@@ -2495,6 +2495,51 @@ impl Context {
         Ok(it)
     }
 
+    /// `GetIteratorRecord` (spec 7.4.2): the iterator object **and** its
+    /// `next` method, captured ONCE at loop entry — ES2017 semantics
+    /// (node/ng agree): replacing `it.next` mid-loop does NOT redirect the
+    /// loop; re-getting it per iteration would hang.
+    pub fn get_iterator_record(&mut self, v: JSValue) -> JsResult<(JSObject, JSValue)> {
+        let it = self.get_iterator(v)?;
+        let next = self.get(JSValue::Object(it), JSValue::from("next"))?;
+        let callable = matches!(next, JSValue::Object(o) if self.is_callable(o));
+        if !callable {
+            return Err(JsError::type_err("iterator.next is not a function"));
+        }
+        Ok((it, next))
+    }
+
+    /// `IteratorStep` on a captured record: invoke the captured `next` with
+    /// the iterator as receiver (no per-step method lookup).
+    pub fn iter_step_rec(&mut self, it: JSObject, next: &JSValue) -> JsResult<Option<JSValue>> {
+        // native values-iterator: drive the cursor inline — no call frame,
+        // no step object (fn-pointer identity pins spec-identical behavior;
+        // foreign or tampered iterators answer `Generic`)
+        match crate::builtins::iterator::values_iter_step(self, it, next) {
+            crate::builtins::iterator::NativeStep::Value(v) => return Ok(Some(v)),
+            crate::builtins::iterator::NativeStep::Done => return Ok(None),
+            crate::builtins::iterator::NativeStep::Generic => {}
+        }
+        let step = self.call(next.clone(), JSValue::Object(it), &[])?;
+        let so = self.to_object(step)?;
+        // fast path: BOTH slots own data — answer without chain walk; any
+        // other shape (proto-only slot, accessor, proxy) falls to generic
+        let done_own = self.heap.own_prop(so, &PropKey::from_atom(crate::value::Atom::from("done")));
+        let value_own = self.heap.own_prop(so, &PropKey::from_atom(crate::value::Atom::from("value")));
+        if let (Some(Prop::Data { value: d, .. }), Some(Prop::Data { value: v, .. })) = (done_own, value_own) {
+            if Self::to_boolean(d.clone()) {
+                return Ok(None);
+            }
+            return Ok(Some(v.clone()));
+        }
+        let done = Self::to_boolean(self.get(JSValue::Object(so), JSValue::from("done"))?);
+        if done {
+            Ok(None)
+        } else {
+            Ok(Some(self.get(JSValue::Object(so), JSValue::from("value"))?))
+        }
+    }
+
     /// quickjs-ng `JS_IteratorClose` (upstream bcac5c2): call `it.return()`
     /// when present; `OP_iterator_close` is preceded by `OP_source_loc` at
     /// the loop position, so the frame that resumes here ticks to
