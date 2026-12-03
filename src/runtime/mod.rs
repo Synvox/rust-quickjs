@@ -815,6 +815,7 @@ fn key_atom(k: &crate::ast::PropKey) -> Option<&Atom> {
 /// Build a JS function value from a parsed definition, in its defining env.
 pub fn make_function(cx: &mut Context, def: &crate::ast::FunctionDef, env: Rc<Environment>) -> JSValue {
     let body = FnBody {
+        needs_arguments: def.needs_arguments,
         params: def.params.clone(),
         body: def.body.clone(),
         is_arrow: def.is_arrow,

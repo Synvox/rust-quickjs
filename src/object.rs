@@ -374,6 +374,12 @@ pub struct FnBody {
     /// byte span of this function's definition in its source; `(0, 0)` for
     /// synthesized bodies (class constructors, `Function()` ctor wrappers).
     pub span: (u32, u32),
+    /// conservative parse-time scan of the body: it never mentions
+    /// `arguments` (nor `eval`, whose text could). Non-arrow calls then skip
+    /// materializing the per-call `arguments` array (~11% of total CPU in
+    /// the `func_call` profile). Over-true is safe; under-true would break
+    /// code, and the whole-body Debug render cannot miss a mention.
+    pub needs_arguments: bool,
 }
 
 /// Function payload flavors.

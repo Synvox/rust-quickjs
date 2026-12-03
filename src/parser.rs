@@ -1189,6 +1189,7 @@ impl<'a> Parser<'a> {
         let scope = scope_of(&params, &body.stmts, strict, false);
         Ok(Expr::Arrow(
             Rc::new(FunctionDef {
+                needs_arguments: false,
                 name: None,
                 params,
                 body,
@@ -2098,7 +2099,7 @@ impl<'a> Parser<'a> {
         check_param_dupes(&params, false, is_gen, strict, loc)?;
         check_lex_param_collision(&params, &body, loc)?;
         let scope = scope_of(&params, &body.stmts, strict, false);
-        Ok(FunctionDef { name, params, body, is_arrow: false, is_async, is_generator: is_gen, is_expr_body: false, is_strict: strict, scope, loc, span: (start_off, self.end_of_prev()) })
+        Ok(FunctionDef { needs_arguments: needs_arguments_block(&body), name, params, body, is_arrow: false, is_async, is_generator: is_gen, is_expr_body: false, is_strict: strict, scope, loc, span: (start_off, self.end_of_prev()) })
     }
 
     /// body of an object/class method: `(params) { ... }`
@@ -2124,7 +2125,7 @@ impl<'a> Parser<'a> {
         check_param_dupes(&params, false, is_gen, true, loc)?;
         check_lex_param_collision(&params, &body, loc)?;
         let scope = scope_of(&params, &body.stmts, strict, false);
-        Ok(FunctionDef { name: None, params, body, is_arrow: false, is_async, is_generator: is_gen, is_expr_body: false, is_strict: strict, scope, loc, span: (start_off, self.end_of_prev()) })
+        Ok(FunctionDef { needs_arguments: needs_arguments_block(&body), name: None, params, body, is_arrow: false, is_async, is_generator: is_gen, is_expr_body: false, is_strict: strict, scope, loc, span: (start_off, self.end_of_prev()) })
     }
 
     fn formals(&mut self) -> JsResult<Vec<FormalParam>> {
@@ -3190,6 +3191,13 @@ fn pat_expr_names(e: &Expr, seen: &mut Vec<String>) {
 
 /// Function-level binding collection: `var`/using names + hoisted function
 /// decl names (let/const stay block-scoped at runtime).
+/// Conservative `arguments`/`eval` usage scan of a parsed body (see
+/// `FunctionDef::needs_arguments`).
+pub fn needs_arguments_block(b: &Block) -> bool {
+    let s = format!("{:?}", b);
+    s.contains("arguments") || s.contains("eval")
+}
+
 fn scope_of(params: &[FormalParam], stmts: &[Stmt], strict: bool, has_with: bool) -> Rc<FunctionScope> {
     let mut vars: Vec<ScopeVar> = Vec::new();
     for st in stmts {

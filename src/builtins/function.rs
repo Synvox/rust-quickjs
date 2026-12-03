@@ -211,6 +211,7 @@ fn function_ctor(cx: &mut Context, _this_obj: JSObject, args: &[JSValue], _f: JS
         return Err(JsError::syntax("Function ctor: async/generator/arrow", crate::ast::Loc::UNKNOWN));
     }
     let body_ast = FnBody {
+        needs_arguments: def.needs_arguments,
         params: def.params.clone(),
         body: def.body.clone(),
         is_arrow: false,

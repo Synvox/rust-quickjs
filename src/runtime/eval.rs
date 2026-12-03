@@ -942,6 +942,7 @@ pub fn eval_expr_link(cx: &mut Context, ec: &mut ExecCtx, e: &Expr) -> JsResult<
 /// An arrow function capturing the current `this` at creation time.
 fn new_arrow(cx: &mut Context, ec: &ExecCtx, def: &crate::ast::FunctionDef) -> JSValue {
     let body = FnBody {
+        needs_arguments: false,
         params: def.params.clone(),
         body: def.body.clone(),
         is_arrow: true,
@@ -2018,9 +2019,12 @@ fn eval_class(cx: &mut Context, ec: &mut ExecCtx, c: &ClassDecl) -> JsResult<JSV
     if super_v.is_object() {
         ctor_env.define(&Atom::from("super"), VarSlot { value: super_v.clone(), kind: SlotKind::Const, initialized: true });
     }
+    let ctor_body_blk = Block { stmts: ctor_body, loc };
+    let needs_args = crate::parser::needs_arguments_block(&ctor_body_blk);
     let body = Rc::new(FnBody {
+        needs_arguments: needs_args,
         params,
-        body: Block { stmts: ctor_body, loc },
+        body: ctor_body_blk,
         is_arrow: false,
         is_async: false,
         is_generator: false,
@@ -2329,7 +2333,7 @@ pub fn eval_function(
             }
         }
     }
-    if !body.is_arrow {
+    if !body.is_arrow && body.needs_arguments {
         let arguments = cx.new_array_of(args.to_vec());
         var_env.define(&Atom::from("arguments"), VarSlot { value: arguments, kind: SlotKind::Var, initialized: true });
     }

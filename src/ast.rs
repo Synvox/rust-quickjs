@@ -240,6 +240,13 @@ pub struct FunctionDef {
     /// first param token .. end of the closing `}` or body expression).
     /// `(0, 0)` means no source span (synthesized functions).
     pub span: (u32, u32),
+    /// conservative parse-time scan: the body text (Debug-rendered) never
+    /// mentions `arguments` or `eval` (whose eval'd text could). Non-arrow
+    /// calls then skip materializing the per-call `arguments` array — the
+    /// profile's #1 hot spot in `func_call` (~11% of total CPU). Over-true
+    /// is safe (bind as before); under-true would break code, and a
+    /// whole-AST Debug render cannot miss an identifier mention.
+    pub needs_arguments: bool,
 }
 
 #[derive(Clone, Debug)]
