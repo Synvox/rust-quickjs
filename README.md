@@ -122,7 +122,7 @@ Last full run on this machine (M-series, 8 workers):
 
 | | pass | fail | skip | total |
 |---|---:|---:|---:|---:|
-| language + built-ins | 22 448 | 6 882 | 18 327 | 47 708 |
+| language + built-ins | 22 450 | 6 883 | 18 327 | 47 708 |
 
 Skips are honest, not silent: generator/`async`/`await` body tests,
 `error-stack-accessor` (node lacks the accessor too),
@@ -142,37 +142,41 @@ clock, in one sitting; ns per iteration:
 
 | bench | quickjs-ng | rust-quickjs | ratio |
 |---|---:|---:|---:|
-| empty_loop | 11.1 | 54 | 4.8× |
-| int_arith | 13.8 | 106 | 7.7× |
-| prop_read | 9.3 | 92 | 10.0× |
-| prop_write | 5.6 | 75 | 13.4× |
-| global_read | 6.1 | 76 | 12.5× |
-| func_call | 19.3 | 269 | 14.0× |
-| array_read | 7.3 | 199 | 27.3× |
-| array_write | 6.9 | 192 | 27.9× |
-| array_for_of | 18.4 | 211 | 11.4× |
-| typed_array_read | 10.3 | 222 | 21.4× |
-| string_concat1 | 54.9 | 398 | 7.3× |
-| string_slice1 | 41.8 | 207 | 4.9× |
-| string_slice2 | 84.9 | 228 | 2.7× |
-| string_slice3 | 37.8 | 1 412 | 37.4× |
-| float_to_string | 163.3 | 337 | 2.1× |
-| map_set | 145.9 | 964 | 6.6× |
-| map_delete | 151.0 | 982 | 6.5× |
-| weak_map_set | 61.8 | 865 | 14.0× |
-| weak_map_delete | 151.0 | 1 495 | 9.9× |
-| regexp_ascii | 170.7 | 2 096 | 12.3× |
-| **total (48 matched benches)** | **4 173** | **24 219** | **5.8×** |
+| array_for_of | 18.4 | 207 | 11.2× |
+| array_read | 7.3 | 67 | 9.2× |
+| array_write | 6.9 | 62 | 9.0× |
+| empty_loop | 11.1 | 53 | 4.7× |
+| float_to_string | 163.5 | 335 | 2.0× |
+| func_call | 19.6 | 189 | 9.6× |
+| global_read | 6.1 | 77 | 12.7× |
+| int_arith | 13.8 | 103 | 7.5× |
+| map_delete | 152.5 | 965 | 6.3× |
+| map_set | 145.5 | 944 | 6.5× |
+| prop_read | 9.3 | 84 | 9.0× |
+| prop_write | 5.6 | 69 | 12.2× |
+| regexp_ascii | 171.3 | 857 | 5.0× |
+| string_concat1 | 54.9 | 301 | 5.5× |
+| string_slice1 | 41.8 | 200 | 4.8× |
+| string_slice2 | 84.8 | 219 | 2.6× |
+| string_slice3 | 37.8 | 1358 | 35.9× |
+| typed_array_read | 10.3 | 91 | 8.8× |
+| weak_map_delete | 152.5 | 1471 | 9.6× |
+| weak_map_set | 63.0 | 856 | 13.6× |
+| **total (48 matched benches)** | **4 184** | **19 834** | **4.7×** |
 
 An interpreted tree-walker against an optimized bytecode VM; the ratios are
 the honest cost of zero-FFI pure-Rust. The gap is narrowing batch by batch
 (profiled + fixed: LTO, `Number`/`Number` arithmetic fast path, single-walk
-scope access, in-place own-slot writes, native for-of step, O(1)
-collection indexes, cached-ASCII `JsStr` payloads that made
-`string_slice1` 69.8× → 4.9× and `slice2` 2.7×). The collection benches now
-sit on a ~1 µs floor that is native-call dispatch, not lookup — that is the
-next target, along with the UTF-16 string model on slices (`string_slice3`
-non-ASCII, still 37× via shared-buffer substrings) and the regexp engine.
+scope access, in-place own-slot writes, native for-of step, O(1) collection
+indexes, cached-ASCII `JsStr` payloads; per-call `arguments` materialization
+skipped unless the body mentions it; member keys resolved to atoms/indices
+without string round-trips (`array_read`/`array_write` 27× → 9×); regexp
+literals share one compiled program and pure-literal patterns match via a
+byte-space substring scan (`regexp_ascii` 12.3× → 5.0×)). The remaining
+spread is concentrated: identifier/tree dispatch (`func_call` 9.6×,
+`global_read` 12.7×), prototype-chain walks (`prop_read` 9×), shared-buffer
+substrings (`string_slice3` non-ASCII, still ~36×), and the CPS regexp
+matcher for non-literal patterns.
 
 ## Design notes
 
