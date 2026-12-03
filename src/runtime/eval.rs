@@ -917,7 +917,7 @@ pub fn eval_expr_link(cx: &mut Context, ec: &mut ExecCtx, e: &Expr) -> JsResult<
             }
         }
         Expr::Template { parts, cooked, exprs, tag, .. } => eval_template(cx, ec, parts, cooked.as_deref(), exprs, tag.as_deref()),
-        Expr::RegExp { pattern, flags, loc } => compile_regexp(cx, pattern, flags, *loc),
+        Expr::RegExp { pattern, flags, loc } => regexp_literal(cx, pattern, flags, *loc),
         Expr::Arrow(def, _) => Ok(new_arrow(cx, ec, def)),
         Expr::Function(def, _) => {
             // named function expressions bind their own name for the body
@@ -1857,9 +1857,34 @@ fn eval_template(cx: &mut Context, ec: &mut ExecCtx, parts: &[Rc<str>], cooked: 
     Ok(JSValue::Str(JsStr::new(Rc::from(s.as_str()))))
 }
 
-fn compile_regexp(cx: &mut Context, pattern: &str, flags: &str, loc: crate::ast::Loc) -> JsResult<JSValue> {
-    let re = crate::regexp::compile(pattern, crate::regexp::LreFlags::parse(flags))
-        .map_err(|e| JsError::syntax(format!("Invalid regular expression: {}", e), loc))?;
+/// Regexp literal evaluation: every evaluation produces a NEW RegExp object
+/// (fresh `lastIndex`, spec 22.2.5) but the COMPILED program is shared
+/// across evaluations of the same literal (ng caches it in the const pool).
+/// The key is the AST's stable `Rc<str>` pointer pair; the cache entry
+/// retains Rc clones, so a pointer hit cannot alias reused addresses and
+/// guarantees identical content. Failing compiles are never cached (every
+/// evaluation re-throws).
+fn regexp_literal(cx: &mut Context, pattern: &Rc<str>, flags: &Rc<str>, loc: crate::ast::Loc) -> JsResult<JSValue> {
+    let key = (
+        Rc::as_ptr(pattern) as *const () as usize,
+        Rc::as_ptr(flags) as *const () as usize,
+    );
+    let re = match cx.regexp_cache.get(&key) {
+        Some((p, f, re)) if Rc::ptr_eq(p, pattern) && Rc::ptr_eq(f, flags) => re.clone(),
+        _ => {
+            let re = Rc::new(
+                crate::regexp::compile(pattern, crate::regexp::LreFlags::parse(flags))
+                    .map_err(|e| JsError::syntax(format!("Invalid regular expression: {}", e), loc))?,
+            );
+            // cap: re-parsed sources (eval, dynamic import) mint fresh Rc
+            // keys; a bounded table keeps those pins from growing forever
+            if cx.regexp_cache.len() >= 512 {
+                cx.regexp_cache.clear();
+            }
+            cx.regexp_cache.insert(key, (pattern.clone(), flags.clone(), re.clone()));
+            re
+        }
+    };
     let proto = cx.realm().regexp_proto;
     // own `lastIndex` (spec 22.2.3.1: writable, hidden, non-configurable —
     // quickjs-ng/node parity)
@@ -1869,9 +1894,9 @@ fn compile_regexp(cx: &mut Context, pattern: &str, flags: &str, loc: crate::ast:
         shape: Shape::new(ObjKind::RegExp, Atom::from("RegExp")),
         proto: Some(proto),
         props,
-        source: Rc::from(pattern),
-        flags: Rc::from(flags),
-        re: Some(Rc::new(re)),
+        source: pattern.clone(),
+        flags: flags.clone(),
+        re: Some(re),
     })))
 }
 

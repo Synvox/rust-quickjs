@@ -107,6 +107,10 @@ pub struct Context {
     atoms: std::collections::HashSet<Atom>,
     /// Symbol.for registry.
     symbol_registry: std::collections::HashMap<String, JSValue>,
+    /// compiled regexp literals keyed by the AST's stable `Rc<str>`
+    /// addresses (pattern + flags); the cache entry holds Rc clones so a
+    /// pointer hit pins the allocation and implies identical contents
+    pub(crate) regexp_cache: std::collections::HashMap<(usize, usize), (Rc<str>, Rc<str>, Rc<crate::regexp::RegExpData>)>,
     pub(crate) realm: Realm,
     jobs: std::collections::VecDeque<Job>,
     pub(crate) call_depth: u32,
@@ -199,6 +203,7 @@ impl Context {
             heap: Heap::default(),
             atoms: std::collections::HashSet::new(),
             symbol_registry: std::collections::HashMap::new(),
+            regexp_cache: std::collections::HashMap::new(),
             realm: RealmSkeleton::zeroed(),
             jobs: std::collections::VecDeque::new(),
             call_depth: 0,
