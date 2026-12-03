@@ -71,6 +71,12 @@ struct ClassSet {
     /// inclusive, sorted, merged code-point ranges
     ranges: Vec<(u32, u32)>,
     neg: bool,
+    /// case folding was ACTIVE at the parse position: the exec side also
+    /// canonicalizes the INPUT code point (full-fold pairs like `\u017F`
+    /// fold to `s` and must hit `[a-z]/i`; range folding alone cannot add
+    /// them because they are singletons of a DIFFERENT letter). Scoped by
+    /// the parse-time bit so `(?-i:[a-z])/i` stays strict.
+    ci: bool,
 }
 
 impl ClassSet {
@@ -1149,7 +1155,7 @@ impl ClassBuilder {
         } else {
             self.ranges
         };
-        ClassSet { ranges, neg: false }
+        ClassSet { ranges, neg: false, ci: flags.ignore_case }
     }
 }
 
@@ -1438,8 +1444,15 @@ impl<'a> Matcher<'a> {
                 }
             }
             NodeKind::Class(cs) => {
+                // the set was folded by `ClassBuilder::finish` at PARSE time
+                // with the live modifier state — reading the global `i` flag
+                // here would leak case folding into `(?-i:…)` groups
                 let (cp, w) = self.cp_at(pos)?;
-                let hit = cs.has(cp) || (self.flags.ignore_case && cs.has(uni::canonicalize(cp, self.flags.unicode)));
+                // parse-time `ci`: also canonicalize the INPUT so full case
+                // folds hit (`\u017F` -> `s` in `[a-z]/i`, ng parity); the
+                // baked bit keeps `(?-i:[a-z])/i` strict
+                let hit = cs.has(cp)
+                    || (cs.ci && cs.has(uni::canonicalize(cp, self.flags.unicode)));
                 if hit {
                     self.run(rest, pos + w, caps)
                 } else {
