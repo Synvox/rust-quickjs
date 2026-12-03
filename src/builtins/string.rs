@@ -751,11 +751,24 @@ fn m_code_point_at(cx: &mut Context, this: JSValue, a: &[JSValue], _f: JSObject)
 }
 
 fn m_concat(cx: &mut Context, this: JSValue, a: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
-    let mut out = String::from(this_string(cx, this)?.as_ref());
+    let head = this_string(cx, this)?;
+    // one ToString per argument, one pass to measure, one alloc, one copy
+    let mut parts: Vec<JsStr> = Vec::with_capacity(a.len());
+    let mut total = head.ulen();
     for v in a {
-        out.push_str(&cx.to_string(v.clone())?);
+        let s = match v {
+            JSValue::Str(s) => s.clone(),
+            other => JsStr::from(cx.to_string(other.clone())?),
+        };
+        total += s.ulen();
+        parts.push(s);
     }
-    Ok(JSValue::Str(JsStr::new(Rc::from(out.as_str()))))
+    let mut out = String::with_capacity(total);
+    out.push_str(head.as_str());
+    for s in &parts {
+        out.push_str(s.as_str());
+    }
+    Ok(JSValue::Str(JsStr::from(out)))
 }
 
 fn first_needle(su: &[u16], nu: &[u16], from: usize) -> Option<usize> {
@@ -877,8 +890,6 @@ fn m_slice(cx: &mut Context, this: JSValue, a: &[JSValue], _f: JSObject) -> JsRe
             Some(r) => r,
             None => return Ok(JSValue::Str(JsStr::from_ascii(Rc::from("")))),
         };
-        // ASCII slice: byte bounds == unit bounds, result stays ASCII —
-        // build the payload WITHOUT re-scanning the substring
         let sub: Rc<str> = Rc::from(&src.as_str()[st..e]);
         return Ok(JSValue::Str(JsStr::from_ascii(sub)));
     }
@@ -906,7 +917,8 @@ fn m_slice(cx: &mut Context, this: JSValue, a: &[JSValue], _f: JSObject) -> JsRe
 }
 
 fn m_substring(cx: &mut Context, this: JSValue, a: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
-    let su = units(this_string(cx, this)?.as_ref());
+    let src = this_string(cx, this)?;
+    let su = units(src.as_str());
     let len = su.len();
     let s0 = arg_int(cx, a.first())?;
     let mut st = if s0.is_nan() || s0 < 0.0 { 0usize } else { (s0 as usize).min(len) };
