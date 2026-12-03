@@ -977,7 +977,7 @@ impl Context {
                 }
                 return Ok(data.elems.get(*i as usize).cloned().unwrap_or(JSValue::Undefined));
             }
-            if let PropKey::Atom(a) = k {
+            if let PropKey::Atom(a) = &k {
                 if a.as_str() == "length" {
                     return Ok(JSValue::uint(data.length));
                 }
@@ -987,7 +987,7 @@ impl Context {
             if let PropKey::Index(i) = k {
                 return self.ta_get(o, *i);
             }
-            if let PropKey::Atom(a) = k {
+            if let PropKey::Atom(a) = &k {
                 if a.as_str() == "length" {
                     return Ok(JSValue::uint(view.length as u32));
                 }
@@ -1002,7 +1002,7 @@ impl Context {
                     None => Ok(JSValue::Undefined),
                 };
             }
-            if let PropKey::Atom(a) = k {
+            if let PropKey::Atom(a) = &k {
                 if a.as_str() == "length" {
                     return Ok(JSValue::uint(utf16_len(s) as u32));
                 }
@@ -1768,6 +1768,9 @@ impl Context {
         // non-configurable coverage, bug1626/bug1628); no trap → target keys.
         if crate::builtins::proxy::is_proxy(self, o) {
             crate::builtins::proxy::check_live(self, o)?;
+            // a trap's result order is authoritative (spec 10.5.12); the
+            // no-trap arm returns the target's own keys in OrdinaryOwn
+            // PropertyKeys order (indices asc, strings, symbols)
             let list = crate::builtins::proxy::trapped_own_keys(self, o)?;
             return Ok(self.new_array_of(list));
         }
@@ -1775,21 +1778,35 @@ impl Context {
         match self.heap.get(o) {
             Some(ObjectData::Array { data, props, .. }) => {
                 // recorded (deleted) holes drop out; a normal Array(n) tail
-                // still enumerates, a degenerate virtual tail stops at the cap
+                // still enumerates, a degenerate virtual tail stops at the cap;
+                // a props-held index (redefined accessor / custom flags) owns
+                // its own enumerability and shadows the dense slot
                 for i in 0..data.enum_limit() {
-                    if data.recorded_hole(i) {
-                        continue;
+                    match props.get(&PropKey::Index(i as u32)) {
+                        Some(p) => {
+                            if p.flags().enumerable {
+                                out.push(JSValue::from(std::rc::Rc::<str>::from(i.to_string().as_str())));
+                            }
+                        }
+                        None => {
+                            if !data.recorded_hole(i) {
+                                out.push(JSValue::from(std::rc::Rc::<str>::from(i.to_string().as_str())));
+                            }
+                        }
                     }
-                    out.push(JSValue::from(std::rc::Rc::<str>::from(i.to_string().as_str())));
                 }
                 let mut strs: Vec<JSValue> = Vec::new();
                 let mut idx_keys: Vec<u32> = Vec::new();
                 let mut syms: Vec<JSValue> = Vec::new();
                 for (k, _p) in props.iter() {
                     match k {
-                        PropKey::Atom(a) => strs.push(JSValue::Str(a.0.clone())),
+                        PropKey::Atom(a) => {
+                            if !internal_slot(a.as_str()) {
+                                strs.push(JSValue::Str(a.0.clone()));
+                            }
+                        }
                         PropKey::Index(i) => idx_keys.push(i),
-                        PropKey::Symbol(s) => syms.push(JSValue::Object(s)),
+                        PropKey::Symbol(s) => syms.push(JSValue::Symbol(s)),
                     }
                 }
                 idx_keys.sort_unstable();
@@ -1815,7 +1832,7 @@ impl Context {
                                 strs.push(v);
                             }
                         }
-                        JSValue::Object(s) => syms.push(v.clone()),
+                        JSValue::Symbol(_) | JSValue::Object(_) => syms.push(v.clone()),
                         _ => strs.push(v),
                     }
                 }
@@ -1938,7 +1955,9 @@ impl Context {
         Ok(JSValue::Object(d))
     }
 
-    /// `Object.defineProperty` semantics from a descriptor object.
+    /// `Object.defineProperty` semantics from a descriptor object: the single
+    /// ValidateAndApply spine (spec 10.1.6.3); rejections surface as
+    /// TypeErrors at the builtin layer.
     pub fn define_property_js(&mut self, o: JSObject, key: JSValue, desc: JSValue) -> JsResult<()> {
         let k = self.to_property_key(key)?;
         // Proxy: [[DefineOwnProperty]] — the trap owns the write, then the
@@ -1948,57 +1967,12 @@ impl Context {
             crate::builtins::proxy::trapped_define(self, o, &k, desc)?;
             return Ok(());
         }
-        let dobj = self.to_object(desc)?;
-        // read every descriptor attr eagerly (no closure borrowing self)
-        let d_get = self.get(JSValue::Object(dobj), JSValue::from("get"))?;
-        let d_set = self.get(JSValue::Object(dobj), JSValue::from("set"))?;
-        let d_value = self.get(JSValue::Object(dobj), JSValue::from("value"))?;
-        let d_wri = self.get(JSValue::Object(dobj), JSValue::from("writable"))?;
-        let d_enu = self.get(JSValue::Object(dobj), JSValue::from("enumerable"))?;
-        let d_cnf = self.get(JSValue::Object(dobj), JSValue::from("configurable"))?;
-        let has_get = !d_get.is_undefined();
-        let has_set = !d_set.is_undefined();
-        let has_val = !d_value.is_undefined() || matches!(self.heap.own_prop(dobj, &PropKey::from_atom(Atom::from("value"))), Some(_));
-        let has_wri = !d_wri.is_undefined();
-        let enu = if d_enu.is_undefined() { None } else { Some(Context::to_boolean(d_enu)) };
-        let cnf = if d_cnf.is_undefined() { None } else { Some(Context::to_boolean(d_cnf)) };
-        let wri = if d_wri.is_undefined() { None } else { Some(Context::to_boolean(d_wri)) };
-        // prev flags come from props, else the array's dense exotic spaces
-        // (indices are W/E/C, `length` is W:true/E:false/C:false)
-        let prev_flags = match self.heap.own_prop(o, &k).map(|p| p.flags()) {
-            Some(f) => Some(f),
-            None => match (self.heap.get(o), &k) {
-                (Some(ObjectData::Array { data, .. }), PropKey::Index(i)) => {
-                    let i = *i as usize;
-                    if i < data.length as usize && !data.is_hole(i) {
-                        Some(PropFlags { writable: true, enumerable: true, configurable: true })
-                    } else {
-                        None
-                    }
-                }
-                (Some(ObjectData::Array { .. }), PropKey::Atom(a)) if a.as_str() == "length" => {
-                    Some(PropFlags { writable: true, enumerable: false, configurable: false })
-                }
-                (Some(ObjectData::TypedArray { view, .. }), PropKey::Index(i)) => {
-                    if (*i as usize) < view.length {
-                        Some(PropFlags { writable: true, enumerable: true, configurable: true })
-                    } else {
-                        None
-                    }
-                }
-                _ => None,
-            },
-        };
-        let enu = enu.or(prev_flags.map(|f| f.enumerable)).unwrap_or(false);
-        let cnf = cnf.or(prev_flags.map(|f| f.configurable)).unwrap_or(false);
-        if has_get || has_set {
-            if has_val || has_wri {
-                return Err(JsError::type_err("Invalid property descriptor. Cannot both specify accessors and a value or writable attribute"));
+        if !crate::builtins::object::define_own_prop_bool(self, o, &k, desc)? {
+            let sealed = shape_of(self.heap.get(o).ok_or_else(|| JsError::type_err("Cannot convert undefined or null to object"))?).map_or(false, |s| s.sealed || s.frozen);
+            if sealed {
+                return Err(JsError::type_err(format!("Cannot define property {}, object is not extensible", k.display())));
             }
-            self.define_accessor(o, k, d_get, d_set, PropFlags { writable: false, enumerable: enu, configurable: cnf });
-        } else {
-            let writable = wri.or(prev_flags.map(|f| f.writable)).unwrap_or(false);
-            self.define_value(o, k, d_value, PropFlags { writable, enumerable: enu, configurable: cnf });
+            return Err(JsError::type_err(format!("Cannot redefine property: {}", k.display())));
         }
         Ok(())
     }
@@ -2411,6 +2385,36 @@ impl Context {
                     r
                 }
             }
+        } else if matches!(
+            self.heap.get(o),
+            Some(ObjectData::Function { func, .. }) if matches!(func.flavor, FnFlavor::Bound { .. })
+        ) {
+            // Bound function [[Construct]] (spec 10.2.2): boundArgs ++
+            // args go to the TARGET's [[Construct]] with the ORIGINAL
+            // newTarget — the bound `this` plays no part in construction.
+            // When newTarget exposes no object `prototype` (bound functions
+            // have no own prototype), the instance takes the TARGET's
+            // prototype (ng + node pin `new Foo.bind(...)( ) instanceof Foo`)
+            let (target, ba) = match self.heap.get(o) {
+                Some(ObjectData::Function { func, .. }) => match &func.flavor {
+                    FnFlavor::Bound { target, args, .. } => (*target, args.clone()),
+                    _ => unreachable!(),
+                },
+                _ => unreachable!(),
+            };
+            let mut full = ba;
+            full.extend_from_slice(args);
+            let nt_eff = match self.get(nt.clone(), JSValue::from("prototype"))? {
+                JSValue::Object(_) => nt,
+                _ => match self.get(JSValue::Object(target), JSValue::from("prototype"))? {
+                    JSValue::Object(_) => JSValue::Object(target),
+                    _ => nt,
+                },
+            };
+            self.call_depth += 1;
+            let r = self.construct(JSValue::Object(target), &full, Some(nt_eff));
+            self.call_depth -= 1;
+            r
         } else {
             // native namespace callable with a throwing [[Construct]] (`Symbol`)
             if self.ctor_throws(o) {
@@ -2670,21 +2674,31 @@ impl Context {
         match self.heap.get(o) {
             Some(ObjectData::Array { data, props, .. }) => {
                 // recorded (deleted) holes drop out; a normal Array(n) tail
-                // still enumerates, a degenerate virtual tail stops at the cap
+                // still enumerates, a degenerate virtual tail stops at the cap;
+                // a props-held index (redefined accessor / custom flags) owns
+                // its own enumerability and shadows the dense slot
                 for i in 0..data.enum_limit() {
-                    if data.recorded_hole(i) {
-                        continue;
+                    match props.get(&PropKey::Index(i as u32)) {
+                        Some(p) => {
+                            if p.flags().enumerable {
+                                out.push(JSValue::from(std::rc::Rc::<str>::from(i.to_string().as_str())));
+                            }
+                        }
+                        None => {
+                            if !data.recorded_hole(i) {
+                                out.push(JSValue::from(std::rc::Rc::<str>::from(i.to_string().as_str())));
+                            }
+                        }
                     }
-                    out.push(JSValue::from(std::rc::Rc::<str>::from(i.to_string().as_str())));
                 }
                 for (k, p) in props.iter() {
                     if p.flags().enumerable {
-                        if let PropKey::Atom(a) = k {
+                        if let PropKey::Atom(a) = &k {
                             if a.as_str() != "length" {
                                 out.push(JSValue::Str(a.0.clone()));
                             }
                         } else if let PropKey::Symbol(s) = k {
-                            out.push(JSValue::Object(s));
+                            out.push(JSValue::Symbol(s));
                         }
                     }
                 }
@@ -2702,7 +2716,7 @@ impl Context {
                     match k {
                         PropKey::Atom(a) => out.push(JSValue::Str(a.0.clone())),
                         PropKey::Index(i) => out.push(JSValue::from(std::rc::Rc::<str>::from(i.to_string().as_str()))),
-                        PropKey::Symbol(s) => out.push(JSValue::Object(s)),
+                        PropKey::Symbol(s) => out.push(JSValue::Symbol(s)),
                     }
                 }
             }
@@ -2733,7 +2747,7 @@ impl Context {
                     match k {
                         PropKey::Atom(a) => strs.push(JSValue::Str(a.0.clone())),
                         PropKey::Index(i) => idx_keys.push(i),
-                        PropKey::Symbol(s) => syms.push(JSValue::Object(s)),
+                        PropKey::Symbol(s) => syms.push(JSValue::Symbol(s)),
                     }
                 }
                 // spec OrdinaryOwnPropertyKeys: integer keys ascending, then
@@ -2758,36 +2772,34 @@ impl Context {
 
     /// Own keys ignoring enumerability (Object.getOwnPropertyNames incl. length).
     pub fn own_property_names(&mut self, o: JSObject) -> Vec<JSValue> {
-        // engine-internal payload/marker slots (quickjs-ng keeps these in
-        // C-level internal slots; the port stashes them under `$`-names on
-        // the property map — they must never surface here)
-        fn internal_slot(name: &str) -> bool {
-            matches!(
-                name,
-                "$args" | "$arr" | "$buf" | "$callable" | "$col" | "$ctor" | "$ctor-throws"
-                    | "$data" | "$file" | "$fname" | "$hint" | "$idx" | "$i" | "$line" | "$method"
-                    | "$native" | "$ns" | "$prev" | "$prim" | "$re" | "$reject" | "$src" | "$ta"
-                    | "$value" | "$views" | "$done" | "$recs" | "$dsp"
-            )
-        }
         let mut out = Vec::new();
         match self.heap.get(o) {
             Some(ObjectData::Array { data, props, .. }) => {
                 // recorded (deleted) holes drop out; a normal Array(n) tail
-                // still enumerates, a degenerate virtual tail stops at the cap
+                // still enumerates, a degenerate virtual tail stops at the cap;
+                // a props-held index (redefined accessor / custom flags) owns
+                // its own enumerability and shadows the dense slot
                 for i in 0..data.enum_limit() {
-                    if data.recorded_hole(i) {
-                        continue;
+                    match props.get(&PropKey::Index(i as u32)) {
+                        Some(p) => {
+                            if p.flags().enumerable {
+                                out.push(JSValue::from(std::rc::Rc::<str>::from(i.to_string().as_str())));
+                            }
+                        }
+                        None => {
+                            if !data.recorded_hole(i) {
+                                out.push(JSValue::from(std::rc::Rc::<str>::from(i.to_string().as_str())));
+                            }
+                        }
                     }
-                    out.push(JSValue::from(std::rc::Rc::<str>::from(i.to_string().as_str())));
                 }
                 for (k, _) in props.iter() {
-                    if let PropKey::Atom(a) = k {
+                    if let PropKey::Atom(a) = &k {
                         if !internal_slot(a.as_str()) {
                             out.push(JSValue::Str(a.0.clone()));
                         }
                     } else if let PropKey::Symbol(s) = k {
-                        out.push(JSValue::Object(s));
+                        out.push(JSValue::Symbol(s));
                     }
                 }
             }
@@ -2805,7 +2817,7 @@ impl Context {
                             }
                         }
                         PropKey::Index(i) => out.push(JSValue::from(std::rc::Rc::<str>::from(i.to_string().as_str()))),
-                        PropKey::Symbol(sy) => out.push(JSValue::Object(sy)),
+                        PropKey::Symbol(sy) => out.push(JSValue::Symbol(sy)),
                     }
                 }
             }
@@ -2822,7 +2834,7 @@ impl Context {
                             }
                         }
                         PropKey::Index(i) => out.push(JSValue::from(std::rc::Rc::<str>::from(i.to_string().as_str()))),
-                        PropKey::Symbol(sy) => out.push(JSValue::Object(sy)),
+                        PropKey::Symbol(sy) => out.push(JSValue::Symbol(sy)),
                     }
                 }
             }
@@ -2843,17 +2855,43 @@ impl Context {
                     | ObjectData::Promise { props, .. } => props,
                     _ => return out,
                 };
+                // OrdinaryOwnPropertyKeys order: integer keys ascending, then
+                // strings in insertion order, then symbols in insertion order
+                // (the proxy no-trap [[OwnPropertyKeys]] arm lands here, and
+                // a wrapper's char indices + `length` live in props)
+                let mut strs: Vec<JSValue> = Vec::new();
+                let mut syms: Vec<JSValue> = Vec::new();
+                let mut idx_keys: Vec<u32> = Vec::new();
+                let is_wrapper = matches!(od, ObjectData::Wrapper { prim: JSValue::Str(_), .. });
+                let wlen = if let ObjectData::Wrapper { prim: JSValue::Str(s), .. } = od {
+                    utf16_len(s)
+                } else {
+                    0
+                };
+                if is_wrapper {
+                    idx_keys.extend(0..wlen as u32);
+                }
                 for (k, _) in props.iter() {
                     match k {
                         PropKey::Atom(a) => {
                             if !internal_slot(a.as_str()) {
-                                out.push(JSValue::Str(a.0.clone()));
+                                strs.push(JSValue::Str(a.0.clone()));
                             }
                         }
-                        PropKey::Index(i) => out.push(JSValue::from(std::rc::Rc::<str>::from(i.to_string().as_str()))),
-                        PropKey::Symbol(s) => out.push(JSValue::Object(s)),
+                        PropKey::Index(i) => {
+                            if !idx_keys.contains(&i) {
+                                idx_keys.push(i);
+                            }
+                        }
+                        PropKey::Symbol(s) => syms.push(JSValue::Symbol(s)),
                     }
                 }
+                idx_keys.sort_unstable();
+                for i in idx_keys {
+                    out.push(JSValue::from(std::rc::Rc::<str>::from(i.to_string().as_str())));
+                }
+                out.extend(strs);
+                out.extend(syms);
             }
             None => {}
         }
@@ -2899,6 +2937,7 @@ impl Context {
     fn for_in_key_id(v: &JSValue) -> String {
         match v {
             JSValue::Str(s) => s.as_ref().into(),
+            JSValue::Symbol(s) => format!("@sym{}", s.idx),
             JSValue::Object(o) => format!("@sym{}", o.idx),
             JSValue::Number(n) => n.to_string(),
             _ => String::new(),
@@ -2917,10 +2956,16 @@ impl Context {
                     enums.push(JSValue::from(std::rc::Rc::<str>::from(i.to_string().as_str())));
                 }
                 for (k, p) in props.iter() {
+                    // engine-internal marker slots never surface
+                    if let PropKey::Atom(a) = &k {
+                        if internal_slot(a.as_str()) {
+                            continue;
+                        }
+                    }
                     let id = match k {
                         PropKey::Atom(a) => JSValue::Str(a.0.clone()),
                         PropKey::Index(i) => JSValue::from(std::rc::Rc::<str>::from(i.to_string().as_str())),
-                        PropKey::Symbol(sy) => JSValue::Object(sy),
+                        PropKey::Symbol(sy) => JSValue::Symbol(sy),
                     };
                     if p.flags().enumerable {
                         enums.push(id);
@@ -2936,10 +2981,15 @@ impl Context {
                     enums.push(JSValue::from(std::rc::Rc::<str>::from(i.to_string().as_str())));
                 }
                 for (k, p) in props.iter() {
+                    if let PropKey::Atom(a) = &k {
+                        if internal_slot(a.as_str()) {
+                            continue;
+                        }
+                    }
                     let id = match k {
                         PropKey::Atom(a) => JSValue::Str(a.0.clone()),
                         PropKey::Index(i) => JSValue::from(std::rc::Rc::<str>::from(i.to_string().as_str())),
-                        PropKey::Symbol(sy) => JSValue::Object(sy),
+                        PropKey::Symbol(sy) => JSValue::Symbol(sy),
                     };
                     if p.flags().enumerable {
                         enums.push(id);
@@ -2983,7 +3033,7 @@ impl Context {
                     let id = match k {
                         PropKey::Atom(a) => JSValue::Str(a.0.clone()),
                         PropKey::Index(i) => JSValue::from(std::rc::Rc::<str>::from(i.to_string().as_str())),
-                        PropKey::Symbol(s) => JSValue::Object(s),
+                        PropKey::Symbol(s) => JSValue::Symbol(s),
                     };
                     if p.flags().enumerable {
                         enums.push(id);
@@ -3014,9 +3064,13 @@ impl Context {
                 let mut syms: Vec<(JSValue, bool)> = Vec::new();
                 for (k, p) in props.iter() {
                     match k {
-                        PropKey::Atom(a) => strs.push((JSValue::Str(a.0.clone()), p.flags().enumerable)),
+                        PropKey::Atom(a) => {
+                            if !internal_slot(a.as_str()) {
+                                strs.push((JSValue::Str(a.0.clone()), p.flags().enumerable));
+                            }
+                        }
                         PropKey::Index(i) => idx_keys.push((i, p.flags().enumerable)),
-                        PropKey::Symbol(s) => syms.push((JSValue::Object(s), p.flags().enumerable)),
+                        PropKey::Symbol(s) => syms.push((JSValue::Symbol(s), p.flags().enumerable)),
                     }
                 }
                 idx_keys.sort_unstable();
@@ -3422,4 +3476,17 @@ impl RealmSkeleton {
             ctors: std::collections::HashMap::new(),
         }
     }
+}
+
+/// engine-internal payload/marker slots (quickjs-ng keeps these in C-level
+/// internal slots; the port stashes them under `$`-names on the property
+/// map) — they must never surface through enumeration or `getOwnPropertyNames`
+pub(crate) fn internal_slot(name: &str) -> bool {
+    matches!(
+        name,
+        "$args" | "$arr" | "$buf" | "$callable" | "$col" | "$ctor" | "$ctor-throws"
+            | "$data" | "$file" | "$fname" | "$hint" | "$idx" | "$i" | "$line" | "$method"
+            | "$native" | "$ns" | "$prev" | "$prim" | "$re" | "$reject" | "$src" | "$ta"
+            | "$value" | "$views" | "$done" | "$recs" | "$dsp"
+    )
 }

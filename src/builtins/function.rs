@@ -134,10 +134,9 @@ fn bind(cx: &mut Context, this: JSValue, args: &[JSValue], _f: JSObject) -> JsRe
     let name = format!("bound {target_name}");
     let name_a = cx.intern(&name);
     let length = target_len(cx, to).saturating_sub(bound_args.len());
-    // bound functions expose a `prototype` only when the target does
-    let has_prototype = cx.get(this.clone(), JSValue::from("prototype"))?.is_object();
-    let bound_proto: Option<JSObject> = if has_prototype { Some(cx.new_plain().as_object().unwrap()) } else { None };
-
+    // spec 10.2.1: a bound function has NO own `prototype` and its
+    // [[Prototype]] is %Function.prototype%; construction falls back to
+    // the TARGET's prototype (see construct's Bound arm), node + ng pin
     let fproto = cx.realm().function_proto;
     let f = cx.heap.alloc(ObjectData::Function {
         shape: Shape::new(ObjKind::Function, Atom::from("Function")),
@@ -146,7 +145,7 @@ fn bind(cx: &mut Context, this: JSValue, args: &[JSValue], _f: JSObject) -> JsRe
         func: FnData {
             flavor: FnFlavor::Bound { target: to, this: this_arg, args: bound_args },
             env: None,
-            proto_obj: bound_proto,
+            proto_obj: None,
             home: None,
             length,
             name: Some(name_a.clone()),
@@ -159,13 +158,6 @@ fn bind(cx: &mut Context, this: JSValue, args: &[JSValue], _f: JSObject) -> JsRe
     });
     cx.define_value(f, pk("name"), JSValue::from(name.as_str()), PropFlags { writable: false, enumerable: false, configurable: true });
     cx.define_value(f, pk("length"), JSValue::int(length as i32), PropFlags { writable: false, enumerable: false, configurable: true });
-    if let Some(poo) = bound_proto {
-        // bound-function `prototype` is configurable (spec 10.2.1), unlike a
-        // regular function's — `Object.defineProperty(bound, "prototype", …)`
-        // must succeed (bug1296)
-        cx.define_value(f, pk("prototype"), JSValue::Object(poo), PropFlags { writable: true, enumerable: false, configurable: true });
-        cx.define_value(poo, pk("constructor"), JSValue::Object(f), PropFlags { writable: true, enumerable: false, configurable: true });
-    }
     Ok(JSValue::Object(f))
 }
 
@@ -350,21 +342,32 @@ mod tests {
     }
 
     #[test]
-    fn bind_ctor_target_gets_fresh_prototype() {
+    fn bind_ctor_instance_inherits_target_prototype() {
         let mut cx = cx();
         let bind = proto_method(&mut cx, "bind");
-        // `Object` publishes a `prototype`, so its bound function does too
+        // spec 10.2.1: a bound function has NO own `prototype` and its
+        // [[Prototype]] is %Function.prototype% (node + ng pin)
         let ctor = cx.get(cx.global_value(), JSValue::from("Object")).unwrap();
-        let bound = cx.call(bind, ctor.clone(), &[JSValue::Null]).unwrap();
-        let bproto = cx.get(bound.clone(), JSValue::from("prototype")).unwrap();
-        assert!(matches!(bproto, JSValue::Object(_)));
-        assert!(ident(&cx.get(bproto.clone(), JSValue::from("constructor")).unwrap(), &bound));
-        // a plain native function publishes no prototype
+        let bound = cx.call(bind.clone(), ctor.clone(), &[JSValue::Null]).unwrap();
+        assert!(matches!(
+            cx.get(bound.clone(), JSValue::from("prototype")).unwrap(),
+            JSValue::Undefined
+        ));
+        assert!(ident(
+            &cx.get(JSValue::Object(cx.realm().function_proto), JSValue::Undefined).unwrap_or(JSValue::Object(cx.realm().function_proto)),
+            &JSValue::Object(cx.realm().function_proto)
+        ));
+        assert_eq!(cx.heap.proto_of(bound.as_object().unwrap()), Some(Some(cx.realm().function_proto)));
+        // construction still inherits the TARGET's prototype (spec 10.2.2
+        // OrdinaryCreateFromConstructor's fallback when newTarget exposes
+        // none) — `new BoundObject()` is an `Object`
+        let inst = cx.construct(bound.clone(), &[], None).unwrap();
+        let cproto = cx.get(JSValue::Object(ctor.as_object().unwrap()), JSValue::from("prototype")).unwrap();
+        assert!(ident(&cproto, &JSValue::Object(cx.heap.proto_of(inst.as_object().unwrap()).unwrap().unwrap())));
+        // a plain native function (no prototype) binds to no prototype too
         let f = native(&mut cx, "plain", |_cx, _this, _a, _f| Ok(JSValue::Undefined));
-        let bind2 = proto_method(&mut cx, "bind");
-        let nb = cx.call(bind2, f, &[JSValue::Null]).unwrap();
-        assert!(matches!(cx.get(nb.clone(), JSValue::from("prototype")).unwrap(), JSValue::Undefined));
-        assert!(matches!(cx.get(ctor, JSValue::from("prototype")).unwrap(), JSValue::Object(_)));
+        let nb = cx.call(bind, f, &[JSValue::Null]).unwrap();
+        assert!(matches!(cx.get(nb, JSValue::from("prototype")).unwrap(), JSValue::Undefined));
     }
 
     #[test]

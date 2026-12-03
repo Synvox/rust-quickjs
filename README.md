@@ -44,11 +44,10 @@ Validated continuously against the upstream `quickjs/tests/*.js` corpus
   general categories via generated unicode tables.
 - **Proxy trap edge cases**: all traps dispatch with their invariant suites
   (incl. `apply`/`construct` delegation and revocable proxies; the `[[Get]]`
-  prototype-chain walk, `HasProperty`/`[[GetOwnProperty]]` chain walks and
-  preventExtensions are trap-aware); 7 of 311 test262 cases still fail on
-  trap-call *ordering* and receiver-binding edges (e.g. `set` with a foreign
-  receiver, define/delete on proxy-target chains) — honest failures under
-  active triage, not missing traps.
+  prototype-chain walk, `HasProperty`/`[[GetOwnProperty]]` chain walks,
+  `[[DefineOwnProperty]]` verdict forwarding and preventExtensions are
+  trap-aware); all 273 runnable test262 Proxy cases pass (the other 38 are
+  skipped: 37 cross-realm `createRealm` harness tests + 1 generators).
 - **quickjs-ng ↔ Node divergences**: where upstream quickjs-ng deviates
   from standard Node/V8 (named-group scope cap) we follow quickjs-ng;
   our own narrowings (no timezone database ⇒ UTC) are catalogued in

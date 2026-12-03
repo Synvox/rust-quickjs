@@ -214,7 +214,7 @@ pub fn leftover(cx: &mut Context, src: JSObject, used: &[HeapKey]) -> JsResult<J
                 Some(i) => HeapKey::Index(i),
                 None => HeapKey::Atom(cx.intern_rc(s.clone())),
             },
-            JSValue::Object(sym) => HeapKey::Symbol(*sym),
+            JSValue::Symbol(sym) | JSValue::Object(sym) => HeapKey::Symbol(*sym),
             _ => continue,
         };
         if used.iter().any(|u| *u == hk) {

@@ -101,6 +101,6 @@ follows spec/Node, so sloppy assignments here silently no-op; do not
 
 `README.md` — "Known gaps": generators/async, BigInt, lookbehind,
 possessive quantifiers, v-mode set operators (`&&`/`--`/`~~`), nested
-classes, multi-codepoint `\q{ab}` strings, 16-bit slot-limit trio,
-Proxy apply/construct traps. Those are *ours-only*, not quickjs-ng
+classes, multi-codepoint `\q{ab}` strings, 16-bit slot-limit trio.
+Those are *ours-only*, not quickjs-ng
 behavioral divergences; V8 supports some of them.

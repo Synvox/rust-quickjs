@@ -705,14 +705,21 @@ pub(crate) fn trapped_define(cx: &mut Context, o: JSObject, k: &PropKey, desc: J
     let (t, h) = match parts(cx, o) {
         Some(p) => p,
         None => {
-            cx.define_property_js(o, key_value(k), desc)?;
-            return Ok(true);
+            // not a proxy: direct ValidateAndApply (returns true here; every
+            // rejection is the target's own verdict, enforced in the spine)
+            return crate::builtins::object::define_own_prop_bool(cx, o, k, desc);
         }
     };
     match get_trap(cx, o, "defineProperty")? {
         None => {
-            cx.define_property_js(t, key_value(k), desc)?;
-            Ok(true)
+            // absent trap → the TARGET's own [[DefineOwnProperty]]: a proxy
+            // target recurses through its dispatcher (its trap's verdict
+            // propagates), an ordinary target runs ValidateAndApply
+            if parts(cx, t).is_some() {
+                trapped_define(cx, t, k, desc)
+            } else {
+                crate::builtins::object::define_own_prop_bool(cx, t, k, desc)
+            }
         }
         Some(f) => {
             let r = cx.call(f, JSValue::Object(h), &[JSValue::Object(t), key_value(k), desc.clone()])?;

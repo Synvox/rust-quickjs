@@ -284,6 +284,23 @@ fn set_proto_checked(cx: &mut Context, o: JSObject, p: JSValue) -> JsResult<JSVa
 /// objects come from `Context::get_own_descriptor` (one spine for ordinary,
 /// exotic and proxy slots).
 fn define_from_descriptor(cx: &mut Context, o: JSObject, key: PropKey, desc: JSValue) -> JsResult<JSValue> {
+    if !define_own_prop_bool(cx, o, &key, desc)? {
+        let sealed = shape_of(cx.heap.get(o).ok_or_else(|| JsError::type_err("Cannot convert undefined or null to object"))?).map_or(false, |s| s.sealed || s.frozen);
+        if sealed {
+            return Err(JsError::type_err(format!("Cannot define property {}, object is not extensible", key.display())));
+        }
+        return Err(JsError::type_err(format!("Cannot redefine property: {}", key.display())));
+    }
+    Ok(JSValue::Object(o))
+}
+
+/// `[[DefineOwnProperty]]` / ValidateAndApplyPropertyDescriptor (spec
+/// 10.1.6.3): spec `throw` cases (bad descriptor kinds, non-callable
+/// accessors, invalid array length) are `Err`; every other rejection
+/// (non-configurable conflicts, sealed create, exotic read-only slots)
+/// answers `Ok(false)` so `Reflect` can report it without a TypeError and
+/// proxy chains propagate the verdict.
+pub(crate) fn define_own_prop_bool(cx: &mut Context, o: JSObject, key: &PropKey, desc: JSValue) -> JsResult<bool> {
     if !desc.is_object() {
         return Err(JsError::type_err("Property description must be an object"));
     }
@@ -310,29 +327,80 @@ fn define_from_descriptor(cx: &mut Context, o: JSObject, key: PropKey, desc: JSV
         _ => None,
     };
 
-    let existing = cx.heap.own_prop(o, &key).cloned();
+    let _ = ta_len;
+
+    // exotic writes / read-only refusals (spec 23.2.5.9, 21.1.5.2,
+    // 10.4.1.4): TypedArray live indices write the backing buffer; TA
+    // out-of-range indices answer true without storing (the exotic object
+    // never gains a "can't" expando, node/ng pinned); other TA keys and
+    // string-wrapper out-of-range keys are ordinary defines. String-wrapper
+    // chars/`length` are read-only ⇒ reject (ng: TypeError)
+    match cx.heap.get(o) {
+        Some(ObjectData::TypedArray { view, .. }) => match key {
+            PropKey::Index(i) if (*i as usize) < view.length => {
+                let v = if has_value { cx.get(JSValue::Object(dobj), JSValue::from("value"))? } else { JSValue::Undefined };
+                cx.ta_set(o, *i, v)?;
+                return Ok(true);
+            }
+            PropKey::Index(_) => return Ok(true),
+            PropKey::Atom(a) if a.as_str() == "length" => return Ok(true),
+            _ => {}
+        },
+        Some(ObjectData::Wrapper { prim: JSValue::Str(s), .. }) => match key {
+            PropKey::Index(i) if (*i as usize) < crate::context::utf16_len(s) => return Ok(false),
+            PropKey::Atom(a) if a.as_str() == "length" => return Ok(false),
+            _ => {}
+        },
+        _ => {}
+    }
+
+    // `existing` comes from `props`, else the exotic index/length spaces
+    // (spec 10.4.1.4 / 10.4.5.2 / 20.1.1.4): a present dense index is a
+    // writable-enumerable-configurable data slot, the array `length` is
+    // writable non-enumerable non-configurable (ng pinned)
+    let existing = match cx.heap.own_prop(o, key).cloned() {
+        Some(p) => Some(p),
+        None => match (cx.heap.get(o), key) {
+            (Some(ObjectData::Array { data, .. }), PropKey::Index(i)) => {
+                let i = *i as usize;
+                if i < data.length as usize && !data.is_hole(i) {
+                    Some(Prop::data(data.elems.get(i).cloned().unwrap_or(JSValue::Undefined), PropFlags { writable: true, enumerable: true, configurable: true }))
+                } else {
+                    None
+                }
+            }
+            (Some(ObjectData::Array { data, .. }), PropKey::Atom(a)) if a.as_str() == "length" => {
+                Some(Prop::data(JSValue::uint(data.length), PropFlags { writable: true, enumerable: false, configurable: false }))
+            }
+            _ => None,
+        },
+    };
     let is_new = existing.is_none();
     if is_new {
-        let exotic_len = match (&key, &array_len, &ta_len) {
-            (PropKey::Atom(a), Some(_), _) | (PropKey::Atom(a), None, Some(_)) => a.as_str() == "length",
-            _ => false,
-        };
-        if !exotic_len {
-            let sealed = shape_of(cx.heap.get(o).ok_or_else(|| JsError::type_err("Cannot convert undefined or null to object"))?).map_or(false, |s| s.sealed || s.frozen);
-            if sealed {
-                return Err(JsError::type_err(format!("Cannot define property {}, object is not extensible", key.display())));
-            }
+        let sealed = shape_of(cx.heap.get(o).ok_or_else(|| JsError::type_err("Cannot convert undefined or null to object"))?).map_or(false, |s| s.sealed || s.frozen);
+        if sealed {
+            return Ok(false);
         }
     }
 
+    // spec 10.1.6.3: attributes ABSENT from the descriptor keep the current
+    // slot's flags (validate step 5/6); they default false only for a NEW
+    // property (step 4)
     let cur_flags = existing.as_ref().map(|p| p.flags());
+    let desc_wri = has_writable && Context::to_boolean(cx.get(JSValue::Object(dobj), JSValue::from("writable"))?);
     let new_flags = PropFlags {
-        writable: match (&existing, has_writable) {
-            (Some(_), false) => cur_flags.unwrap().writable,
-            (_, _) => has_writable && Context::to_boolean(cx.get(JSValue::Object(dobj), JSValue::from("writable"))?),
+        writable: match cur_flags {
+            Some(f) if !has_writable => f.writable,
+            _ => desc_wri,
         },
-        enumerable,
-        configurable,
+        enumerable: match cur_flags {
+            Some(f) if !has_enum => f.enumerable,
+            _ => enumerable,
+        },
+        configurable: match cur_flags {
+            Some(f) if !has_config => f.configurable,
+            _ => configurable,
+        },
     };
 
     let new_prop = if has_get || has_set {
@@ -364,94 +432,63 @@ fn define_from_descriptor(cx: &mut Context, o: JSObject, key: PropKey, desc: JSV
             Some(Prop::Accessor { get: eg, set: es, flags }) => {
                 if !flags.configurable {
                     if configurable {
-                        return Err(JsError::type_err(format!("Cannot redefine property: {}", key.display())));
+                        return Ok(false);
                     }
                     if !same_fn(cx, eg, &g) || !same_fn(cx, es, &s) {
-                        return Err(JsError::type_err(format!("Cannot redefine property: {}", key.display())));
+                        return Ok(false);
                     }
                 }
             }
             Some(Prop::Data { flags, .. }) => {
                 if !flags.configurable {
-                    return Err(JsError::type_err(format!("Cannot redefine property: {}", key.display())));
+                    return Ok(false);
                 }
             }
             None => {}
         }
-        Prop::accessor(g, s, PropFlags { writable: false, enumerable, configurable })
+        Prop::accessor(g, s, PropFlags { writable: false, enumerable: new_flags.enumerable, configurable: new_flags.configurable })
     } else {
         let value = if has_value { cx.get(JSValue::Object(dobj), JSValue::from("value"))? } else { existing.as_ref().and_then(|p| match p { Prop::Data { value, .. } => Some(value.clone()), _ => None }).unwrap_or(JSValue::Undefined) };
+        // dense `length` keeps its numeric domain (spec 10.4.1.7): the
+        // stored value is the canonical index number (ToNumber + range check)
+        let mut value = value;
+        if let PropKey::Atom(a) = key {
+            if a.as_str() == "length" && array_len.is_some() {
+                let n = cx.to_number(value.clone())?;
+                let t = crate::number::to_integer(n);
+                if !n.is_finite() || t < 0.0 || t > 4294967295.0 {
+                    return Err(JsError::range_err("Invalid array length"));
+                }
+                value = JSValue::uint(t as u32);
+            }
+        }
         if let Some(Prop::Data { value: ev, flags }) = &existing {
             if !flags.configurable {
                 if configurable {
-                    return Err(JsError::type_err(format!("Cannot redefine property: {}", key.display())));
+                    return Ok(false);
                 }
                 if new_flags.enumerable != flags.enumerable {
-                    return Err(JsError::type_err(format!("Cannot redefine property: {}", key.display())));
+                    return Ok(false);
                 }
                 if !flags.writable {
                     if new_flags.writable {
-                        return Err(JsError::type_err(format!("Cannot redefine property: {}", key.display())));
+                        return Ok(false);
                     }
-                    if !cx.get(JSValue::Object(dobj), JSValue::from("value"))?.same_value(ev) {
-                        return Err(JsError::type_err(format!("Cannot assign to read only property '{}' of object", key.display())));
+                    if has_value && !cx.get(JSValue::Object(dobj), JSValue::from("value"))?.same_value(ev) {
+                        return Ok(false);
                     }
                 }
             }
         } else if let Some(Prop::Accessor { flags, .. }) = &existing {
             if !flags.configurable {
-                return Err(JsError::type_err(format!("Cannot redefine property: {}", key.display())));
+                return Ok(false);
             }
         }
         Prop::data(value, new_flags)
     };
 
-    // dense `length` bookkeeping: keep the exotic field in sync
-    if let PropKey::Atom(a) = &key {
-        if a.as_str() == "length" {
-            if let Some((_, _, _)) = &array_len {
-                let pv = match &new_prop {
-                    Prop::Data { value, .. } => value.clone(),
-                    Prop::Accessor { .. } => JSValue::Undefined,
-                };
-                let n = cx.to_number(pv)?;
-                let t = crate::number::to_integer(n);
-                if !n.is_finite() || t < 0.0 || t > 4294967295.0 || n.trunc() != t {
-                    return Err(JsError::range_err("Invalid array length"));
-                }
-                let target = t as u32;
-                if let Some(ObjectData::Array { data, .. }) = cx.heap.get_mut(o) {
-                    data.length = target;
-                    data.elems.truncate(target as usize);
-                }
-                cx.define(o, key, new_prop);
-                return Ok(JSValue::Object(o));
-            }
-        }
-    }
-    let _ = ta_len;
-
-    // exotic receivers silently refuse: string wrappers, typed-array length /
-    // out-of-range indices
-    match cx.heap.get(o) {
-        Some(ObjectData::Wrapper { prim: JSValue::Str(s), .. }) => {
-            let allowed_index = matches!(&key, PropKey::Index(i) if (*i as usize) < crate::context::utf16_len(s));
-            if !allowed_index {
-                return Ok(JSValue::Object(o));
-            }
-        }
-        Some(ObjectData::TypedArray { view, .. }) => {
-            let oor = matches!(&key, PropKey::Index(i) if (*i as usize) >= view.length);
-            let is_len = matches!(&key, PropKey::Atom(a) if a.as_str() == "length");
-            if oor || is_len {
-                return Ok(JSValue::Object(o));
-            }
-        }
-        _ => {}
-    }
-
-    cx.define(o, key, new_prop);
-    Ok(JSValue::Object(o))
+    cx.define(o, key.clone(), new_prop);
+    Ok(true)
 }
 
 fn same_fn(_cx: &Context, a: &JSValue, b: &JSValue) -> bool {

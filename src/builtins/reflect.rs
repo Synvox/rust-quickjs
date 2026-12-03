@@ -92,8 +92,9 @@ fn r_define(cx: &mut Context, _t: JSValue, a: &[JSValue], _f: JSObject) -> JsRes
         let ok = crate::builtins::proxy::trapped_define(cx, o, &pk, JSValue::Object(dobj))?;
         return Ok(JSValue::Bool(ok));
     }
-    cx.define_property_js(o, k, JSValue::Object(dobj))?;
-    Ok(JSValue::Bool(true))
+    let pk = cx.to_property_key(k)?;
+    let ok = crate::builtins::object::define_own_prop_bool(cx, o, &pk, JSValue::Object(dobj))?;
+    Ok(JSValue::Bool(ok))
 }
 
 fn r_get_proto(cx: &mut Context, _t: JSValue, a: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
