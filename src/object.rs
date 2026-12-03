@@ -255,6 +255,20 @@ pub struct PropMap {
     /// dense-array writes skip the [[Set]] proto walk when the whole chain
     /// is index-free (`Array.prototype[5] = x` re-enables the walk)
     idx_keys: usize,
+    /// 4-entry lookup cache. The content hash over the name bytes was the
+    /// hottest frame in every loop profile (`obj.a`, global reads); an
+    /// interned-Atom key pointer-compares instead — four `Cell`s, no
+    /// hashing, no borrow flags (a smaller cache thrashes on
+    /// `obj.a;obj.b;obj.c;obj.d` loops). `pin` keeps each cached key's
+    /// `Rc` alive so a stored address can never alias a freed allocation;
+    /// `NULL` means "empty". Caches hits AND misses (`usize::MAX` slot);
+    /// replacement is round-robin. `set` on a NEW key and `remove` clear
+    /// it (indices shift / a cached miss may flip); an overwrite of a
+    /// cached key stays valid (same slot, fresh value).
+    cache_ptrs: [std::cell::Cell<*const u8>; 4],
+    cache_slots: [std::cell::Cell<usize>; 4],
+    pins: std::cell::RefCell<[Option<Atom>; 4]>,
+    rr: std::cell::Cell<usize>,
 }
 
 impl PropMap {
@@ -278,11 +292,37 @@ impl PropMap {
     }
 
     pub fn get(&self, k: &PropKey) -> Option<&Prop> {
+        if let PropKey::Atom(a) = k {
+            let p = Rc::as_ptr(&a.0) as *const u8;
+            for (i, c) in self.cache_ptrs.iter().enumerate() {
+                if c.get() == p {
+                    let i = self.cache_slots[i].get();
+                    // `entries` is immutable behind &self; the address only
+                    // ever names the pinned allocation (identical content)
+                    return if i == usize::MAX { None } else { Some(&self.entries[i].1) };
+                }
+            }
+            let hit = self.index.get(k).copied();
+            let i = self.rr.get();
+            self.rr.set((i + 1) & 3);
+            self.cache_ptrs[i].set(p);
+            self.cache_slots[i].set(hit.unwrap_or(usize::MAX));
+            self.pins.borrow_mut()[i] = Some(a.clone());
+            return hit.map(|i| &self.entries[i].1);
+        }
         self.index.get(k).map(|&i| &self.entries[i].1)
     }
 
-    #[inline]
     pub fn get_mut(&mut self, k: &PropKey) -> Option<&mut Prop> {
+        if let PropKey::Atom(a) = k {
+            let p = Rc::as_ptr(&a.0) as *const u8;
+            for (i, c) in self.cache_ptrs.iter().enumerate() {
+                if c.get() == p {
+                    let i = self.cache_slots[i].get();
+                    return if i == usize::MAX { None } else { Some(&mut self.entries[i].1) };
+                }
+            }
+        }
         let i = *self.index.get(k)?;
         self.entries.get_mut(i).map(|e| &mut e.1)
     }
@@ -301,9 +341,25 @@ impl PropMap {
                     self.idx_keys += 1;
                 }
                 self.entries.push((k.clone(), p));
-                self.index.insert(k, self.entries.len() - 1);
+                let slot = self.entries.len() - 1;
+                self.index.insert(k, slot);
+                // a cached MISS on this key must not survive; a cached HIT
+                // names a still-valid slot (push does not shift entries)
+                if self.cache_slots.iter().any(|c| c.get() == usize::MAX) {
+                    self.invalidate();
+                }
             }
         }
+    }
+
+    fn invalidate(&self) {
+        for c in &self.cache_ptrs {
+            c.set(std::ptr::null());
+        }
+        for c in &self.cache_slots {
+            c.set(usize::MAX);
+        }
+        *self.pins.borrow_mut() = [None, None, None, None];
     }
 
     pub fn remove(&mut self, k: &PropKey) -> Option<Prop> {
@@ -311,6 +367,8 @@ impl PropMap {
         if matches!(k, PropKey::Index(_)) {
             self.idx_keys -= 1;
         }
+        // entries.remove shifts every later slot
+        self.invalidate();
         let (_, p) = self.entries.remove(i);
         for idx in self.index.values_mut() {
             if *idx > i {
@@ -781,6 +839,21 @@ impl Heap {
     }
 
     /// Proto accessor shared by all kinds.
+    /// Chain probe with a by-ref mapper: lets hot callers clone ONLY what
+    /// they need (e.g. a data slot's value) instead of the whole `Prop`
+    /// (profiled: a full `Prop::clone` ride-along on every global
+    /// identifier read).
+    pub fn find_own_map<T>(&self, start: JSObject, k: &PropKey, f: impl FnOnce(JSObject, &Prop) -> Option<T>) -> Option<T> {
+        let mut cur = Some(start);
+        while let Some(o) = cur {
+            if let Some(p) = self.own_prop(o, k) {
+                return f(o, p);
+            }
+            cur = self.proto_of(o).flatten();
+        }
+        None
+    }
+
     pub fn proto_of(&self, o: JSObject) -> Option<Option<JSObject>> {
         match self.get(o)? {
             ObjectData::Ordinary { proto, .. }

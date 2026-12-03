@@ -177,11 +177,24 @@ impl Environment {
                 // accessors get the global as receiver, spec 9.1.9.1.2
                 let g = cx.realm().global;
                 let k = crate::object::PropKey::from_atom(name.clone());
-                match cx.find_own(g, &k) {
-                    Some((_, Prop::Data { value, .. })) => Ok(value),
-                    Some((_, Prop::Accessor { get, .. })) if !get.is_undefined() => {
-                        cx.call(get, JSValue::Object(g), &[])
+                // by-ref probe: clone only the data slot's value (a full
+                // `Prop::clone` rode along on every global read); the
+                // accessor arm gets the global as receiver (spec 9.1.9.1.2)
+                let data = cx.heap.find_own_map(g, &k, |_, p| match p {
+                    Prop::Data { value, .. } => Some(Ok(value.clone())),
+                    Prop::Accessor { get, .. } => {
+                        if get.is_undefined() {
+                            Some(Err(JsError::reference_err(format!("'{}' is not defined", name.as_str()))))
+                        } else {
+                            None
+                        }
                     }
+                });
+                if let Some(r) = data {
+                    return r;
+                }
+                match cx.find_own(g, &k) {
+                    Some((_, Prop::Accessor { get, .. })) => cx.call(get, JSValue::Object(g), &[]),
                     _ => Err(JsError::reference_err(format!("'{}' is not defined", name.as_str()))),
                 }
             }
