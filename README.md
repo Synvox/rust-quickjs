@@ -134,35 +134,38 @@ plus spec-edge descriptor-ordering tests still under triage.
 
 ### Performance
 
-`tests/microbench.js` (quickjs-ng's own benchmark, same script both
-engines), ns/iteration, lower is better:
+`tests/microbench.js` (quickjs-ng's own benchmark; our engine runs the
+identical benchmark bodies through an import shim, since it does not expose
+`qjs:std` modules), ns/iteration, lower is better:
 
-Both engines run the same script from the same machine, measured on one
-clock, in one sitting; ns per iteration:
+Same machine, one sitting, quiet machine (1-min load average under 4) at
+the time of measurement. quickjs-ng reports CPU time (`os.cputime`), this
+engine wall time (`performance.now()`); on an otherwise-idle box the two
+agree within the run-to-run noise. ns per iteration:
 
 | bench | quickjs-ng | rust-quickjs | ratio |
 |---|---:|---:|---:|
-| array_for_of | 18.4 | 207 | 11.2× |
-| array_read | 7.3 | 67 | 9.2× |
-| array_write | 6.9 | 62 | 9.0× |
+| array_for_of | 18.4 | 216 | 11.7× |
+| array_read | 7.3 | 68 | 9.3× |
+| array_write | 6.9 | 57 | 8.2× |
 | empty_loop | 11.1 | 53 | 4.7× |
-| float_to_string | 163.5 | 335 | 2.0× |
-| func_call | 19.6 | 189 | 9.6× |
-| global_read | 6.1 | 77 | 12.7× |
-| int_arith | 13.8 | 103 | 7.5× |
-| map_delete | 152.5 | 965 | 6.3× |
-| map_set | 145.5 | 944 | 6.5× |
-| prop_read | 9.3 | 84 | 9.0× |
-| prop_write | 5.6 | 69 | 12.2× |
-| regexp_ascii | 171.3 | 857 | 5.0× |
-| string_concat1 | 54.9 | 301 | 5.5× |
-| string_slice1 | 41.8 | 200 | 4.8× |
-| string_slice2 | 84.8 | 219 | 2.6× |
-| string_slice3 | 37.8 | 1358 | 35.9× |
-| typed_array_read | 10.3 | 91 | 8.8× |
-| weak_map_delete | 152.5 | 1471 | 9.6× |
-| weak_map_set | 63.0 | 856 | 13.6× |
-| **total (48 matched benches)** | **4 184** | **19 834** | **4.7×** |
+| float_to_string | 163.5 | 334 | 2.0× |
+| func_call | 19.6 | 190 | 9.7× |
+| global_read | 6.1 | 57 | 9.4× |
+| int_arith | 13.8 | 104 | 7.5× |
+| map_delete | 151.5 | 937 | 6.2× |
+| map_set | 147.0 | 918 | 6.2× |
+| prop_read | 9.3 | 72 | 7.7× |
+| prop_write | 5.6 | 70 | 12.4× |
+| regexp_ascii | 170.6 | 909 | 5.3× |
+| string_concat1 | 58.2 | 290 | 5.0× |
+| string_slice1 | 41.8 | 184 | 4.4× |
+| string_slice2 | 84.9 | 209 | 2.5× |
+| string_slice3 | 37.8 | 1357 | 35.9× |
+| typed_array_read | 10.4 | 92 | 8.9× |
+| weak_map_delete | 152.8 | 1457 | 9.5× |
+| weak_map_set | 61.5 | 835 | 13.6× |
+| **total (48 matched benches)** | **4 198** | **19 679** | **4.7×** |
 
 An interpreted tree-walker against an optimized bytecode VM; the ratios are
 the honest cost of zero-FFI pure-Rust. The gap is narrowing batch by batch
@@ -172,11 +175,18 @@ indexes, cached-ASCII `JsStr` payloads; per-call `arguments` materialization
 skipped unless the body mentions it; member keys resolved to atoms/indices
 without string round-trips (`array_read`/`array_write` 27× → 9×); regexp
 literals share one compiled program and pure-literal patterns match via a
-byte-space substring scan (`regexp_ascii` 12.3× → 5.0×)). The remaining
-spread is concentrated: identifier/tree dispatch (`func_call` 9.6×,
-`global_read` 12.7×), prototype-chain walks (`prop_read` 9×), shared-buffer
-substrings (`string_slice3` non-ASCII, still ~36×), and the CPS regexp
-matcher for non-literal patterns.
+byte-space substring scan (`regexp_ascii` 12.3× → 5.3×); a four-entry
+pointer-compared inline cache on the property hash map (`prop_read` 9.0× →
+7.7×, `global_read` 12.7× → 9.4×)). The remaining spread is concentrated:
+call/env setup and AST dispatch (`func_call`/`closure_var` ~9.7× — ng's
+closed-form frame allocation is the structural gap; a pooled-frame attempt
+was reverted: retired environments can still be read by captured closures),
+prototype-chain walks, `prop_delete`/`weak_map_set` (17×/13.6×), and O(n)
+substring copies (`string_slice3` ~36×: ng slices share the parent buffer
+header-only; windowed `JsStr` was built, measured, and reverted — the extra
+words widen `JSValue` 24 → 32 bytes, and every arithmetic move pays more
+than the copy saved; the fix is a thin `Rc<StrData>` payload that keeps the
+24-byte budget).
 
 ## Design notes
 
