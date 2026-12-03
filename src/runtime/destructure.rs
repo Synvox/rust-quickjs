@@ -380,6 +380,53 @@ pub fn bind_expr_pat(cx: &mut Context, ec: &mut ExecCtx, e: &Expr, value: JSValu
 // ——— shared helpers ———
 
 /// Property-key value for a member access (`obj.k`, `obj[e]`, `obj.#p`).
+/// Fast property-key resolution for the hot member paths: an identifier key
+/// becomes an `Atom` and a numeric literal becomes a canonical `Index`
+/// directly, skipping the per-access `Number`→string round-trip and the
+/// double canonicalization in `to_property_key` (profile: `member_key` +
+/// `canonical_key` were the hottest frames in obj/member reads). `None`
+/// means "fall back to the general `member_key` path" (computed keys whose
+/// value is a symbol, bool, nullish, or an object with observable
+/// `toString`/`Symbol.toPrimitive` side effects).
+pub enum MemberKey {
+    /// canonical, side-effect-free key
+    Resolved(HeapKey),
+    /// computed key value needing general `Context::to_property_key`
+    Raw(JSValue),
+}
+
+pub fn member_key_fast(cx: &mut Context, ec: &mut ExecCtx, prop: &MemberProp) -> JsResult<MemberKey> {
+    match prop {
+        MemberProp::Ident(a) => Ok(MemberKey::Resolved(HeapKey::Atom(a.clone()))),
+        MemberProp::Expr(e) => match &**e {
+            // Number literal: canonicalize numerically (no string built for
+            // the common in-range integer index)
+            crate::ast::Expr::Number(n, _) => {
+                if *n == 0.0 {
+                    return Ok(MemberKey::Resolved(HeapKey::Index(0)));
+                }
+                if n.fract() == 0.0 && *n > 0.0 && *n < 4294967295.0 {
+                    return Ok(MemberKey::Resolved(HeapKey::Index(*n as u32)));
+                }
+                let s = crate::number::to_js_string(*n);
+                Ok(MemberKey::Resolved(match crate::object::canonical_index(&s) {
+                    Some(i) => HeapKey::Index(i),
+                    None => HeapKey::Atom(crate::value::Atom(Rc::from(s.as_str()))),
+                }))
+            }
+            // string literal: canonical (ToPropertyKey of a String is itself)
+            crate::ast::Expr::Str(s, _) => Ok(MemberKey::Resolved(match crate::object::canonical_index(s) {
+                Some(i) => HeapKey::Index(i),
+                None => HeapKey::Atom(crate::value::Atom(s.clone())),
+            })),
+            _ => Ok(MemberKey::Raw(canonical_key(ev(cx, ec, e)?))),
+        },
+        MemberProp::Private(a) => Ok(MemberKey::Raw(JSValue::Str(JsStr::new(Rc::from(
+            format!("#{}", a.as_str()).as_str(),
+        ))))),
+    }
+}
+
 pub fn member_key(cx: &mut Context, ec: &mut ExecCtx, prop: &MemberProp) -> JsResult<JSValue> {
     let k = match prop {
         MemberProp::Ident(a) => JSValue::Str(JsStr::new(a.0.clone())),

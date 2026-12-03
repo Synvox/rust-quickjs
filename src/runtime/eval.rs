@@ -42,7 +42,8 @@ use crate::object::{
     FnBody, FnFlavor, ObjectData, Prop, PropFlags, PropKey as HeapKey, Shape, ObjKind, JSObject,
 };
 use crate::runtime::destructure::{
-    bind_pattern, canonical_key, member_key, obj_key_value, rest_array, var_scope, BindMode,
+    bind_pattern, canonical_key, member_key, member_key_fast, obj_key_value, rest_array, var_scope,
+    BindMode, MemberKey,
 };
 use crate::runtime::{
     hoist_var_scope, make_function, Environment, ExecCtx, Flow, PreferredType, SlotKind, VarSlot,
@@ -896,10 +897,23 @@ pub fn eval_expr_link(cx: &mut Context, ec: &mut ExecCtx, e: &Expr) -> JsResult<
             }
             match prop {
                 MemberProp::Private(a) => private_get(cx, base, a),
-                _ => {
-                    let key = member_key(cx, ec, prop)?;
-                    cx.get(base, key)
-                }
+                _ => match member_key_fast(cx, ec, prop)? {
+                    // object base + canonical key: straight to [[Get]] with
+                    // the resolved PropKey (no re-canonicalization)
+                    MemberKey::Resolved(k) if matches!(base, JSValue::Object(_)) => match base {
+                        JSValue::Object(o) => cx.get_obj_key(o, &k),
+                        _ => unreachable!(),
+                    },
+                    MemberKey::Resolved(k) => {
+                        let kk = JSValue::Str(crate::value::JsStr::from(match &k {
+                            HeapKey::Atom(a) => a.0.clone(),
+                            HeapKey::Index(i) => Rc::from(i.to_string().as_str()),
+                            HeapKey::Symbol(_) => unreachable!(),
+                        }));
+                        cx.get(base, kk)
+                    }
+                    MemberKey::Raw(kv) => cx.get(base, kv),
+                },
             }
         }
         Expr::Template { parts, cooked, exprs, tag, .. } => eval_template(cx, ec, parts, cooked.as_deref(), exprs, tag.as_deref()),
