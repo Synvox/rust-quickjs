@@ -250,6 +250,11 @@ impl Prop {
 pub struct PropMap {
     entries: Vec<(PropKey, Prop)>,
     index: FxMap<PropKey, usize>,
+    /// number of integer-index keys present; `set`/`remove` keep it exact,
+    /// so `== 0` proves the map holds no numeric key without probing — lets
+    /// dense-array writes skip the [[Set]] proto walk when the whole chain
+    /// is index-free (`Array.prototype[5] = x` re-enables the walk)
+    idx_keys: usize,
 }
 
 impl PropMap {
@@ -282,10 +287,19 @@ impl PropMap {
         self.entries.get_mut(i).map(|e| &mut e.1)
     }
 
+    /// integer-index keys currently in the map
+    #[inline]
+    pub fn idx_keys(&self) -> usize {
+        self.idx_keys
+    }
+
     pub fn set(&mut self, k: PropKey, p: Prop) {
         match self.index.get(&k).copied() {
             Some(i) => self.entries[i].1 = p,
             None => {
+                if matches!(k, PropKey::Index(_)) {
+                    self.idx_keys += 1;
+                }
                 self.entries.push((k.clone(), p));
                 self.index.insert(k, self.entries.len() - 1);
             }
@@ -294,6 +308,9 @@ impl PropMap {
 
     pub fn remove(&mut self, k: &PropKey) -> Option<Prop> {
         let i = self.index.remove(k)?;
+        if matches!(k, PropKey::Index(_)) {
+            self.idx_keys -= 1;
+        }
         let (_, p) = self.entries.remove(i);
         for idx in self.index.values_mut() {
             if *idx > i {
@@ -786,6 +803,25 @@ impl Heap {
     }
 
     /// own-prop lookup without walking the chain.
+    /// the object's own props map (any variant that carries one)
+    pub fn props_of(&self, o: JSObject) -> Option<&PropMap> {
+        match self.get(o)? {
+            ObjectData::Ordinary { props, .. }
+            | ObjectData::Array { props, .. }
+            | ObjectData::Function { props, .. }
+            | ObjectData::Error { props, .. }
+            | ObjectData::Wrapper { props, .. }
+            | ObjectData::Date { props, .. }
+            | ObjectData::RegExp { props, .. }
+            | ObjectData::TypedArray { props, .. }
+            | ObjectData::Map { props, .. }
+            | ObjectData::Set { props, .. }
+            | ObjectData::ArrayBuffer { props, .. }
+            | ObjectData::DataView { props, .. } => Some(props),
+            _ => None,
+        }
+    }
+
     pub fn own_prop(&self, o: JSObject, k: &PropKey) -> Option<&Prop> {
         match self.get(o)? {
             ObjectData::Ordinary { props, .. }

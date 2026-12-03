@@ -1196,70 +1196,111 @@ impl Context {
             match k {
                 PropKey::Index(i) => {
                     let i = *i as usize;
-                    // a props-held index (redefined accessor / non-default
-                    // flags) owns the write through OrdinarySet semantics; the
-                    // dense buffer is not consulted
-                    if let Some(Prop::Accessor { set, .. }) = self.heap.own_prop(o, k).cloned() {
-                        if set.is_undefined() {
-                            return if strict { Err(JsError::type_err("Cannot set property with no setter")) } else { Ok(()) };
-                        }
-                        self.call(set, JSValue::Object(o), &[value])?;
-                        return Ok(());
-                    }
-                    if let Some(Prop::Data { flags, .. }) = self.heap.own_prop(o, k).cloned() {
-                        if !flags.writable {
-                            return if strict { Err(JsError::type_err("Cannot assign to read only property")) } else { Ok(()) };
-                        }
-                        // writable props-held index: overwrite, keeping its
-                        // flags (`define` routes plain back to dense)
-                        self.define_value(o, k.clone(), value, flags);
-                        return Ok(());
-                    }
-                    let present = match self.heap.get(o) {
-                        Some(ObjectData::Array { data, .. }) => i < data.elems.len() && !data.is_hole(i),
-                        _ => false,
-                    };
-                    // a PRESENT element: overwrite in place (the chain is
-                    // not consulted)
-                    if present {
-                        if let Some(ObjectData::Array { data, .. }) = self.heap.get_mut(o) {
-                            data.elems[i] = value;
-                            data.clear_hole(i);
-                        }
-                        return Ok(());
-                    }
-                    // absent index (hole or beyond): OrdinarySetWithOwnDescriptor
-                    // walks the proto chain — a setter or proxy trap there owns
-                    // the write and the slot stays absent (node/ng agree);
-                    // otherwise the dense store happens, gated by extensibility
-                    // (sealed ⇒ reject: silent sloppy, TypeError strict)
-                    let mut cur = self.heap.proto_of(o).flatten();
-                    while let Some(po) = cur {
-                        if crate::builtins::proxy::is_proxy(self, po) {
-                            crate::builtins::proxy::check_live(self, po)?;
-                            return crate::builtins::proxy::trapped_set(self, po, k, value, JSValue::Object(o), strict);
-                        }
-                        match self.heap.own_prop(po, k).cloned() {
-                            Some(Prop::Accessor { set, .. }) => {
-                                if set.is_undefined() {
-                                    return if strict { Err(JsError::type_err("Cannot set property with no setter")) } else { Ok(()) };
+                    // ONE mutable borrow drives the whole dense path; the
+                    // profile showed 4-6 re-borrows and two cloned `own_prop`
+                    // probes per `tab[i] = v`
+                    let (present, sealed, walk_chain) = match self.heap.get_mut(o) {
+                        Some(ObjectData::Array { data, props, .. }) => {
+                            match props.get(k) {
+                                // a props-held index (redefined accessor /
+                                // non-default flags) owns the write through
+                                // OrdinarySet semantics; the dense buffer is
+                                // not consulted
+                                Some(Prop::Accessor { set, .. }) => {
+                                    let set = set.clone();
+                                    if set.is_undefined() {
+                                        return if strict { Err(JsError::type_err("Cannot set property with no setter")) } else { Ok(()) };
+                                    }
+                                    self.call(set, JSValue::Object(o), &[value])?;
+                                    return Ok(());
                                 }
-                                self.call(set, JSValue::Object(o), &[value])?;
+                                Some(Prop::Data { flags, .. }) => {
+                                    let flags = *flags;
+                                    if !flags.writable {
+                                        return if strict { Err(JsError::type_err("Cannot assign to read only property")) } else { Ok(()) };
+                                    }
+                                    // writable props-held index: overwrite in
+                                    // place, keeping its flags (`define` routes
+                                    // plain back to dense)
+                                    if let Some(Prop::Data { value: slot, .. }) = props.get_mut(k) {
+                                        *slot = value;
+                                    }
+                                    return Ok(());
+                                }
+                                None => {}
+                            }
+                            let present = i < data.elems.len() && !data.is_hole(i);
+                            if present {
+                                // a PRESENT element: overwrite in place (the
+                                // chain is not consulted)
+                                data.elems[i] = value;
+                                data.clear_hole(i);
                                 return Ok(());
                             }
-                            Some(Prop::Data { flags, .. }) => {
-                                if !flags.writable {
-                                    return if strict { Err(JsError::type_err("Cannot assign to read only property")) } else { Ok(()) };
+                            // absent index: sealed/frozen gates the add
+                            let sealed = shape_of(self.heap.get(o).ok_or_else(|| JsError::type_err("non-extensible"))?).map_or(false, |s| s.sealed || s.frozen);
+                            // OrdinarySetWithOwnDescriptor walks the proto
+                            // chain for the absent key — a setter or proxy
+                            // trap there owns the write and the slot stays
+                            // absent (node/ng agree). A chain whose every
+                            // props map holds NO integer keys provably has no
+                            // own descriptor for `i`, so the walk is skipped.
+                            let mut walk = true;
+                            let mut cur = self.heap.proto_of(o).flatten();
+                            let mut clean = true;
+                            while let Some(po) = cur {
+                                if crate::builtins::proxy::is_proxy(self, po) {
+                                    clean = false;
+                                    break;
                                 }
-                                break;
+                                let idx_free = self.heap.props_of(po).map_or(false, |p| p.idx_keys() == 0);
+                                if !idx_free {
+                                    clean = false;
+                                    break;
+                                }
+                                cur = self.heap.proto_of(po).flatten();
                             }
-                            None => cur = self.heap.proto_of(po).flatten(),
+                            if clean {
+                                walk = false;
+                            }
+                            (present, sealed, walk)
+                        }
+                        _ => return Err(JsError::type_err("non-array in array store")),
+                    };
+                    let _ = present;
+                    if walk_chain {
+                        // full OrdinarySetWithOwnDescriptor chain walk; a
+                        // setter/trap owns the write even on a sealed
+                        // receiver (extensibility gates only the create), so
+                        // the walk runs before the sealed reject
+                        let mut cur = self.heap.proto_of(o).flatten();
+                        while let Some(po) = cur {
+                            if crate::builtins::proxy::is_proxy(self, po) {
+                                crate::builtins::proxy::check_live(self, po)?;
+                                return crate::builtins::proxy::trapped_set(self, po, k, value, JSValue::Object(o), strict);
+                            }
+                            match self.heap.own_prop(po, k).cloned() {
+                                Some(Prop::Accessor { set, .. }) => {
+                                    if set.is_undefined() {
+                                        return if strict { Err(JsError::type_err("Cannot set property with no setter")) } else { Ok(()) };
+                                    }
+                                    self.call(set, JSValue::Object(o), &[value])?;
+                                    return Ok(());
+                                }
+                                Some(Prop::Data { flags, .. }) => {
+                                    if !flags.writable {
+                                        return if strict { Err(JsError::type_err("Cannot assign to read only property")) } else { Ok(()) };
+                                    }
+                                    break;
+                                }
+                                None => cur = self.heap.proto_of(po).flatten(),
+                            }
                         }
                     }
-                    let sealed = shape_of(self.heap.get(o).ok_or_else(|| JsError::type_err("non-extensible"))?).map_or(false, |s| s.sealed || s.frozen);
                     if sealed {
                         return if strict { Err(JsError::type_err("Cannot add property, object is not extensible")) } else { Ok(()) };
                     }
+                    // dense store (extensible, no trap owns the write)
                     if let Some(ObjectData::Array { data, .. }) = self.heap.get_mut(o) {
                         if i < data.elems.len() {
                             data.elems[i] = value;
