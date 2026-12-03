@@ -122,7 +122,7 @@ Last full run on this machine (M-series, 8 workers):
 
 | | pass | fail | skip | total |
 |---|---:|---:|---:|---:|
-| language + built-ins | 22 341 | 6 991 | 18 327 | 47 708 |
+| language + built-ins | 22 403 | 6 929 | 18 327 | 47 708 |
 
 Skips are honest, not silent: generator/`async`/`await` body tests,
 `error-stack-accessor` (node lacks the accessor too),

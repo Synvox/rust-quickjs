@@ -24,6 +24,10 @@ pub fn install(cx: &mut Context, realm: &mut Realm) {
     def_method(cx, proto, "isPrototypeOf", 1, is_prototype_of);
     def_method(cx, proto, "propertyIsEnumerable", 1, property_is_enumerable);
     def_method(cx, proto, "toString", 0, to_string);
+    // spec B.2.1: %Object.prototype%.toLocaleString dispatches dynamically —
+    // ToObject(this).toString() (`[1,2].toLocaleString()` ⇒ "1,2";
+    // call(undefined/null) ⇒ TypeError)
+    def_method(cx, proto, "toLocaleString", 0, to_locale_string);
     def_method(cx, proto, "valueOf", 0, value_of);
     // spec 20.1.3.5: __proto__ is non-enumerable
     def_getter(cx, proto, "__proto__", proto_getter, Some(proto_setter));
@@ -34,6 +38,7 @@ pub fn install(cx: &mut Context, realm: &mut Realm) {
     def_method(cx, ctor_obj, "values", 1, values);
     def_method(cx, ctor_obj, "entries", 1, entries);
     def_method(cx, ctor_obj, "getOwnPropertyNames", 1, get_own_property_names);
+    def_method(cx, ctor_obj, "getOwnPropertyDescriptors", 1, get_own_property_descriptors);
     def_method(cx, ctor_obj, "getOwnPropertySymbols", 1, get_own_property_symbols);
     def_method(cx, ctor_obj, "getOwnPropertyDescriptor", 2, get_own_property_descriptor);
     def_method(cx, ctor_obj, "defineProperty", 3, define_property);
@@ -573,6 +578,17 @@ fn to_string(cx: &mut Context, this: JSValue, _args: &[JSValue], _f: JSObject) -
     Ok(JSValue::from(format!("[object {tag}]").as_str()))
 }
 
+/// spec B.2.1 `Object.prototype.toLocaleString`: undefined/null TypeError,
+/// then `Invoke(this, "toString")` — the dispatch is *dynamic* (a
+/// `Boolean.prototype.toString` override must see the receiver; node and
+/// quickjs-ng pass primitive receivers **unboxed**).
+fn to_locale_string(cx: &mut Context, this: JSValue, _args: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
+    // the ToObject coercion is observable only as the undefined/null gate
+    arg_obj(cx, this.clone())?;
+    let f = cx.get(this.clone(), JSValue::from("toString"))?;
+    cx.call(f, this, &[])
+}
+
 /// Internal class slot: `ObjKind` wins over the mutable `shape.class`
 /// (all error kinds are `[[ErrorData]]`, typed arrays report their element type).
 fn internal_class(cx: &Context, o: JSObject) -> String {
@@ -730,6 +746,46 @@ fn get_own_property_descriptor(cx: &mut Context, _this: JSValue, args: &[JSValue
     // invariants), heap slots, exotic index/length (Array, String wrapper,
     // TypedArray) in one place
     cx.get_own_descriptor(o, arg(args, 1))
+}
+
+/// `Object.getOwnPropertyDescriptors(o)`: one plain object carrying every
+/// own key's descriptor (spec 20.1.2.9) — string and symbol keys, exotic
+/// index/`length` spaces included, in [[OwnPropertyKeys]] order.
+fn get_own_property_descriptors(cx: &mut Context, _this: JSValue, args: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
+    let o = arg_obj(cx, arg(args, 0))?;
+    // ONE [[OwnPropertyKeys]] observation (spec 20.1.2.9 step 4 is observable
+    // exactly once — test262 counts proxy trap invocations)
+    let mut ks = cx.own_keys_trap(o, false)?;
+    // exotic `length` lives outside `props` on Array-like exotics; surface
+    // it after the integer indices, before the named keys
+    let eo = crate::builtins::proxy::parts(cx, o).map_or(o, |(t, _)| t);
+    let exotic_len = matches!(
+        cx.heap.get(eo),
+        Some(ObjectData::Array { .. })
+            | Some(ObjectData::TypedArray { .. })
+            | Some(ObjectData::Wrapper { prim: JSValue::Str(_), .. })
+    );
+    if exotic_len && !ks.iter().any(|k| matches!(k, JSValue::Str(s) if &**s == "length")) {
+        let at = ks.iter().position(|k| match k {
+            JSValue::Str(s) => crate::object::canonical_index(&**s).is_none(),
+            _ => true,
+        });
+        match at {
+            Some(i) => ks.insert(i, JSValue::from("length")),
+            None => ks.push(JSValue::from("length")),
+        }
+    }
+    let out = cx.new_plain();
+    let oo = out.as_object().unwrap();
+    for k in ks {
+        let d = cx.get_own_descriptor(o, k.clone())?;
+        if d.is_undefined() {
+            continue;
+        }
+        let hk = cx.to_property_key(k)?;
+        cx.define(oo, hk, Prop::data(d, PropFlags::DEFAULT));
+    }
+    Ok(out)
 }
 
 fn define_property(cx: &mut Context, _this: JSValue, args: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
