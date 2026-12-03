@@ -320,6 +320,9 @@ pub struct Token {
     pub lf: bool,
     /// token text contains a `\u` escape (spec 12.6.2.1)
     pub escaped: bool,
+    /// zero-led integer literal (Annex B LegacyOctalIntegerLiteral or the
+    /// nonoctal `0`-prefixed decimal): legal sloppy, SyntaxError strict
+    pub octal: bool,
     /// first byte offset of the token in its source (inclusive).
     pub start: u32,
     /// one past the last byte of the token (exclusive).

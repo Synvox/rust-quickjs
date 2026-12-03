@@ -1588,7 +1588,10 @@ fn direct_eval_inner(cx: &mut Context, ec: &mut ExecCtx, src: &str) -> JsResult<
         _ => None,
     }).is_some();
     let ctor = ec.env.has(cx, &Atom::from("super"));
-    let program = crate::parser::parse_script_eval(cx, src, home, ctor)?;
+    // direct eval inherits the caller's strictness (spec 19.2.1.1): a
+    // zero-led octal in the eval'd source is a SyntaxError there already
+    let inherit = ec.in_strict || cx.strict;
+    let program = crate::parser::parse_script_eval(cx, src, home, ctor, inherit)?;
     let strict = program.strict || ec.in_strict;
     // sloppy: child of caller, non-var-scope so `var` finds the caller scope;
     // strict: isolated fresh var scope

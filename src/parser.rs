@@ -50,7 +50,7 @@ impl Drop for DepthGuard {
 
 /// Parse a whole script (sloppy unless a `"use strict"` prologue appears).
 pub fn parse_script(cx: &mut Context, src: &str) -> JsResult<Program> {
-    parse_script_seeded(cx, src, false, false)
+    parse_script_seeded(cx, src, false, false, false)
 }
 
 /// Direct-eval parse: the code runs inside the CALLER's function frame, so
@@ -60,15 +60,15 @@ pub fn parse_script(cx: &mut Context, src: &str) -> JsResult<Program> {
 /// stacks are pre-seeded with the caller's actual permission: `home` = the
 /// caller has a [[HomeObject]] (method / field initializer / static block),
 /// `ctor` = the caller is a derived constructor body.
-pub fn parse_script_eval(cx: &mut Context, src: &str, home: bool, ctor: bool) -> JsResult<Program> {
-    parse_script_seeded(cx, src, home, ctor)
+pub fn parse_script_eval(cx: &mut Context, src: &str, home: bool, ctor: bool, inherit_strict: bool) -> JsResult<Program> {
+    parse_script_seeded(cx, src, home, ctor, inherit_strict)
 }
 
-fn parse_script_seeded(cx: &mut Context, src: &str, home: bool, ctor: bool) -> JsResult<Program> {
+fn parse_script_seeded(cx: &mut Context, src: &str, home: bool, ctor: bool, inherit_strict: bool) -> JsResult<Program> {
     let toks = tokenize(src)?;
     let cx_strict = cx.strict;
     let mut p = Parser::new(cx, toks);
-    p.strict = cx_strict || p.prologue_strict_here();
+    p.strict = cx_strict || inherit_strict || p.prologue_strict_here();
     p.home.push(home);
     p.ctor.push(ctor);
     let mut stmts: Vec<Stmt> = Vec::new();
@@ -149,7 +149,7 @@ struct PrivFrame {
 impl<'a> Parser<'a> {
     fn new(cx: &'a mut Context, mut t: Vec<Token>) -> Parser<'a> {
         if t.is_empty() {
-            t.push(Token { kind: TokenKind::EOF, loc: Loc::UNKNOWN, lf: false, escaped: false, start: 0, end: 0 });
+            t.push(Token { kind: TokenKind::EOF, loc: Loc::UNKNOWN, lf: false, escaped: false, octal: false, start: 0, end: 0 });
         }
         Parser { cx, t, p: 0, strict: false, depth: Rc::new(std::cell::Cell::new(0)), no_in: false, has_with: false, priv_scopes: Vec::new(), home: Vec::new(), ctor: Vec::new(), cur_derived: false, in_gen: false }
     }
@@ -330,6 +330,7 @@ impl<'a> Parser<'a> {
                 Ok((self.cx.intern(kw.as_str()), tk.loc))
             }
             TokenKind::Number(n) => {
+                self.reject_octal(&tk)?;
                 self.p += 1;
                 Ok((self.cx.intern(&crate::number::to_js_string(*n)), tk.loc))
             }
@@ -1760,6 +1761,7 @@ impl<'a> Parser<'a> {
         let tk = self.cur().clone();
         match tk.kind {
             TokenKind::Number(n) => {
+                self.reject_octal(&tk)?;
                 self.p += 1;
                 Ok(Expr::Number(n, tk.loc))
             }
@@ -1957,6 +1959,16 @@ impl<'a> Parser<'a> {
         }
     }
 
+    /// spec B.1 / 12.2.6.1: a zero-led integer literal (legacy octal or
+    /// nonoctal `08`/`09`) is a SyntaxError in strict mode; the scanner
+    /// flags it, every literal-use site routes through here.
+    fn reject_octal(&self, tk: &Token) -> JsResult<()> {
+        if self.strict && tk.octal {
+            return Err(self.syn_at("octal integer literals are forbidden in strict mode", tk.loc));
+        }
+        Ok(())
+    }
+
     fn prop_key(&mut self) -> JsResult<PropKey> {
         let _d = self.enter()?;
         let tk = self.cur().clone();
@@ -1974,6 +1986,7 @@ impl<'a> Parser<'a> {
                 Ok(PropKey::Str(s))
             }
             TokenKind::Number(n) => {
+                self.reject_octal(&tk)?;
                 self.p += 1;
                 Ok(PropKey::Num(n))
             }

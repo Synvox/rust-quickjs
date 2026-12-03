@@ -145,6 +145,7 @@ impl<'a> Lexer<'a> {
             loc: Loc { line: self.start_line, col: self.start_col },
             lf: self.lf,
             escaped,
+            octal: false,
             start: self.start_i as u32,
             end: self.i as u32,
         });
@@ -373,27 +374,47 @@ impl<'a> Lexer<'a> {
 
     fn number(&mut self) -> JsResult<()> {
         let start = self.i;
+        // spec 12.9.4 NumericLiteral (+ Annex B LegacyOctalIntegerLiteral):
+        // `0`-prefixed non-radix forms carry an `octal` flag — legal sloppy
+        // (`010` → 8), SyntaxError under strict (parser enforces); leading
+        // zeros forbid separators, dots, exponents and `n` suffixes.
+        let mut octal = false;
+        let mut radix: Option<u32> = None;
         if self.ch() == Some(b'0') {
             match self.at(1).map(|c| c | 0x20) {
                 Some(b'x') => {
                     self.bump();
                     self.bump();
+                    radix = Some(16);
                     self.scan_digits(16)?;
+                    // radix literals end here: `e` is a *digit* inside them
                 }
                 Some(b'o') => {
                     self.bump();
                     self.bump();
+                    radix = Some(8);
                     self.scan_digits(8)?;
                 }
                 Some(b'b') => {
                     self.bump();
                     self.bump();
+                    radix = Some(2);
                     self.scan_digits(2)?;
                 }
-                _ => self.decimal_tail(),
+                _ => octal = self.leading_zero()?,
             }
+        } else if self.ch() == Some(b'.') {
+            self.frac_exp_tail();
         } else {
-            self.decimal_tail();
+            // nonzero-led integer digits, then optional fraction/exponent
+            while let Some(b) = self.ch() {
+                if b.is_ascii_digit() || b == b'_' {
+                    self.bump();
+                } else {
+                    break;
+                }
+            }
+            self.frac_exp_tail();
         }
         let bigint = self.ch() == Some(b'n') && self.at(1) != Some(b'_')
             && !matches!(self.at(1), Some(c) if is_id_start(c));
@@ -410,30 +431,96 @@ impl<'a> Lexer<'a> {
         let text = std::str::from_utf8(&self.s[start..self.i]).map_err(|_| self.err("invalid utf-8 in number"))?;
         if bigint {
             // BigInt: no BigIntLiteral in ast -> Str with trailing 'n'.
+            // a leading zero may not prefix a decimal BigInt literal
+            // (`010n`, `08n` ERR; `0n`, `0xFFn`, `0b1_0n` legal)
+            let body = &text[..text.len() - 1];
+            if body.starts_with('0') && body.as_bytes().get(1).map_or(false, |c| c.is_ascii_digit()) {
+                return Err(self.err("invalid number literal"));
+            }
+            self.validate_separators(text, radix)?;
             self.mk(TokenKind::Str(Rc::from(text)));
         } else {
+            self.validate_separators(text, radix)?;
             self.mk(TokenKind::Number(parse_radix_literal(text)));
+            if octal {
+                if let Some(t) = self.toks.last_mut() {
+                    t.octal = true;
+                }
+            }
         }
         Ok(())
     }
 
-    fn decimal_tail(&mut self) {
-        let mut seen_dot = false;
-        while let Some(b) = self.ch() {
-            if b.is_ascii_digit() || b == b'_' {
-                self.bump();
-            } else if b == b'.' && !seen_dot {
-                seen_dot = true;
-                self.bump();
-                while let Some(b2) = self.ch() {
-                    if b2.is_ascii_digit() || b2 == b'_' {
-                        self.bump();
-                    } else {
-                        break;
-                    }
+    /// NumericLiteralSeparator `_` is legal only between two digits (spec
+    /// 12.9.4): never leading, trailing, doubled, next to `.`, `e`, a sign,
+    /// or a radix prefix. In radix literals the digit alphabet widens
+    /// (`0xe_e` — `e` is a hex digit).
+    fn validate_separators(&self, text: &str, radix: Option<u32>) -> JsResult<()> {
+        let b = text.as_bytes();
+        let is_dig = |c: u8| -> bool {
+            match radix {
+                Some(r) => digit_value(c).map_or(false, |d| d < r),
+                None => c.is_ascii_digit(),
+            }
+        };
+        for (idx, c) in b.iter().enumerate() {
+            if *c == b'_' {
+                let prev_ok = idx > 0 && is_dig(b[idx - 1]);
+                let next_ok = idx + 1 < b.len() && is_dig(b[idx + 1]);
+                if !prev_ok || !next_ok {
+                    return Err(self.err("invalid number literal"));
                 }
+            }
+        }
+        Ok(())
+    }
+
+    /// `0`-led integer scan (Annex B): consumes the leading `0` and its
+    /// digit run (separators forbidden inside), then any fraction/exponent.
+    /// Returns the strict-mode `octal` flag: any digit after the leading
+    /// `0` (`010`, `08`, `012345678`) makes the literal zero-led.
+    fn leading_zero(&mut self) -> JsResult<bool> {
+        self.bump(); // '0'
+        let mut digits = String::new();
+        let mut all_octal = true;
+        while let Some(b) = self.ch() {
+            if b.is_ascii_digit() {
+                if b > b'7' {
+                    all_octal = false;
+                }
+                digits.push(b as char);
+                self.bump();
             } else {
+                // `_` must never sit in a zero-led integer (`0_1`, `01_0`);
+                // glued identifier check rejects it as `invalid number`
                 break;
+            }
+        }
+        if digits.is_empty() {
+            self.frac_exp_tail();
+            return Ok(false);
+        }
+        if all_octal {
+            // LegacyOctalIntegerLiteral stands alone: no fraction, no
+            // exponent, no `n` (`01.5`/`01e5`/`010n` are ERR even sloppy)
+            if matches!(self.ch(), Some(b'.') | Some(b'e') | Some(b'E')) {
+                return Err(self.err("invalid number literal"));
+            }
+        }
+        self.frac_exp_tail();
+        Ok(true)
+    }
+
+    /// `.digits` fraction + optional exponent, shared by all decimal scans.
+    fn frac_exp_tail(&mut self) {
+        if self.ch() == Some(b'.') {
+            self.bump();
+            while let Some(b) = self.ch() {
+                if b.is_ascii_digit() || b == b'_' {
+                    self.bump();
+                } else {
+                    break;
+                }
             }
         }
         if matches!(self.ch(), Some(b'e') | Some(b'E')) {
@@ -1045,7 +1132,12 @@ pub(crate) fn parse_radix_literal(text: &str) -> f64 {
     if bytes.len() > 1 && bytes[0] == b'0' && bytes[1] != b'.' && bytes[1..].iter().all(|b| b.is_ascii_digit() && *b <= b'7') {
         return fold_radix(&lower[1..], 8);
     }
-    lower.parse::<f64>().unwrap_or(f64::NAN)
+    // trailing-dot forms (`10.`, `10.e1`) parse in JS but not in Rust
+    let norm = match lower.strip_suffix('.') {
+        Some(tail) => tail.to_string(),
+        None => lower.replace(".e", ".0e"),
+    };
+    norm.parse::<f64>().unwrap_or(f64::NAN)
 }
 
 /// The numeric value of a digit character in any radix (0-9 then a-f/A-F);
