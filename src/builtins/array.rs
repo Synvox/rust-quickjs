@@ -244,19 +244,17 @@ fn array_from(cx: &mut Context, _this: JSValue, args: &[JSValue], _f: JSObject) 
 /// state in its own props and the kind (`"values"|"keys"|"entries"`) in the
 /// next-function's `$data`. Length is re-read every `next`; holes → undefined.
 fn make_iter(cx: &mut Context, arr: JSValue, kind: &'static str) -> JSValue {
-    // proto = %Iterator.prototype% so ES2025 helper methods chain
+    // spec chain: instance -> %ArrayIteratorPrototype% -> %Iterator
+    // .prototype%; next/@@iterator/@@toStringTag on the proto (identity
+    // stable across instances), instance carries state only
     let it = cx.heap.alloc(ObjectData::Ordinary {
         shape: Shape::new(ObjKind::Ordinary, Atom::from("Array Iterator")),
-        proto: Some(cx.realm().iterator_proto),
+        proto: Some(cx.realm().array_iterator_proto),
         props: PropMap::new(),
     });
     def(cx, it, "$arr", arr, PropFlags::HIDDEN);
     def(cx, it, "$idx", JSValue::from(0.0), PropFlags::HIDDEN);
-    let next = cx.new_native_fn("next", 0, iter_next, JSValue::from(kind));
-    def(cx, it, "next", next, PropFlags::DEFAULT);
-    let selff = cx.new_native_fn("[Symbol.iterator]", 0, iter_self, JSValue::Undefined);
-    let sik = PropKey::symbol(cx.realm().wks.iterator.as_symbol().unwrap());
-    cx.define_value(it, sik, selff, PropFlags::DEFAULT);
+    def(cx, it, "$k", JSValue::from(kind), PropFlags::HIDDEN);
     JSValue::Object(it)
 }
 
@@ -277,7 +275,11 @@ pub(crate) fn iter_next(cx: &mut Context, this: JSValue, _args: &[JSValue], f: J
         Some(Prop::Data { value, .. }) => cx.to_number(value.clone())? as i64,
         _ => 0,
     };
-    let kindv = cx.fn_data(f);
+    let kk = PropKey::from_atom(cx.intern("$k"));
+    let kindv = match cx.heap.own_prop(thiso, &kk) {
+        Some(Prop::Data { value, .. }) => value.clone(),
+        _ => cx.fn_data(f),
+    };
     let kind: &'static str = match &kindv {
         JSValue::Str(s) if &**s == "keys" => "keys",
         JSValue::Str(s) if &**s == "entries" => "entries",

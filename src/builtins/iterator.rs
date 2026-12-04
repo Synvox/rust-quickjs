@@ -457,15 +457,19 @@ fn validate_fn_then_next(cx: &mut Context, rx: &JSValue, f: &JSValue) -> JsResul
     }
 }
 
-/// `? IteratorClose` with PROPAGATION: non-callable `return` is a no-op; an
-/// abrupt close (throwing getter or throwing method) REPLACES the pending
-/// error (predicate-throws-then-closing-iterator-also-throws).
+/// `? IteratorClose` with PROPAGATION (ng JS_IteratorClose, normal path):
+/// only nullish `return` is a no-op — any other value is CALLED (non-callable
+/// → TypeError); a non-object step result is a TypeError; abrupt close
+/// propagates as is.
 fn close_it_r(cx: &mut Context, it: JSValue) -> JsResult<()> {
     let ret = cx.get(it.clone(), JSValue::from("return"))?;
-    if cx.typeof_value(ret.clone()) != "function" {
+    if ret.is_nullish() {
         return Ok(());
     }
-    cx.call(ret, it.clone(), &[])?;
+    let r = cx.call(ret, it.clone(), &[])?;
+    if !r.is_object() {
+        return Err(JsError::type_err("Iterator return() returned non-object"));
+    }
     Ok(())
 }
 
@@ -500,6 +504,32 @@ pub fn install_helper_proto(cx: &mut Context, realm: &mut Realm) -> JsResult<()>
     let si = PropKey::symbol(realm.wks.iterator.as_symbol().unwrap());
     let selff = cx.new_native_fn("[Symbol.iterator]", 0, iter_self, JSValue::Undefined);
     cx.define_value(hp, si, selff, PropFlags::HIDDEN);
+    // intermediate collection iterator protos: shared next (kind-tagged),
+    // @@iterator self, @@toStringTag "<Kind> Iterator"
+    let tt = PropKey::symbol(realm.wks.to_string_tag.as_symbol().unwrap());
+    let wflags = PropFlags { writable: false, enumerable: false, configurable: true };
+    // fresh native/symbol values per proto (JSValue is not re-usable here)
+    let mk = |cx: &mut Context, p: JSObject, nextf: NativeFn, tag: &'static str| {
+        let nx = cx.new_native_fn("next", 0, nextf, JSValue::Undefined);
+        cx.define_value(p, hkey("next"), nx, PropFlags::DEFAULT);
+        let si = PropKey::symbol(cx.realm().wks.iterator.as_symbol().unwrap());
+        let sf = cx.new_native_fn("[Symbol.iterator]", 0, iter_self, JSValue::Undefined);
+        cx.define_value(p, si, sf, PropFlags::DEFAULT);
+        let tt = PropKey::symbol(cx.realm().wks.to_string_tag.as_symbol().unwrap());
+        cx.define_value(p, tt, JSValue::from(tag), wflags);
+    };
+    mk(cx, realm.array_iterator_proto, crate::builtins::array::iter_next, "Array Iterator");
+    mk(cx, realm.map_iterator_proto, crate::builtins::collections::coll_iter_next, "Map Iterator");
+    mk(cx, realm.set_iterator_proto, crate::builtins::collections::coll_iter_next, "Set Iterator");
+    // %WrapForValidIteratorPrototype%: next/return FORWARD to the wrapped
+    // iterator (distinct identity from the helper next)
+    let wn = cx.new_native_fn("next", 0, wrap_next, JSValue::Undefined);
+    cx.define_value(realm.wrap_iterator_proto, hkey("next"), wn, PropFlags::HIDDEN);
+    let wr = cx.new_native_fn("return", 0, wrap_return, JSValue::Undefined);
+    cx.define_value(realm.wrap_iterator_proto, hkey("return"), wr, PropFlags::HIDDEN);
+    let wsi = PropKey::symbol(cx.realm().wks.iterator.as_symbol().unwrap());
+    let wsf = cx.new_native_fn("[Symbol.iterator]", 0, iter_self, JSValue::Undefined);
+    cx.define_value(realm.wrap_iterator_proto, wsi, wsf, PropFlags::DEFAULT);
     Ok(())
 }
 
@@ -655,8 +685,9 @@ fn helper_next_impl(cx: &mut Context, this: JSValue, _args: &[JSValue], _f: JSOb
                     // already yielded)
                     hprop(cx, th, "$inner", JSValue::Undefined);
                     hprop(cx, th, "$buf", JSValue::Undefined);
-                    let partial_ok = windows
-                        && matches!(read_hidden(cx, th, "$partial"), JSValue::Str(s) if s.as_ref() == "allow-partial")
+                    // ng flushes leftover chunks too (chunks/this-plain-iterator)
+                    let partial_ok = (!windows
+                        || matches!(read_hidden(cx, th, "$partial"), JSValue::Str(s) if s.as_ref() == "allow-partial"))
                         && !buf.is_empty();
                     if !partial_ok || buf.is_empty() {
                         return Ok(iterator_result(cx, true, JSValue::Undefined));
@@ -831,15 +862,20 @@ fn helper_next_impl(cx: &mut Context, this: JSValue, _args: &[JSValue], _f: JSOb
                 if ci as usize >= len {
                     return Ok(iterator_result(cx, true, JSValue::Undefined));
                 }
-                let src = cx.get(JSValue::Object(io), JSValue::Str(JsStr::new(std::rc::Rc::from((ci as usize).to_string()))))?;
+                let srcs = read_hidden(cx, th, "$src");
+                let so = srcs.as_object().unwrap();
+                let src = cx.get(JSValue::Object(so), JSValue::Str(JsStr::new(std::rc::Rc::from((ci as usize).to_string()))))?;
+                let m = cx.get(JSValue::Object(io), JSValue::Str(JsStr::new(std::rc::Rc::from((ci as usize).to_string()))))?;
                 hprop(cx, th, "$ci", JSValue::from(ci + 1.0));
-                let ino = match from_iterable(cx, src) {
-                    Ok(ino) => JSValue::Object(ino),
-                    Err(e) => {
-                        // abrupt open completes the helper; already-open
-                        // sources stay open (step-failure is close-free)
-                        return Err(e);
-                    }
+                let opened = cx.call(m, src.clone(), &[]);
+                let ino = match opened {
+                    Ok(it) => match cx.to_object(it) {
+                        Ok(ino) => JSValue::Object(ino),
+                        Err(e) => return Err(e),
+                    },
+                    // abrupt open completes the helper; already-open sources
+                    // stay open (step-failure is close-free)
+                    Err(e) => return Err(e),
                 };
                 let nx = cx.get(ino.clone(), JSValue::from("next"))?;
                 match nx.as_object() {
@@ -1038,9 +1074,16 @@ fn m_drop(cx: &mut Context, this: JSValue, args: &[JSValue], _f: JSObject) -> Js
 /// the size must ALREADY be an integral Number in [1, 2^32-1]; the
 /// undersized option must be the string "allow-partial" or "only-full".
 fn m_chunks(cx: &mut Context, this: JSValue, args: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
-    // validation happens BEFORE `next` is fetched (argument-validation-*)
-    let n = size_arg(cx, args.first().cloned(), "chunkSize")?;
+    // check_iterator FIRST, then argument validation — a bad chunkSize
+    // closes the receiver, `next` is never touched (argument-validation-*)
     let rx = direct_recv_lazy(cx, this)?;
+    let n = match size_arg(cx, args.first().cloned(), "chunkSize") {
+        Ok(n) => n,
+        Err(e) => {
+            close_it(cx, rx);
+            return Err(e);
+        }
+    };
     let h = wrap_iter(cx, rx, "chunks", JSValue::Undefined)?;
     let ho = h.as_object().unwrap();
     hprop(cx, ho, "$n", JSValue::from(n));
@@ -1488,9 +1531,10 @@ fn ordinary_is_iterator(cx: &Context, o: JSObject) -> bool {
 /// holding the wrapped iterator and its cached `next`; `next()` calls the
 /// cached method (the `next` getter already ran exactly once, at wrap time).
 fn wrap_obj(cx: &mut Context, iter: JSValue, next: JSValue) -> JSValue {
+    // instance -> %WrapForValidIteratorPrototype% -> %Iterator.prototype%
     let w = cx.heap.alloc(ObjectData::Ordinary {
         shape: Shape::new(ObjKind::Ordinary, Atom::from("Iterator Wrap")),
-        proto: Some(cx.realm().iterator_proto),
+        proto: Some(cx.realm().wrap_iterator_proto),
         props: PropMap::new(),
     });
     hprop(cx, w, "$witer", iter);
@@ -1531,16 +1575,17 @@ fn it_concat(cx: &mut Context, _this: JSValue, args: &[JSValue], _f: JSObject) -
     // sources are opened lazily on first step. The result is an ordinary
     // Iterator HELPER (shared proto identity) whose step machine dispatches
     // on kind "concat".
+    // @@iterator fetched (exactly once) and callable-checked HERE; the step
+    // machine CALLS the cached method when it opens each source
+    // (get-iterator-method-only-once)
+    let mut methods: Vec<JSValue> = Vec::with_capacity(args.len());
     for (i, a) in args.iter().enumerate() {
         if !a.is_object() {
             return Err(JsError::type_err(&format!("iterator.concat argument {i} is not an object")));
         }
         let m = cx.get(a.clone(), cx.realm().wks.iterator.clone())?;
-        if m.is_undefined() {
-            return Err(JsError::type_err("argument is not iterable"));
-        }
         match m.as_object() {
-            Some(o) if cx.is_callable(o) => {}
+            Some(o) if cx.is_callable(o) => methods.push(m),
             _ => return Err(JsError::type_err("argument is not iterable")),
         }
     }
@@ -1550,8 +1595,10 @@ fn it_concat(cx: &mut Context, _this: JSValue, args: &[JSValue], _f: JSObject) -
         proto: Some(p),
         props: PropMap::new(),
     });
-    let arr = cx.new_array_of(args.to_vec());
+    let arr = cx.new_array_of(methods);
+    let srcs = cx.new_array_of(args.to_vec());
     hprop(cx, w, "$its", arr);
+    hprop(cx, w, "$src", srcs);
     hprop(cx, w, "$kind", JSValue::from("concat"));
     hprop(cx, w, "$ci", JSValue::from(0.0));
     hprop(cx, w, "$inner", JSValue::Undefined);
@@ -1638,7 +1685,7 @@ pub fn install_iterator(cx: &mut Context, realm: &mut Realm) {
         ("takeWhile", 1, m_take_while as NativeFn),
         ("dropWhile", 1, m_drop_while as NativeFn),
         ("chunks", 1, m_chunks as NativeFn),
-        ("windows", 2, m_windows as NativeFn),
+        ("windows", 1, m_windows as NativeFn),
         ("forEach", 1, m_for_each as NativeFn),
         ("reduce", 1, m_reduce as NativeFn),
         ("find", 1, m_find as NativeFn),
@@ -1660,7 +1707,7 @@ pub fn install_iterator(cx: &mut Context, realm: &mut Realm) {
     let ns_v = cx.new_native_ctor("Iterator", 0, it_ctor, JSValue::Undefined, None);
     let ns = ns_v.as_object().unwrap();
     // re-point the auto-created prototype to %Iterator.prototype%
-    cx.define_value(ns, hkey("prototype"), JSValue::Object(proto), PropFlags { writable: true, enumerable: false, configurable: false });
+    cx.define_value(ns, hkey("prototype"), JSValue::Object(proto), PropFlags { writable: false, enumerable: false, configurable: false });
     for (name, len, f) in [
         ("from", 1, m_from as NativeFn),
         ("concat", 0, it_concat as NativeFn),
@@ -1670,15 +1717,17 @@ pub fn install_iterator(cx: &mut Context, realm: &mut Realm) {
     }
     realm.ctors.insert("Iterator", ns);
     let g = realm.global;
-    cx.define_value(g, hkey("Iterator"), ns_v, PropFlags::READ_ONLY);
+    cx.define_value(g, hkey("Iterator"), ns_v, PropFlags { writable: true, enumerable: false, configurable: true });
 }
 
-fn it_ctor(cx: &mut Context, inst: JSObject, _args: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
-    // spec %Iterator%.[[Construct]] is a TypeError, but quickjs (and every
-    // `class extends Iterator` test in the corpus) constructs instances with
-    // %Iterator.prototype%.
-    let p = cx.realm().iterator_proto;
-    Ok(cx.new_object(Some(p)))
+fn it_ctor(cx: &mut Context, inst: JSObject, _args: &[JSValue], f: JSObject) -> JsResult<JSValue> {
+    // spec %Iterator%.[[Construct]] always throws — but `class extends
+    // Iterator` runs it as the super constructor with new_target = the
+    // subclass: TypeError iff called directly, allocate otherwise (ng).
+    if cx.new_target_is_direct(f) {
+        return Err(JsError::type_err("Iterator cannot be instantiated directly"));
+    }
+    Ok(JSValue::Object(inst))
 }
 
 fn m_from(cx: &mut Context, this: JSValue, args: &[JSValue], f: JSObject) -> JsResult<JSValue> {

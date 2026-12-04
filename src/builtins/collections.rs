@@ -343,8 +343,12 @@ fn make_coll_iter(cx: &mut Context, target: JSObject, kind: &'static str) -> JSV
     // spec: %MapIteratorPrototype%/%SetIteratorPrototype% -> %Iterator
     // .prototype% (the iterator-helpers proposal rewired the chain, so
     // `.map`/`.filter` are reachable on a Map values-iterator; ng agrees)
-    let proto = cx.realm().iterator_proto;
-    let cls = cx.intern("Object");
+    // spec chain: instance -> %Map/SetIteratorPrototype% -> %Iterator
+    // .prototype% (helpers reachable); next/@@iterator/@@toStringTag live on
+    // the intermediate proto, the instance carries state only
+    let is_set = matches!(cx.heap.get(target), Some(ObjectData::Set { .. }));
+    let proto = if is_set { cx.realm().set_iterator_proto } else { cx.realm().map_iterator_proto };
+    let cls = cx.intern(if is_set { "Set Iterator" } else { "Map Iterator" });
     let it = cx.heap.alloc(ObjectData::Ordinary {
         shape: Shape::new(ObjKind::Ordinary, cls),
         proto: Some(proto),
@@ -352,34 +356,27 @@ fn make_coll_iter(cx: &mut Context, target: JSObject, kind: &'static str) -> JSV
     });
     let ok = atom_key(cx, "$o");
     let ik = atom_key(cx, "$i");
-    let nk = atom_key(cx, "next");
-    let next = cx.new_native_fn("next", 0, coll_iter_next, JSValue::from(kind));
-    let selff = cx.new_native_fn("[Symbol.iterator]", 0, iter_self, JSValue::Undefined);
-    let sik = PropKey::symbol(cx.realm().wks.iterator.as_symbol().unwrap());
+    let kk = atom_key(cx, "$k");
     cx.define_value(it, ok, JSValue::Object(target), PropFlags::DEFAULT);
     cx.define_value(it, ik, JSValue::from(0.0), PropFlags::DEFAULT);
-    cx.define_value(it, nk, next, PropFlags::DEFAULT);
-    cx.define_value(it, sik, selff, PropFlags::DEFAULT);
-    // @@toStringTag: "Map Iterator" / "Set Iterator" / "Array Iterator"
-    let tag = match kind {
-        "values" | "keys" | "entries" if matches!(cx.heap.get(target), Some(ObjectData::Set { .. })) => "Set Iterator",
-        "values" | "keys" | "entries" if matches!(cx.heap.get(target), Some(ObjectData::Array { .. })) => "Array Iterator",
-        _ => "Map Iterator",
-    };
-    let tt = PropKey::symbol(cx.realm().wks.to_string_tag.as_symbol().unwrap());
-    cx.define_value(it, tt, JSValue::from(tag), PropFlags { writable: false, enumerable: false, configurable: true });
+    cx.define_value(it, kk, JSValue::from(kind), PropFlags::HIDDEN);
     JSValue::Object(it)
 }
 
-fn coll_iter_next(cx: &mut Context, this: JSValue, _args: &[JSValue], f: JSObject) -> JsResult<JSValue> {
+pub(crate) fn coll_iter_next(cx: &mut Context, this: JSValue, _args: &[JSValue], f: JSObject) -> JsResult<JSValue> {
     let it = cx.to_object(this)?;
     let okey = atom_key(cx, "$o");
     let to = match cx.heap.own_prop(it, &okey) {
         Some(Prop::Data { value: JSValue::Object(o), .. }) => *o,
         _ => return Ok(step(cx, true, JSValue::Undefined)),
     };
-    let kind = match cx.fn_data(f) {
-        JSValue::Str(s) => match &*s {
+    let kk = atom_key(cx, "$k");
+    let kindv = match cx.heap.own_prop(it, &kk) {
+        Some(Prop::Data { value, .. }) => value.clone(),
+        _ => cx.fn_data(f),
+    };
+    let kind = match &kindv {
+        JSValue::Str(s) => match &**s {
             "keys" => "keys",
             "entries" => "entries",
             _ => "values",

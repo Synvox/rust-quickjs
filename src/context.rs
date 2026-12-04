@@ -83,6 +83,12 @@ pub struct Realm {
     pub data_view_proto: JSObject,
     pub typed_array_proto: JSObject,
     pub iterator_proto: JSObject,
+    /// intermediate collection/wrap iterator protos (each -> %Iterator
+    /// .prototype%): @@toStringTag "Array/Map/Set Iterator", next, @@iterator
+    pub array_iterator_proto: JSObject,
+    pub map_iterator_proto: JSObject,
+    pub set_iterator_proto: JSObject,
+    pub wrap_iterator_proto: JSObject,
     /// `%IteratorHelperPrototype%` — the shared proto of every iterator
     /// helper (map/filter/take/…/chunks/windows/concat): identity-identical
     /// `next`/`return`, `@@toStringTag` "Iterator Helper".
@@ -106,6 +112,9 @@ impl Realm {
 
 /// The engine state for one thread.
 pub struct Context {
+    /// The `new.target` of the native [[Construct]] currently executing
+    /// (%Iterator%'s direct-call check). Undefined outside a construct.
+    pub ctor_new_target: JSValue,
     pub heap: Heap,
     /// dedupe table for atoms.
     atoms: std::collections::HashSet<Atom>,
@@ -204,6 +213,7 @@ impl Context {
     /// Build a context: allocate the realm intrinsics, then install builtins.
     pub fn new() -> Context {
         let mut cx = Context {
+            ctor_new_target: JSValue::Undefined,
             heap: Heap::default(),
             atoms: std::collections::HashSet::new(),
             symbol_registry: std::collections::HashMap::new(),
@@ -691,6 +701,12 @@ impl Context {
             proto,
             props: PropMap::new(),
         })
+    }
+
+    /// True when the running native ctor was invoked directly (`new F()`),
+    /// not via `super()`/Reflect.construct from a subclass.
+    pub fn new_target_is_direct(&self, f: JSObject) -> bool {
+        matches!((&self.ctor_new_target, &JSValue::Object(f)), (JSValue::Object(t), JSValue::Object(o)) if t == o)
     }
 
     pub fn new_function_js(&mut self, body: crate::object::FnBody, env: Option<Rc<Environment>>, name: Option<Atom>, arrow_this: Option<JSValue>) -> JSValue {
@@ -2494,6 +2510,9 @@ impl Context {
         }
         let is_native_ctor = matches!(self.heap.get(o), Some(ObjectData::Function { func, .. }) if matches!(func.flavor, FnFlavor::NativeCtor { .. }));
         if is_native_ctor {
+            // side channel for intrinsics whose [[Construct]] must inspect
+            // new.target (%Iterator%: TypeError iff invoked directly)
+            self.ctor_new_target = nt.clone();
             let proto = match self.get(nt.clone(), JSValue::from("prototype"))? {
                 JSValue::Object(p) => p,
                 _ => self.realm.object_proto,
@@ -3656,6 +3675,10 @@ impl RealmSkeleton {
             data_view_proto: s,
             typed_array_proto: s,
             iterator_proto: s,
+            array_iterator_proto: s,
+            map_iterator_proto: s,
+            set_iterator_proto: s,
+            wrap_iterator_proto: s,
             iterator_helper_proto: s,
             generator_proto: s,
             async_generator_proto: s,
