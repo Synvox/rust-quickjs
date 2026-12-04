@@ -225,6 +225,40 @@ fn map_set(cx: &mut Context, this: JSValue, args: &[JSValue], _f: JSObject) -> J
     Ok(this)
 }
 
+/// Map.prototype.getOrInsert (proposal, ng parity): a present key answers
+/// with the stored value and NOTHING is called or written; an absent key
+/// stores `value` (`undefined` when the argument is absent) and returns it.
+fn map_get_or_insert(cx: &mut Context, this: JSValue, args: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
+    let o = map_recv(cx, &this)?;
+    // spec step 3: CanonicalizeKeyedCollectionKey (-0 → +0)
+    let k = canonical_key(args.first().cloned().unwrap_or(JSValue::Undefined));
+    if let Some(i) = map_index(cx, o, &k) {
+        return Ok(map_pair_value(cx, o, i).unwrap_or(JSValue::Undefined));
+    }
+    let v = args.get(1).cloned().unwrap_or(JSValue::Undefined);
+    map_put(cx, o, k, v.clone());
+    Ok(v)
+}
+
+/// Map.prototype.getOrInsertComputed. Spec order: callable check (step 3)
+/// comes BEFORE the presence lookup, so a present key with a non-callable
+/// `value` still throws; the canonical key is what the callback sees.
+fn map_get_or_insert_computed(cx: &mut Context, this: JSValue, args: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
+    let o = map_recv(cx, &this)?;
+    let cb = args.get(1).cloned().unwrap_or(JSValue::Undefined);
+    match cb.as_object() {
+        Some(co) if cx.is_callable(co) => {}
+        _ => return Err(type_err(cx, "value must be callable")),
+    }
+    let k = canonical_key(args.first().cloned().unwrap_or(JSValue::Undefined));
+    if let Some(i) = map_index(cx, o, &k) {
+        return Ok(map_pair_value(cx, o, i).unwrap_or(JSValue::Undefined));
+    }
+    let created = cx.call(cb, JSValue::Undefined, &[k.clone()])?;
+    map_put(cx, o, k, created.clone());
+    Ok(created)
+}
+
 fn map_delete(cx: &mut Context, this: JSValue, args: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
     let o = map_recv(cx, &this)?;
     let k = args.first().cloned().unwrap_or(JSValue::Undefined);
@@ -878,8 +912,24 @@ fn weak_recv(cx: &mut Context, this: &JSValue) -> JsResult<(JSObject, &'static s
 /// (symbols are valid WeakMap/WeakSet keys per spec).
 fn weak_key(cx: &mut Context, k: &JSValue) -> JsResult<()> {
     match k {
+        // registered symbols are NOT `CanBeHeldWeakly` (spec + ng): they
+        // live in a strong global registry, so a WeakMap keyed by one would
+        // never release — reject them
+        JSValue::Symbol(_) if cx.symbol_key_for(k.clone()).is_some() => {
+            Err(type_err(cx, "invalid value used as weak collection key"))
+        }
         JSValue::Object(_) | JSValue::Symbol(_) => Ok(()),
         _ => Err(type_err(cx, "invalid value used as weak collection key")),
+    }
+}
+
+/// `CanonicalizeKeyedCollectionKey`: -0 collapses to +0 so the Map/Set
+/// identity matches the value a callback observes.
+#[inline]
+fn canonical_key(k: JSValue) -> JSValue {
+    match k {
+        JSValue::Number(n) if n == 0.0 => JSValue::Number(0.0),
+        other => other,
     }
 }
 
@@ -1041,6 +1091,59 @@ fn weak_set_m(cx: &mut Context, this: JSValue, args: &[JSValue], _f: JSObject) -
     Ok(this)
 }
 
+/// WeakMap.prototype.getOrInsert (proposal, ng parity): the key must be a
+/// valid weak key; a present key answers with the stored value.
+fn weak_get_or_insert(cx: &mut Context, this: JSValue, args: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
+    let (o, kind) = weak_recv(cx, &this)?;
+    if kind != "map" {
+        return Err(type_err(cx, "WeakMap method called on incompatible receiver"));
+    }
+    let k = args.first().cloned().unwrap_or(JSValue::Undefined);
+    weak_key(cx, &k)?;
+    let found = match (&k, cx.heap.get(o)) {
+        (JSValue::Object(ko), Some(ObjectData::Weak { wmap, windex, .. })) | (JSValue::Symbol(ko), Some(ObjectData::Weak { wmap, windex, .. })) => {
+            let kb = (ko.idx as u64) << 32 | ko.gen as u64;
+            windex.get(&kb).copied().and_then(|i| wmap.get(i)).map(|(_, v)| v.clone())
+        }
+        _ => None,
+    };
+    if let Some(v) = found {
+        return Ok(v);
+    }
+    let v = args.get(1).cloned().unwrap_or(JSValue::Undefined);
+    weak_put(cx, o, k, v.clone());
+    Ok(v)
+}
+
+/// WeakMap.prototype.getOrInsertComputed: absent key calls `value(key)`
+/// once and stores the result.
+fn weak_get_or_insert_computed(cx: &mut Context, this: JSValue, args: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
+    let (o, kind) = weak_recv(cx, &this)?;
+    if kind != "map" {
+        return Err(type_err(cx, "WeakMap method called on incompatible receiver"));
+    }
+    let k = args.first().cloned().unwrap_or(JSValue::Undefined);
+    weak_key(cx, &k)?;
+    let cb = args.get(1).cloned().unwrap_or(JSValue::Undefined);
+    match cb.as_object() {
+        Some(co) if cx.is_callable(co) => {}
+        _ => return Err(type_err(cx, "value must be callable")),
+    }
+    let found = match (&k, cx.heap.get(o)) {
+        (JSValue::Object(ko), Some(ObjectData::Weak { wmap, windex, .. })) | (JSValue::Symbol(ko), Some(ObjectData::Weak { wmap, windex, .. })) => {
+            let kb = (ko.idx as u64) << 32 | ko.gen as u64;
+            windex.get(&kb).copied().and_then(|i| wmap.get(i)).map(|(_, v)| v.clone())
+        }
+        _ => None,
+    };
+    if let Some(v) = found {
+        return Ok(v);
+    }
+    let created = cx.call(cb, JSValue::Undefined, &[k.clone()])?;
+    weak_put(cx, o, k, created.clone());
+    Ok(created)
+}
+
 fn weak_add(cx: &mut Context, this: JSValue, args: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
     let (o, kind) = weak_recv(cx, &this)?;
     if kind != "set" {
@@ -1115,6 +1218,8 @@ pub fn install(cx: &mut Context, realm: &mut Realm) {
     for (name, len, f) in [
         ("get", 1usize, map_get as NativeFn),
         ("set", 2, map_set),
+        ("getOrInsert", 2, map_get_or_insert),
+        ("getOrInsertComputed", 2, map_get_or_insert_computed),
         ("delete", 1, map_delete),
         ("clear", 0, map_clear),
         ("has", 1, map_has),
@@ -1175,6 +1280,8 @@ pub fn install(cx: &mut Context, realm: &mut Realm) {
     for (name, len, f) in [
         ("get", 1usize, weak_get as NativeFn),
         ("set", 2, weak_set_m),
+        ("getOrInsert", 2, weak_get_or_insert),
+        ("getOrInsertComputed", 2, weak_get_or_insert_computed),
         ("delete", 1, weak_delete),
         ("has", 1, weak_has),
     ] {
