@@ -248,8 +248,17 @@ impl Prop {
 /// Insertion-ordered property map.
 #[derive(Clone, Default, Debug)]
 pub struct PropMap {
-    entries: Vec<(PropKey, Prop)>,
+    /// tombstone arena: a removed key leaves `None` in place so live slot
+    /// indices stay stable while deletes are cheap — the old per-delete
+    /// compaction made `delete obj[i]` in a loop O(n^2). Dead slots are
+    /// NEVER recycled into new keys (that would replay them at their old
+    /// position and break ES insertion order: delete `x`, re-add `x` must
+    /// enumerate AFTER `y`); the whole arena is rebuilt amortized-O(1)
+    /// once tombstones outnumber live entries (`compact`)
+    entries: Vec<Option<(PropKey, Prop)>>,
     index: FxMap<PropKey, usize>,
+    /// live entry count (`entries.len()` includes tombstones)
+    live: usize,
     /// number of integer-index keys present; `set`/`remove` keep it exact,
     /// so `== 0` proves the map holds no numeric key without probing — lets
     /// dense-array writes skip the [[Set]] proto walk when the whole chain
@@ -265,6 +274,8 @@ pub struct PropMap {
     /// replacement is round-robin. `set` on a NEW key and `remove` clear
     /// it (indices shift / a cached miss may flip); an overwrite of a
     /// cached key stays valid (same slot, fresh value).
+    /// a `remove` clears only the cache slots that pin THIS key's pointer
+    /// (other cached keys still name live, stable slots)
     cache_ptrs: [std::cell::Cell<*const u8>; 4],
     cache_slots: [std::cell::Cell<usize>; 4],
     pins: std::cell::RefCell<[Option<Atom>; 4]>,
@@ -278,12 +289,12 @@ impl PropMap {
 
     #[inline]
     pub fn len(&self) -> usize {
-        self.entries.len()
+        self.live
     }
 
     #[inline]
     pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
+        self.live == 0
     }
 
     #[inline]
@@ -299,7 +310,7 @@ impl PropMap {
                     let i = self.cache_slots[i].get();
                     // `entries` is immutable behind &self; the address only
                     // ever names the pinned allocation (identical content)
-                    return if i == usize::MAX { None } else { Some(&self.entries[i].1) };
+                    return if i == usize::MAX { None } else { self.entries[i].as_ref().map(|e| &e.1) };
                 }
             }
             let hit = self.index.get(k).copied();
@@ -308,9 +319,9 @@ impl PropMap {
             self.cache_ptrs[i].set(p);
             self.cache_slots[i].set(hit.unwrap_or(usize::MAX));
             self.pins.borrow_mut()[i] = Some(a.clone());
-            return hit.map(|i| &self.entries[i].1);
+            return hit.and_then(|i| self.entries[i].as_ref().map(|e| &e.1));
         }
-        self.index.get(k).map(|&i| &self.entries[i].1)
+        self.index.get(k).and_then(|&i| self.entries[i].as_ref().map(|e| &e.1))
     }
 
     pub fn get_mut(&mut self, k: &PropKey) -> Option<&mut Prop> {
@@ -319,12 +330,12 @@ impl PropMap {
             for (i, c) in self.cache_ptrs.iter().enumerate() {
                 if c.get() == p {
                     let i = self.cache_slots[i].get();
-                    return if i == usize::MAX { None } else { Some(&mut self.entries[i].1) };
+                    return if i == usize::MAX { None } else { self.entries[i].as_mut().map(|e| &mut e.1) };
                 }
             }
         }
         let i = *self.index.get(k)?;
-        self.entries.get_mut(i).map(|e| &mut e.1)
+        self.entries[i].as_mut().map(|e| &mut e.1)
     }
 
     /// integer-index keys currently in the map
@@ -335,16 +346,21 @@ impl PropMap {
 
     pub fn set(&mut self, k: PropKey, p: Prop) {
         match self.index.get(&k).copied() {
-            Some(i) => self.entries[i].1 = p,
+            Some(i) => {
+                if let Some(e) = self.entries[i].as_mut() {
+                    e.1 = p;
+                }
+            }
             None => {
                 if matches!(k, PropKey::Index(_)) {
                     self.idx_keys += 1;
                 }
-                self.entries.push((k.clone(), p));
+                self.entries.push(Some((k.clone(), p)));
                 let slot = self.entries.len() - 1;
+                self.live += 1;
                 self.index.insert(k, slot);
                 // a cached MISS on this key must not survive; a cached HIT
-                // names a still-valid slot (push does not shift entries)
+                // names a still-valid slot (push/reuse never shift entries)
                 if self.cache_slots.iter().any(|c| c.get() == usize::MAX) {
                     self.invalidate();
                 }
@@ -367,15 +383,44 @@ impl PropMap {
         if matches!(k, PropKey::Index(_)) {
             self.idx_keys -= 1;
         }
-        // entries.remove shifts every later slot
-        self.invalidate();
-        let (_, p) = self.entries.remove(i);
-        for idx in self.index.values_mut() {
-            if *idx > i {
-                *idx -= 1;
+        // tombstone: slot stays put, index keeps its numbering — O(1), no
+        // cache-wide invalidate. Only cache entries pinning THIS key go
+        // stale (a cached other-key still names its own live slot)
+        if let PropKey::Atom(a) = k {
+            let p = Rc::as_ptr(&a.0) as *const u8;
+            for (j, c) in self.cache_ptrs.iter().enumerate() {
+                if c.get() == p {
+                    c.set(std::ptr::null());
+                    self.cache_slots[j].set(usize::MAX);
+                    self.pins.borrow_mut()[j] = None;
+                }
             }
         }
-        Some(p)
+        let e = self.entries[i].take();
+        self.live -= 1;
+        // amortized rebuild: a delete loop pays O(1) amortized, the arena
+        // is bounded by 2x live entries, and a re-added key always lands
+        // at the tail (ES insertion order)
+        let dead = self.entries.len() - self.live;
+        if dead > 32 && dead > self.live {
+            self.compact();
+        }
+        e.map(|(_, p)| p)
+    }
+
+    /// rebuild the arena in insertion order, dropping tombstones; cached
+    /// slots shift so the pointer cache is flushed (rare: amortized)
+    fn compact(&mut self) {
+        self.invalidate();
+        let mut live_e: Vec<(PropKey, Prop)> = Vec::with_capacity(self.live);
+        for e in self.entries.drain(..).flatten() {
+            live_e.push(e);
+        }
+        self.index.clear();
+        for (i, (k, _)) in live_e.iter().enumerate() {
+            self.index.insert(k.clone(), i);
+        }
+        self.entries = live_e.into_iter().map(Some).collect();
     }
 
     /// ES own-property order: integer indices ascending, then strings, then symbols
@@ -384,7 +429,8 @@ impl PropMap {
         let mut ints: Vec<(u32, usize)> = Vec::new();
         let mut strs: Vec<usize> = Vec::new();
         let mut syms: Vec<usize> = Vec::new();
-        for (i, (k, _)) in self.entries.iter().enumerate() {
+        for (i, e) in self.entries.iter().enumerate() {
+            let Some((k, _)) = e else { continue };
             match k {
                 PropKey::Index(n) => ints.push((*n, i)),
                 PropKey::Atom(_) => strs.push(i),
@@ -392,15 +438,15 @@ impl PropMap {
             }
         }
         ints.sort_unstable_by_key(|(n, _)| *n);
-        let mut out = Vec::with_capacity(self.entries.len());
-        out.extend(ints.into_iter().map(|(_, i)| self.entries[i].0.clone()));
-        out.extend(strs.into_iter().map(|i| self.entries[i].0.clone()));
-        out.extend(syms.into_iter().map(|i| self.entries[i].0.clone()));
+        let mut out = Vec::with_capacity(self.live);
+        out.extend(ints.into_iter().map(|(_, i)| self.entries[i].as_ref().unwrap().0.clone()));
+        out.extend(strs.into_iter().map(|i| self.entries[i].as_ref().unwrap().0.clone()));
+        out.extend(syms.into_iter().map(|i| self.entries[i].as_ref().unwrap().0.clone()));
         out
     }
 
     pub fn iter(&self) -> impl Iterator<Item = (PropKey, &Prop)> {
-        self.entries.iter().map(|(k, p)| (k.clone(), p))
+        self.entries.iter().flatten().map(|(k, p)| (k.clone(), p))
     }
 }
 
