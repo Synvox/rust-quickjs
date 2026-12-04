@@ -53,6 +53,7 @@ pub fn create_realm(cx: &mut Context) -> Realm {
     let data_view_proto = cx.alloc_proto(ObjKind::DataView, "DataView", None);
     let typed_array_proto = cx.alloc_proto(ObjKind::Ordinary, "%TypedArray%.prototype", None);
     let iterator_proto = cx.alloc_proto(ObjKind::Ordinary, "Iterator", None);
+    let iterator_helper_proto = cx.alloc_proto(ObjKind::Ordinary, "Iterator Helper", None);
     let generator_proto = cx.alloc_proto(ObjKind::Ordinary, "%GeneratorFunction.prototype%", None);
     let async_generator_proto = cx.alloc_proto(ObjKind::Ordinary, "%AsyncGeneratorFunction.prototype%", None);
 
@@ -124,6 +125,7 @@ pub fn create_realm(cx: &mut Context) -> Realm {
         data_view_proto,
         typed_array_proto,
         iterator_proto,
+        iterator_helper_proto,
         generator_proto,
         async_generator_proto,
         // the resource-stack protos are allocated by `stdlib::install_stack`

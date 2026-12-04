@@ -83,6 +83,10 @@ pub struct Realm {
     pub data_view_proto: JSObject,
     pub typed_array_proto: JSObject,
     pub iterator_proto: JSObject,
+    /// `%IteratorHelperPrototype%` — the shared proto of every iterator
+    /// helper (map/filter/take/…/chunks/windows/concat): identity-identical
+    /// `next`/`return`, `@@toStringTag` "Iterator Helper".
+    pub iterator_helper_proto: JSObject,
     pub generator_proto: JSObject,
     pub async_generator_proto: JSObject,
     /// intrinsic resource-stack protos: `move()` builds instances on these
@@ -2195,6 +2199,13 @@ impl Context {
         if cur_is_non_ext {
             return Ok(false);
         }
+        // spec 9.4.7 Immutable Prototype Exotic Objects [[SetPrototypeOf]]:
+        // %Object.prototype% accepts ONLY SameValue(V, current) — any other
+        // target (even a fresh `{__proto__: null}` that is already
+        // prototype-less) is refused with false
+        if o.idx == self.realm.object_proto.idx && o.gen == self.realm.object_proto.gen {
+            return Ok(p.is_none());
+        }
         // cycle guard: walking p's chain must not reach o
         if let Some(pp) = p {
             let mut cur = Some(pp);
@@ -3645,6 +3656,7 @@ impl RealmSkeleton {
             data_view_proto: s,
             typed_array_proto: s,
             iterator_proto: s,
+            iterator_helper_proto: s,
             generator_proto: s,
             async_generator_proto: s,
             disposable_stack_proto: s,

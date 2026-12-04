@@ -340,7 +340,16 @@ fn map_for_each(cx: &mut Context, this: JSValue, args: &[JSValue], _f: JSObject)
 /// object, the kind in the next-function's `$data`; the payload vector is
 /// re-read at every `next` so mutation during iteration is observed live.
 fn make_coll_iter(cx: &mut Context, target: JSObject, kind: &'static str) -> JSValue {
-    let it = new_plain(cx);
+    // spec: %MapIteratorPrototype%/%SetIteratorPrototype% -> %Iterator
+    // .prototype% (the iterator-helpers proposal rewired the chain, so
+    // `.map`/`.filter` are reachable on a Map values-iterator; ng agrees)
+    let proto = cx.realm().iterator_proto;
+    let cls = cx.intern("Object");
+    let it = cx.heap.alloc(ObjectData::Ordinary {
+        shape: Shape::new(ObjKind::Ordinary, cls),
+        proto: Some(proto),
+        props: PropMap::new(),
+    });
     let ok = atom_key(cx, "$o");
     let ik = atom_key(cx, "$i");
     let nk = atom_key(cx, "next");
@@ -351,6 +360,14 @@ fn make_coll_iter(cx: &mut Context, target: JSObject, kind: &'static str) -> JSV
     cx.define_value(it, ik, JSValue::from(0.0), PropFlags::DEFAULT);
     cx.define_value(it, nk, next, PropFlags::DEFAULT);
     cx.define_value(it, sik, selff, PropFlags::DEFAULT);
+    // @@toStringTag: "Map Iterator" / "Set Iterator" / "Array Iterator"
+    let tag = match kind {
+        "values" | "keys" | "entries" if matches!(cx.heap.get(target), Some(ObjectData::Set { .. })) => "Set Iterator",
+        "values" | "keys" | "entries" if matches!(cx.heap.get(target), Some(ObjectData::Array { .. })) => "Array Iterator",
+        _ => "Map Iterator",
+    };
+    let tt = PropKey::symbol(cx.realm().wks.to_string_tag.as_symbol().unwrap());
+    cx.define_value(it, tt, JSValue::from(tag), PropFlags { writable: false, enumerable: false, configurable: true });
     JSValue::Object(it)
 }
 
