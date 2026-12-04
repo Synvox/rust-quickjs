@@ -122,9 +122,9 @@ Last full run on this machine (M-series, 8 workers):
 
 | | pass | fail | skip | total |
 |---|---:|---:|---:|---:|
-| language + built-ins | 23 007 | 6 374 | 18 327 | 47 708 |
+| language + built-ins | 23 151 | 6 182 | 18 327 | 47 708 |
 
-**78.3 % of executed tests pass** (23 007 of 29 381 run; skips excluded).
+**78.9 % of executed tests pass** (23 151 of 29 333 run; skips excluded).
 Per-area breakdown (pass rate = pass / (pass + fail + timeout)):
 
 | area | pass | fail | skip | pass rate |
@@ -135,12 +135,12 @@ Per-area breakdown (pass rate = pass / (pass + fail + timeout)):
 | language/expressions | 5 395 | 542 | 5 219 | 90.9 % |
 | built-ins/Object | 3 079 | 316 | 16 | 90.7 % |
 | built-ins/Set | 334 | 46 | 3 | 87.9 % |
-| language/statements | 3 781 | 814 | 4 804 | 82.3 % |
+| language/statements | 3 789 | 806 | 4 804 | 82.5 % |
 | built-ins/Number | 273 | 64 | 3 | 81.0 % |
+| built-ins/Array | 2 367 | 606 | 110 | 79.6 % |
 | built-ins/Function | 376 | 97 | 36 | 79.5 % |
 | built-ins/String | 904 | 313 | 6 | 74.3 % |
 | built-ins/DataView | 306 | 109 | 145 | 73.7 % |
-| built-ins/Array | 2 234 | 739 | 110 | 75.1 % |
 | built-ins/RegExp | 969 | 898 | 12 | 51.9 % |
 | built-ins/Iterator | 210 | 433 | 41 | 32.7 % |
 | built-ins/TypedArray | 296 | 664 | 493 | 30.8 % |
