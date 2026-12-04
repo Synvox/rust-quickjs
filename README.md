@@ -122,15 +122,40 @@ Last full run on this machine (M-series, 8 workers):
 
 | | pass | fail | skip | total |
 |---|---:|---:|---:|---:|
-| language + built-ins | 22 905 | 6 428 | 18 327 | 47 708 |
+| language + built-ins | 23 007 | 6 374 | 18 327 | 47 708 |
+
+**78.3 % of executed tests pass** (23 007 of 29 381 run; skips excluded).
+Per-area breakdown (pass rate = pass / (pass + fail + timeout)):
+
+| area | pass | fail | skip | pass rate |
+|---|---:|---:|---:|---:|
+| built-ins/Math | 303 | 9 | 15 | 97.1 % |
+| built-ins/Date | 571 | 28 | 11 | 95.3 % |
+| language/literals | 452 | 25 | 59 | 94.8 % |
+| language/expressions | 5 395 | 542 | 5 219 | 90.9 % |
+| built-ins/Object | 3 079 | 316 | 16 | 90.7 % |
+| built-ins/Set | 334 | 46 | 3 | 87.9 % |
+| language/statements | 3 781 | 814 | 4 804 | 82.3 % |
+| built-ins/Number | 273 | 64 | 3 | 81.0 % |
+| built-ins/Function | 376 | 97 | 36 | 79.5 % |
+| built-ins/String | 904 | 313 | 6 | 74.3 % |
+| built-ins/DataView | 306 | 109 | 145 | 73.7 % |
+| built-ins/Array | 2 234 | 739 | 110 | 75.1 % |
+| built-ins/RegExp | 969 | 898 | 12 | 51.9 % |
+| built-ins/Iterator | 210 | 433 | 41 | 32.7 % |
+| built-ins/TypedArray | 296 | 664 | 493 | 30.8 % |
 
 Skips are honest, not silent: generator/`async`/`await` body tests,
 `error-stack-accessor` (node lacks the accessor too),
 `explicit-resource-management` statements, BigInt, shadow realms, and every
 `features:` token the engine does not implement are skipped by name, never
 counted as passes. Remaining failures cluster in the same documented gaps
-(`v`-mode set operators, `RegExp` lookbehind, generator/`async` bodies)
-plus spec-edge descriptor-ordering tests still under triage.
+(`v`-mode set operators, `RegExp` lookbehind, generator/`async` bodies,
+Unicode property escapes — the 452-test `RegExp/property-escapes` directory
+needs the full UCD tables) plus spec-edge descriptor-ordering tests still
+under triage. quickjs-ng's own expected-fail list (`test262_errors.txt`)
+overlaps only 16 of our 6 476 failures: the parity gap is those 6 460
+tests plus `annexB`/`internals` (393/659), not shared engine limitations.
 
 ### Performance
 
@@ -144,7 +169,7 @@ shared wall clock (`performance.now()`; quickjs-ng behind a tiny `os.now`
 shim so the columns are same-clock pairs). ns per iteration:
 
 | bench | quickjs-ng | rust-quickjs | ratio |
-|---|---:|---:|---:|---:|
+|---|---:|---:|---:|
 | array_for_of | 18.4 | 220 | 12.0× |
 | array_read | 7.3 | 67 | 9.3× |
 | array_write | 6.9 | 57 | 8.2× |

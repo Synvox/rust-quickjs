@@ -995,6 +995,15 @@ fn array_sort(cx: &mut Context, this: JSValue, args: &[JSValue], _f: JSObject) -
                 if err.is_some() {
                     return std::cmp::Ordering::Equal;
                 }
+                // spec 23.1.3.3.5 SortCompare: `undefined` sorts AFTER every
+                // other value WITHOUT consulting comparefn (the ~50
+                // comparator-order tests that pin this)
+                match (a, b) {
+                    (JSValue::Undefined, JSValue::Undefined) => return std::cmp::Ordering::Equal,
+                    (JSValue::Undefined, _) => return std::cmp::Ordering::Greater,
+                    (_, JSValue::Undefined) => return std::cmp::Ordering::Less,
+                    _ => {}
+                }
                 match cx.call(JSValue::Object(co), JSValue::Undefined, &[a.clone(), b.clone()]).and_then(|r| cx.to_number(r)) {
                     Ok(n) if n < 0.0 && !n.is_nan() => std::cmp::Ordering::Less,
                     Ok(n) if n > 0.0 => std::cmp::Ordering::Greater,

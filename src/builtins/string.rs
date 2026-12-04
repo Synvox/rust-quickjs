@@ -143,7 +143,9 @@ fn string_ctor(cx: &mut Context, this: JSValue, args: &[JSValue], _f: JSObject) 
     // string_proto object only when invoked as a constructor.
     let constructing = matches!(this, JSValue::Object(o) if cx.heap.proto_of(o).flatten() == Some(cx.realm().string_proto));
     let prim: Rc<str> = match args.first() {
-        None | Some(JSValue::Undefined) => Rc::from(""),
+        // spec 20.1.1.1: NO argument → ""; `undefined` stringifies to
+        // "undefined" like any other value
+        None => Rc::from(""),
         Some(JSValue::Symbol(s)) => {
             if constructing {
                 return Err(JsError::type_err("Cannot convert a Symbol value to a string"));

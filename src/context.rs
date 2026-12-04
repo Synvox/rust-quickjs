@@ -873,9 +873,68 @@ impl Context {
             if let Some(p) = self.heap.own_prop(o, &k) {
                 return Some((o, p.clone()));
             }
+            if let Some(p) = self.exotic_prop(o, k) {
+                return Some((o, p));
+            }
             cur = self.heap.proto_of(o).flatten();
         }
         None
+    }
+
+    /// The exotic slots that live OUTSIDE `props` (spec 10.4.1): an array's
+    /// dense `length` and present non-hole indices, a typed array's
+    /// `length`/elements. `own_prop` sees only the props map, so every
+    /// prototype-chain walk must consult this too — an ordinary object whose
+    /// `[[Prototype]]` is an array inherits its live `length` and elements
+    /// (the ~380-test subclassed-array cluster: `Foo.prototype = [1,2,3]`).
+    fn exotic_prop(&self, o: JSObject, k: &PropKey) -> Option<Prop> {
+        let od = self.heap.get(o)?;
+        // sealing rewrites the exotic slots' flags exactly like it rewrites
+        // the props map's (freeze: writable off; seal: configurable off)
+        let (sealed, frozen) =
+            shape_of(od).map_or((false, false), |s| (s.sealed, s.frozen));
+        match (od, k) {
+            (ObjectData::Array { data, .. }, PropKey::Atom(a)) if a.as_str() == "length" => {
+                Some(Prop::data(
+                    JSValue::uint(data.length),
+                    PropFlags {
+                        writable: !frozen,
+                        enumerable: false,
+                        configurable: false,
+                    },
+                ))
+            }
+            (ObjectData::Array { data, .. }, PropKey::Index(i)) => {
+                let i = *i as usize;
+                // absent / hole indices synthesize NOTHING — the walk keeps
+                // climbing (ng parity: holes fall through the chain)
+                if i < data.length as usize && !data.is_hole(i) {
+                    Some(Prop::data(
+                        data.elems.get(i).cloned().unwrap_or(JSValue::Undefined),
+                        PropFlags {
+                            writable: !frozen,
+                            enumerable: true,
+                            configurable: !sealed,
+                        },
+                    ))
+                } else {
+                    None
+                }
+            }
+            (ObjectData::TypedArray { view, .. }, PropKey::Atom(a)) if a.as_str() == "length" => {
+                Some(Prop::data(JSValue::uint(view.length as u32), PropFlags::READ_ONLY))
+            }
+            _ => None,
+        }
+    }
+
+    /// Chain-step lookup: props map first, then the exotic slots.
+    #[inline]
+    fn chain_prop(&self, o: JSObject, k: &PropKey) -> Option<Prop> {
+        if let Some(p) = self.heap.own_prop(o, k) {
+            return Some(p.clone());
+        }
+        self.exotic_prop(o, k)
     }
 
     /// `v[key]` — OrdinaryGet incl. dense arrays, typed arrays, string exotics, getters.
@@ -1035,14 +1094,22 @@ impl Context {
             if crate::builtins::proxy::is_proxy(self, c) {
                 return crate::builtins::proxy::trapped_get(self, c, k, receiver);
             }
-            if let Some(p) = self.heap.own_prop(c, k) {
+            // TypedArray ancestor: elements live in the backing buffer, not
+            // props; the exotic slot answers through ta_get
+            if let PropKey::Index(i) = k {
+                let inb = matches!(self.heap.get(c), Some(ObjectData::TypedArray { view, .. }) if (*i as usize) < view.length);
+                if inb {
+                    return self.ta_get(c, *i);
+                }
+            }
+            if let Some(p) = self.chain_prop(c, k) {
                 return match p {
-                    Prop::Data { value, .. } => Ok(value.clone()),
+                    Prop::Data { value, .. } => Ok(value),
                     Prop::Accessor { get, .. } => {
                         if get.is_undefined() {
                             Ok(JSValue::Undefined)
                         } else {
-                            self.call(get.clone(), receiver, &[])
+                            self.call(get, receiver, &[])
                         }
                     }
                 };
@@ -1111,7 +1178,7 @@ impl Context {
             if crate::builtins::proxy::is_proxy(self, c) {
                 return crate::builtins::proxy::trapped_has(self, c, &k);
             }
-            if self.heap.own_prop(c, &k).is_some() {
+            if self.heap.own_prop(c, &k).is_some() || self.exotic_prop(c, &k).is_some() {
                 return Ok(true);
             }
             cur = crate::builtins::proxy::trapped_get_proto(self, c)?;
@@ -1253,6 +1320,14 @@ impl Context {
                                     clean = false;
                                     break;
                                 }
+                                // an array ancestor owns its dense indices as
+                                // exotic slots — props_of alone would miss them
+                                if let Some(ObjectData::Array { data, .. }) = self.heap.get(po) {
+                                    if (i as u32) < data.length && !data.is_hole(i) {
+                                        clean = false;
+                                        break;
+                                    }
+                                }
                                 let idx_free = self.heap.props_of(po).map_or(false, |p| p.idx_keys() == 0);
                                 if !idx_free {
                                     clean = false;
@@ -1279,7 +1354,7 @@ impl Context {
                                 crate::builtins::proxy::check_live(self, po)?;
                                 return crate::builtins::proxy::trapped_set(self, po, k, value, JSValue::Object(o), strict);
                             }
-                            match self.heap.own_prop(po, k).cloned() {
+                            match self.chain_prop(po, k) {
                                 Some(Prop::Accessor { set, .. }) => {
                                     if set.is_undefined() {
                                         return if strict { Err(JsError::type_err("Cannot set property with no setter")) } else { Ok(()) };
@@ -1349,7 +1424,7 @@ impl Context {
                 crate::builtins::proxy::check_live(self, po)?;
                 return crate::builtins::proxy::trapped_set(self, po, k, value, JSValue::Object(o), strict);
             }
-            match self.heap.own_prop(po, k).cloned() {
+            match self.chain_prop(po, k) {
                 Some(Prop::Accessor { set, .. }) => {
                     if set.is_undefined() {
                         return if strict { Err(JsError::type_err("Cannot set property with no setter")) } else { Ok(()) };
@@ -1401,8 +1476,8 @@ impl Context {
     fn proto_excluding(&self, o: JSObject, k: &PropKey) -> Option<(JSObject, Prop)> {
         let mut cur = self.heap.proto_of(o).flatten();
         while let Some(po) = cur {
-            if let Some(p) = self.heap.own_prop(po, k) {
-                return Some((po, p.clone()));
+            if let Some(p) = self.chain_prop(po, k) {
+                return Some((po, p));
             }
             cur = self.heap.proto_of(po).flatten();
         }
