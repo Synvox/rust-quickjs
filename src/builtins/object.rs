@@ -271,6 +271,21 @@ fn set_proto_checked(cx: &mut Context, o: JSObject, p: JSValue) -> JsResult<JSVa
     if non_ext {
         return Err(JsError::type_err("#<Object>.setPrototypeOf: object non-extensible"));
     }
+    // spec 9.4.7 Immutable Prototype Exotic Object (%Object.prototype%):
+    // [[SetPrototypeOf]] accepts ONLY SameValue(V, current) — everything
+    // else throws through Object.setPrototypeOf / returns false through
+    // Reflect.setPrototypeOf
+    if o.idx == cx.realm().object_proto.idx && o.gen == cx.realm().object_proto.gen {
+        let same = match (po, cx.heap.proto_of(o).flatten()) {
+            (None, None) => true,
+            (Some(a), Some(b)) => a.idx == b.idx && a.gen == b.gen,
+            _ => false,
+        };
+        if !same {
+            return Err(JsError::type_err("#<Object>.setPrototypeOf: immutable prototype"));
+        }
+        return Ok(JSValue::Object(o));
+    }
     if let Some(start) = po {
         let mut cur = Some(start);
         while let Some(c) = cur {

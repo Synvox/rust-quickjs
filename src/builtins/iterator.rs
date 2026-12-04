@@ -137,7 +137,24 @@ pub(crate) fn values_iter_step(cx: &mut Context, it: JSObject, next: &JSValue) -
                 if p == simple_iter_next as usize {
                     Some(true)
                 } else if p == crate::builtins::array::iter_next as usize {
-                    Some(matches!(&cx.fn_data(nf), JSValue::Str(s) if &**s == "values") || cx.fn_data(nf).is_undefined())
+                    // `next` now lives on %ArrayIteratorPrototype% with NO
+                    // fn-data: the KIND is the instance's `$k` slot. values
+                    // fast-path ONLY when it really is a values iterator
+                    // (entries/keys must take the generic path)
+                    let is_values = match cx.fn_data(nf) {
+                        JSValue::Str(s) => s.as_ref() == "values",
+                        JSValue::Undefined => match cx.heap.get(it) {
+                            Some(ObjectData::Ordinary { props, .. }) => {
+                                match props.get(&hkey("$k")) {
+                                    Some(Prop::Data { value: JSValue::Str(s), .. }) => s.as_ref() == "values",
+                                    _ => false,
+                                }
+                            }
+                            _ => false,
+                        },
+                        _ => false,
+                    };
+                    Some(is_values)
                 } else {
                     None
                 }
@@ -509,12 +526,14 @@ pub fn install_helper_proto(cx: &mut Context, realm: &mut Realm) -> JsResult<()>
     let tt = PropKey::symbol(realm.wks.to_string_tag.as_symbol().unwrap());
     let wflags = PropFlags { writable: false, enumerable: false, configurable: true };
     // fresh native/symbol values per proto (JSValue is not re-usable here)
+    let hf = PropFlags { writable: true, enumerable: false, configurable: true };
     let mk = |cx: &mut Context, p: JSObject, nextf: NativeFn, tag: &'static str| {
+        // spec: next/@@iterator hidden (enumerable:false), writable+configurable
         let nx = cx.new_native_fn("next", 0, nextf, JSValue::Undefined);
-        cx.define_value(p, hkey("next"), nx, PropFlags::DEFAULT);
+        cx.define_value(p, hkey("next"), nx, hf);
         let si = PropKey::symbol(cx.realm().wks.iterator.as_symbol().unwrap());
         let sf = cx.new_native_fn("[Symbol.iterator]", 0, iter_self, JSValue::Undefined);
-        cx.define_value(p, si, sf, PropFlags::DEFAULT);
+        cx.define_value(p, si, sf, hf);
         let tt = PropKey::symbol(cx.realm().wks.to_string_tag.as_symbol().unwrap());
         cx.define_value(p, tt, JSValue::from(tag), wflags);
     };
@@ -529,7 +548,7 @@ pub fn install_helper_proto(cx: &mut Context, realm: &mut Realm) -> JsResult<()>
     cx.define_value(realm.wrap_iterator_proto, hkey("return"), wr, PropFlags::HIDDEN);
     let wsi = PropKey::symbol(cx.realm().wks.iterator.as_symbol().unwrap());
     let wsf = cx.new_native_fn("[Symbol.iterator]", 0, iter_self, JSValue::Undefined);
-    cx.define_value(realm.wrap_iterator_proto, wsi, wsf, PropFlags::DEFAULT);
+    cx.define_value(realm.wrap_iterator_proto, wsi, wsf, PropFlags { writable: true, enumerable: false, configurable: true });
     Ok(())
 }
 
