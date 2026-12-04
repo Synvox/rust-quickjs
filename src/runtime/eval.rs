@@ -1030,6 +1030,24 @@ fn eval_object_literal(cx: &mut Context, ec: &mut ExecCtx, props: &[ObjectProp])
                 cx.define(oo, HeapKey::Atom(k), Prop::data(v, PropFlags::DEFAULT));
             }
             ObjectPropKind::Value(e) => {
+                // spec 10.1.1.5: `__proto__: expr` with an IdentifierName or
+                // string-literal key is the PROTO SLOT — SetPrototypeOf, never
+                // an own property (computed ["__proto__"] IS an own prop)
+                if matches!(&p.key, PropKey::Ident(a) if a.as_str() == "__proto__")
+                    || matches!(&p.key, PropKey::Str(s) if &**s == "__proto__")
+                {
+                    let v = eval_expr(cx, ec, e)?;
+                    match v {
+                        JSValue::Object(po) => {
+                            cx.set_prototype_of(oo, Some(po))?;
+                        }
+                        JSValue::Null => {
+                            cx.set_prototype_of(oo, None)?;
+                        }
+                        _ => {} // primitives are silently ignored (spec)
+                    }
+                    continue;
+                }
                 let key = obj_key_value(cx, ec, &p.key)?;
                 let hk = cx.to_property_key(key.clone())?;
                 let v = eval_expr(cx, ec, e)?;
