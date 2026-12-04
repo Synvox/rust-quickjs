@@ -825,11 +825,11 @@ fn parent_main(root: PathBuf, prefixes: Vec<String>, limit: usize, nworkers: usi
         println!("skip-top {:>6} {}", c, k);
     }
     let f = failures.lock().unwrap();
-    for x in f.iter().take(9000) {
+    for x in f.iter().take(2000) {
         println!("FAIL {}", x);
     }
-    if f.len() > 9000 {
-        println!("... {} more failures", f.len() - 9000);
+    if f.len() > 2000 {
+        println!("... {} more failures", f.len() - 2000);
     }
     std::process::exit(if failn.load(Ordering::Relaxed) > 0 { 1 } else { 0 });
 }

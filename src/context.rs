@@ -1039,7 +1039,17 @@ impl Context {
                         }
                     };
                 }
-                return Ok(data.elems.get(*i as usize).cloned().unwrap_or(JSValue::Undefined));
+                let hit = match data.elems.get(*i as usize) {
+                    Some(v) if !data.is_hole(*i as usize) => Some(v.clone()),
+                    _ => None,
+                };
+                if let Some(v) = hit {
+                    return Ok(v);
+                }
+                // a HOLE (or out-of-range index) is an ABSENT index: the
+                // placeholder `undefined` does not answer — OrdinaryGet
+                // consults the prototype chain (ng: JS_TryGetPropertyInt64);
+                // `Array.prototype[3] = 3; [0,,2,,4][3]` is 3
             }
             if let PropKey::Atom(a) = &k {
                 if a.as_str() == "length" {

@@ -557,6 +557,212 @@ fn array_find_index(cx: &mut Context, this: JSValue, args: &[JSValue], _f: JSObj
     }))
 }
 
+// ———————————————— change-array-by-copy (spec 23.1.3.2 + Annex B) ————————————————
+//
+// quickjs-ng materializes copies DENSE (holes read undefined and stay
+// present; `Array.prototype.with` out-of-range throws RangeError). These
+// implementations mirror ng bit-for-bit, which is the parity bar here.
+
+/// Dense window read through `Get` (respects getters/protos; holes read
+/// undefined), matching ng's per-index `JS_GetPropertyValue` walk.
+fn copy_window(cx: &mut Context, o: JSObject) -> JsResult<(Vec<JSValue>, usize)> {
+    let len = len_of(cx, o)?;
+    let mut v = Vec::with_capacity(len.min(1 << 16));
+    for i in 0..len {
+        v.push(cx.get(JSValue::Object(o), idx_val(i))?);
+    }
+    Ok((v, len))
+}
+
+/// ng guards the fast-array alloc at `len > INT32_MAX`.
+#[inline]
+fn check_len_alloc(len: usize) -> JsResult<()> {
+    if len > u32::MAX as usize {
+        Err(JsError::range_err("invalid array length"))
+    } else {
+        Ok(())
+    }
+}
+
+fn array_to_reversed(cx: &mut Context, this: JSValue, _args: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
+    let o = recv(cx, this)?;
+    let len = len_of(cx, o)?;
+    check_len_alloc(len)?;
+    // ng reads DESCENDING (`for i = len-1 down to 0`) — query order is
+    // observable (get-descending-order)
+    let mut out: Vec<JSValue> = Vec::with_capacity(len.min(1 << 16));
+    let mut i = len;
+    while i > 0 {
+        i -= 1;
+        out.push(cx.get(JSValue::Object(o), idx_val(i))?);
+    }
+    Ok(cx.new_array_holes(out, Vec::new()))
+}
+
+fn array_to_sorted(cx: &mut Context, this: JSValue, args: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
+    let cmpv = args.first().cloned().unwrap_or(JSValue::Undefined);
+    if !cmpv.is_undefined() {
+        match cmpv.as_object() {
+            Some(co) if cx.is_callable(co) => {}
+            _ => return Err(type_err(cx, "comparator must be a function")),
+        }
+    }
+    let o = recv(cx, this)?;
+    let (mut v, len) = copy_window(cx, o)?;
+    check_len_alloc(len)?;
+    match cmpv.as_object() {
+        Some(co) if cx.is_callable(co) => {
+            let mut err: Option<JsError> = None;
+            v.sort_by(|a, b| {
+                if err.is_some() {
+                    return std::cmp::Ordering::Equal;
+                }
+                // SortCompare: `undefined` sorts last without comparefn
+                match (a, b) {
+                    (JSValue::Undefined, JSValue::Undefined) => return std::cmp::Ordering::Equal,
+                    (JSValue::Undefined, _) => return std::cmp::Ordering::Greater,
+                    (_, JSValue::Undefined) => return std::cmp::Ordering::Less,
+                    _ => {}
+                }
+                match cx.call(JSValue::Object(co), JSValue::Undefined, &[a.clone(), b.clone()]).and_then(|r| cx.to_number(r)) {
+                    Ok(n) if n < 0.0 && !n.is_nan() => std::cmp::Ordering::Less,
+                    Ok(n) if n > 0.0 => std::cmp::Ordering::Greater,
+                    Ok(_) => std::cmp::Ordering::Equal,
+                    Err(e) => {
+                        err = Some(e);
+                        std::cmp::Ordering::Equal
+                    }
+                }
+            });
+            if let Some(e) = err {
+                return Err(e);
+            }
+        }
+        _ => {
+            // default order: ToString byte compare, `undefined` last
+            let mut keys: Vec<Option<Rc<str>>> = Vec::with_capacity(len);
+            for val in &v {
+                keys.push(if matches!(val, JSValue::Undefined) {
+                    None
+                } else {
+                    Some(cx.to_string(val.clone())?)
+                });
+            }
+            let mut order: Vec<usize> = (0..len).collect();
+            order.sort_by(|&i, &j| match (&keys[i], &keys[j]) {
+                (None, None) => std::cmp::Ordering::Equal,
+                (None, _) => std::cmp::Ordering::Greater,
+                (_, None) => std::cmp::Ordering::Less,
+                (Some(a), Some(b)) => a.as_bytes().cmp(b.as_bytes()),
+            });
+            v = order.into_iter().map(|i| v[i].clone()).collect();
+        }
+    }
+    Ok(cx.new_array_holes(v, Vec::new()))
+}
+
+fn array_with(cx: &mut Context, this: JSValue, args: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
+    let o = recv(cx, this)?;
+    let len = len_of(cx, o)?;
+    check_len_alloc(len)?;
+    // ng: JS_ToInt64Sat (NaN→0), negative → len+idx, bounds → RangeError
+    let n = cx.to_number(args.first().cloned().unwrap_or(JSValue::Undefined))?;
+    let t = crate::number::to_integer(n);
+    let mut idx: i64 = if t >= i64::MAX as f64 {
+        i64::MAX
+    } else if t <= i64::MIN as f64 {
+        i64::MIN
+    } else {
+        t as i64
+    };
+    if idx < 0 {
+        idx = (len as i64).saturating_add(idx);
+    }
+    if idx < 0 || idx >= len as i64 {
+        return Err(JsError::range_err("invalid array index"));
+    }
+    // copy [0,idx) via Get, the replaced slot, then (idx,len) via Get
+    let mut v: Vec<JSValue> = Vec::with_capacity(len.min(1 << 16));
+    for i in 0..idx as usize {
+        v.push(cx.get(JSValue::Object(o), idx_val(i))?);
+    }
+    v.push(args.get(1).cloned().unwrap_or(JSValue::Undefined));
+    for i in (idx as usize + 1)..len {
+        v.push(cx.get(JSValue::Object(o), idx_val(i))?);
+    }
+    Ok(cx.new_array_holes(v, Vec::new()))
+}
+
+fn array_to_spliced(cx: &mut Context, this: JSValue, args: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
+    let o = recv(cx, this)?;
+    let len = len_of(cx, o)?;
+    let start = rel(cx, args.first().cloned(), len, 0)?;
+    // ng argc semantics: no args → start=0, del=0 (full copy); one arg →
+    // delete from start to end; two+ → clamp deleteCount
+    let del: usize = match args.len() {
+        0 => 0,
+        1 => len - start,
+        _ => match cx.to_number(args[1].clone())? {
+            n if n.is_nan() => 0,
+            n => {
+                let t = crate::number::to_integer(n);
+                if t <= 0.0 {
+                    0
+                } else {
+                    (t as usize).min(len - start)
+                }
+            }
+        },
+    };
+    let ins = args.len().saturating_sub(2);
+    let newlen = len + ins - del;
+    if newlen as f64 > 9007199254740991.0 {
+        return Err(type_err(cx, "invalid array length"));
+    }
+    check_len_alloc(newlen)?;
+    // head [0,start) via Get, inserts verbatim, tail [start+del,len) via Get
+    let mut out: Vec<JSValue> = Vec::with_capacity(newlen.min(1 << 16));
+    for i in 0..start {
+        out.push(cx.get(JSValue::Object(o), idx_val(i))?);
+    }
+    out.extend(args.iter().skip(2).cloned());
+    for i in (start + del)..len {
+        out.push(cx.get(JSValue::Object(o), idx_val(i))?);
+    }
+    Ok(cx.new_array_holes(out, Vec::new()))
+}
+
+fn array_find_last(cx: &mut Context, this: JSValue, args: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
+    Ok(match find_last_impl(cx, this, args)? {
+        Some((_, v)) => v,
+        None => JSValue::Undefined,
+    })
+}
+
+fn array_find_last_index(cx: &mut Context, this: JSValue, args: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
+    Ok(JSValue::from(match find_last_impl(cx, this, args)? {
+        Some((i, _)) => i as f64,
+        None => -1.0,
+    }))
+}
+
+fn find_last_impl(cx: &mut Context, this: JSValue, args: &[JSValue]) -> JsResult<Option<(usize, JSValue)>> {
+    let o = recv(cx, this)?;
+    let cb = callback_arg(cx, args)?;
+    let ta = args.get(1).cloned().unwrap_or(JSValue::Undefined);
+    let mut k = len_of(cx, o)?;
+    while k > 0 {
+        k -= 1;
+        // ng visits EVERY index via Get (holes read undefined, callback
+        // still runs)
+        let v = cx.get(JSValue::Object(o), idx_val(k))?;
+        if Context::to_boolean(cx.call(cb.clone(), ta.clone(), &[v.clone(), JSValue::from(k as f64), JSValue::Object(o)])?) {
+            return Ok(Some((k, v)));
+        }
+    }
+    Ok(None)
+}
+
 // ——————————————————————————————————————————————————————————— reduce ———
 
 fn array_reduce(cx: &mut Context, this: JSValue, args: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
@@ -1139,7 +1345,18 @@ pub fn install(cx: &mut Context, realm: &mut Realm) {
     def(cx, proto, "constructor", ctor.clone(), PropFlags::HIDDEN_CONSTRUCTOR_FOR_PROTO);
 
     // Array.prototype.length === 0 (read-only); @@toStringTag "Array".
-    def(cx, proto, "length", JSValue::from(0.0), PropFlags::READ_ONLY);
+    // spec 23.1.3.2 / V8 / ng: Array.prototype.length is
+    // {writable:true, enumerable:false, configurable:false} — a plain
+    // receiver `Object.create(Array.prototype)` with `.length = 3` must
+    // shadow it with an OWN writable slot (OrdinarySet on a writable
+    // chain ancestor creates on the receiver).
+    def(
+        cx,
+        proto,
+        "length",
+        JSValue::from(0.0),
+        PropFlags { writable: true, enumerable: false, configurable: false },
+    );
     let tt = PropKey::symbol(realm.wks.to_string_tag.as_symbol().unwrap());
     cx.define_value(proto, tt, JSValue::from("Array"), PropFlags { writable: false, enumerable: false, configurable: true });
 
@@ -1156,7 +1373,7 @@ pub fn install(cx: &mut Context, realm: &mut Realm) {
     cx.define_accessor(ctor_o, spk, sp, JSValue::Undefined, PropFlags { writable: false, enumerable: false, configurable: true });
 
     // prototype methods (hidden: writable, non-enumerable, configurable)
-    let methods: [(&str, usize, NativeFn); 31] = [
+    let methods: [(&str, usize, NativeFn); 37] = [
         ("at", 1, array_at),
         ("concat", 1, array_concat),
         ("copyWithin", 2, array_copy_within),
@@ -1166,6 +1383,12 @@ pub fn install(cx: &mut Context, realm: &mut Realm) {
         ("filter", 1, array_filter),
         ("find", 1, array_find),
         ("findIndex", 1, array_find_index),
+        ("findLast", 1, array_find_last),
+        ("findLastIndex", 1, array_find_last_index),
+        ("toReversed", 0, array_to_reversed),
+        ("toSorted", 1, array_to_sorted),
+        ("toSpliced", 2, array_to_spliced),
+        ("with", 2, array_with),
         ("flat", 0, array_flat),
         ("flatMap", 1, array_flat_map),
         ("forEach", 1, array_for_each),
@@ -1565,12 +1788,14 @@ mod tests {
             (Some(Prop::Data { value: a, .. }), Some(Prop::Data { value: b, .. })) => assert_eq!(a.as_object().unwrap(), b.as_object().unwrap()),
             _ => panic!("iterator/values"),
         }
-        // prototype length === 0, read-only
+        // prototype length === 0; spec 23.1.3.1: WRITABLE, hidden,
+        // non-configurable (a receiver's `.length = n` shadows it — the
+        // old read-only flag silently swallowed those sets)
         let lk = PropKey::from_atom(cx.intern("length"));
         match cx.heap.own_prop(proto, &lk) {
             Some(Prop::Data { value, flags }) => {
                 assert!(sv(value, &JSValue::from(0.0)));
-                assert!(!flags.writable && !flags.enumerable && !flags.configurable);
+                assert!(flags.writable && !flags.enumerable && !flags.configurable);
             }
             _ => panic!("length"),
         }
