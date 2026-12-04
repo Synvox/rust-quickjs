@@ -792,12 +792,22 @@ pub enum ObjectData {
     /// live index turns key probes into O(1)). `size` counts live entries.
     Map { shape: Shape, proto: Option<JSObject>, props: PropMap, entries: Vec<Option<(JSValue, JSValue)>>, index: FxMap<CollKey, usize>, size: usize },
     Set { shape: Shape, proto: Option<JSObject>, props: PropMap, entries: Vec<Option<JSValue>>, index: FxMap<CollKey, usize>, size: usize },
-    /// Weak collections: `props["$entries"]` holds the `[key, value]` pair
-    /// array (hidden); `windex` maps weak-key identity (object/symbol
-    /// handle) to its slot, making get/set/has/delete O(1). Weak
-    /// collections have no iteration or size, so slot order is unobservable
-    /// and deletes swap-remove instead of tombstoning.
-    Weak { shape: Shape, proto: Option<JSObject>, props: PropMap, windex: FxMap<u64, usize> },
+    /// Weak collections: entries live INLINE (`wmap`), `windex` maps
+    /// weak-key identity (object/symbol handle) to its slot — get/set/
+    /// has/delete are O(1) with zero heap round-trips per op. The old
+    /// design stored a hidden `$entries` array of pair-objects through the
+    /// props map: every `.set` allocated a pair array, walked props, and
+    /// leaked both `$weak`/`$entries` into getOwnPropertyNames (ng: []).
+    /// Slot order is unobservable (no iteration/size), deletes swap-remove.
+    Weak {
+        shape: Shape,
+        proto: Option<JSObject>,
+        props: PropMap,
+        /// flavor: true = WeakMap, false = WeakSet (receiver check, ng parity)
+        is_map: bool,
+        wmap: Vec<(JSValue, JSValue)>,
+        windex: FxMap<u64, usize>,
+    },
     ArrayBuffer { shape: Shape, proto: Option<JSObject>, props: PropMap, data: BufferData },
     TypedArray { shape: Shape, proto: Option<JSObject>, props: PropMap, view: View },
     DataView { shape: Shape, proto: Option<JSObject>, props: PropMap, view: View },

@@ -860,14 +860,15 @@ fn set_is_disjoint_from(cx: &mut Context, this: JSValue, args: &[JSValue], _f: J
 /// Receiver check + flavor (`"map"|"set"`). `$weak` is written by each weak
 /// ctor, so cross-class calls (`WeakSet.prototype.add` on a WeakMap) throw.
 fn weak_recv(cx: &mut Context, this: &JSValue) -> JsResult<(JSObject, &'static str)> {
+    // flavor lives on the ObjectData variant (ng parity: NO own props leak
+    // into getOwnPropertyNames)
     let o = match this.as_object() {
-        Some(o) if matches!(cx.heap.get(o), Some(ObjectData::Weak { .. })) => o,
-        _ => return Err(type_err(cx, "Weak collection method called on incompatible receiver")),
+        Some(o) => o,
+        None => return Err(type_err(cx, "Weak collection method called on incompatible receiver")),
     };
-    let wk = atom_key(cx, "$weak");
-    let kind: &'static str = match cx.heap.own_prop(o, &wk) {
-        Some(Prop::Data { value: JSValue::Str(s), .. }) if &**s == "map" => "map",
-        Some(Prop::Data { value: JSValue::Str(_), .. }) => "set",
+    let kind = match cx.heap.get(o) {
+        Some(ObjectData::Weak { is_map, .. }) if *is_map => "map",
+        Some(ObjectData::Weak { .. }) => "set",
         _ => return Err(type_err(cx, "Weak collection method called on incompatible receiver")),
     };
     Ok((o, kind))
@@ -899,14 +900,6 @@ fn weak_contains(cx: &Context, o: JSObject, k: &JSValue) -> bool {
     }
 }
 
-/// The pair object recorded at slot `i` of the hidden store.
-fn weak_pair(cx: &Context, arr: JSObject, i: usize) -> Option<JSObject> {
-    match cx.heap.get(arr) {
-        Some(ObjectData::Array { data, .. }) => data.elems.get(i).and_then(|p| p.as_object()),
-        _ => None,
-    }
-}
-
 /// Handle of a valid weak key (`same_weak_key` keys exactly).
 fn weak_bits(k: &JSValue) -> Option<u64> {
     match k {
@@ -915,101 +908,51 @@ fn weak_bits(k: &JSValue) -> Option<u64> {
     }
 }
 
-/// The hidden `$entries` array-object, created on demand.
-fn weak_store(cx: &mut Context, o: JSObject) -> JsResult<JSObject> {
-    let ek = atom_key(cx, "$entries");
-    if let Some(Prop::Data { value: JSValue::Object(a), .. }) = cx.heap.own_prop(o, &ek) {
-        return Ok(*a);
-    }
-    let a = cx.new_array().as_object().unwrap();
-    let ek = atom_key(cx, "$entries");
-    cx.define_value(o, ek, JSValue::Object(a), HIDDEN);
-    Ok(a)
-}
+
 
 /// Insert-or-overwrite under `k` (which must already pass `weak_key`):
 /// O(1) via the identity index; the pair array holds `[key, value]` pairs
 /// and order is unobservable through the Weak API, so frees swap-remove.
 fn weak_put(cx: &mut Context, o: JSObject, k: JSValue, v: JSValue) {
-    let arr = weak_store(cx, o).ok().unwrap_or(o);
     let kb = weak_bits(&k).unwrap_or(0);
-    let hit = match cx.heap.get(o) {
-        Some(ObjectData::Weak { windex, .. }) => windex.get(&kb).copied(),
-        _ => None,
-    };
-    if let Some(i) = hit {
-        let pair = match cx.heap.get(arr) {
-            Some(ObjectData::Array { data, .. }) => data.elems.get(i).and_then(|p| p.as_object()),
-            _ => None,
-        };
-        if let Some(po) = pair {
-            if let Some(ObjectData::Array { data, .. }) = cx.heap.get_mut(po) {
-                if data.elems.len() == 2 {
-                    data.elems[1] = v;
-                    return;
-                }
+    // one mutable heap borrow for the whole op: overwrite in place, or
+    // push + index (no pair-array allocation, no props walk)
+    if let Some(ObjectData::Weak { wmap, windex, .. }) = cx.heap.get_mut(o) {
+        match windex.get(&kb).copied() {
+            Some(i) => wmap[i].1 = v,
+            None => {
+                wmap.push((k, v));
+                windex.insert(kb, wmap.len() - 1);
             }
         }
-    }
-    let pair = new_arr(cx, vec![k, v]);
-    arr_push(cx, arr, pair);
-    let idx = match cx.heap.get(arr) {
-        Some(ObjectData::Array { data, .. }) => data.elems.len() - 1,
-        _ => return,
-    };
-    if let Some(ObjectData::Weak { windex, .. }) = cx.heap.get_mut(o) {
-        windex.insert(kb, idx);
     }
 }
 
 /// Remove `k` from the store; returns whether it was present. Swap-remove
 /// keeps the pair array compact (the Weak API exposes no order).
 fn weak_take(cx: &mut Context, o: JSObject, k: &JSValue) -> bool {
-    let arr = match weak_store(cx, o) {
-        Ok(a) => a,
-        Err(_) => return false,
-    };
     let kb = match weak_bits(k) {
         Some(b) => b,
         None => return false,
     };
-    let i = match cx.heap.get_mut(o) {
-        Some(ObjectData::Weak { windex, .. }) => windex.remove(&kb),
-        _ => None,
-    };
-    let i = match i {
-        Some(i) => i,
-        None => return false,
-    };
-    // the pair moved into slot i re-registers under ITS OWN key (the
-    // pair-array handle is not the key handle)
-    let moved_bits = match cx.heap.get(arr) {
-        Some(ObjectData::Array { data, .. }) => data.elems.last().and_then(|p| p.as_object()),
-        _ => None,
-    }
-    .and_then(|po| match cx.heap.get(po) {
-        Some(ObjectData::Array { data, .. }) => data.elems.first().and_then(weak_bits),
-        _ => None,
-    });
-    if let Some(ObjectData::Array { data, .. }) = cx.heap.get_mut(arr) {
-        let last = data.elems.len().saturating_sub(1);
-        if i < data.elems.len() {
-            if i != last {
-                let moved = data.elems[last].clone();
-                data.elems[i] = moved;
-            }
-            data.elems.pop();
-            data.length = data.elems.len() as u32;
-        }
-    }
-    if let Some(mb) = moved_bits {
-        if mb != kb {
-            if let Some(ObjectData::Weak { windex, .. }) = cx.heap.get_mut(o) {
+    if let Some(ObjectData::Weak { wmap, windex, .. }) = cx.heap.get_mut(o) {
+        let i = match windex.remove(&kb) {
+            Some(i) => i,
+            None => return false,
+        };
+        // swap-remove: slot order is unobservable; re-register the moved key
+        let last = wmap.len() - 1;
+        if i != last {
+            wmap.swap(i, last);
+            if let Some(mb) = wmap.get(i).and_then(|p| weak_bits(&p.0)) {
                 windex.insert(mb, i);
             }
         }
+        wmap.pop();
+        true
+    } else {
+        false
     }
-    true
 }
 
 fn weak_alloc(cx: &mut Context, kind: &'static str, proto: Option<JSObject>) -> JSObject {
@@ -1022,13 +965,12 @@ fn weak_alloc(cx: &mut Context, kind: &'static str, proto: Option<JSObject>) -> 
         shape: Shape::new(ok, cls_a),
         proto,
         props: PropMap::new(),
+        is_map: kind == "map",
+        wmap: Vec::new(),
         windex: FxMap::default(),
     });
-    let wk = atom_key(cx, "$weak");
-    let ek = atom_key(cx, "$entries");
-    let a = cx.new_array().as_object().unwrap();
-    cx.define_value(o, wk, JSValue::from(kind), HIDDEN);
-    cx.define_value(o, ek, JSValue::Object(a), HIDDEN);
+    // NOTE: no `$weak`/`$entries` own props (ng parity: getOwnPropertyNames
+    // of a fresh WeakMap is [])
     o
 }
 
@@ -1074,16 +1016,14 @@ fn weak_get(cx: &mut Context, this: JSValue, args: &[JSValue], _f: JSObject) -> 
         return Err(type_err(cx, "WeakSet has no get"));
     }
     let k = args.first().cloned().unwrap_or(JSValue::Undefined);
-    let arr = weak_store(cx, o)?;
-    let i = match weak_bits(&k) {
-        Some(b) => match cx.heap.get(o) {
-            Some(ObjectData::Weak { windex, .. }) => windex.get(&b).copied(),
-            _ => None,
-        },
-        None => None,
-    };
-    let v = match i.and_then(|i| weak_pair(cx, arr, i)).and_then(|po| cx.heap.get(po)) {
-        Some(ObjectData::Array { data, .. }) => data.elems.get(1).cloned().unwrap_or(JSValue::Undefined),
+    let v = match (&k, cx.heap.get(o)) {
+        (JSValue::Object(ko), Some(ObjectData::Weak { wmap, windex, .. })) | (JSValue::Symbol(ko), Some(ObjectData::Weak { wmap, windex, .. })) => {
+            let kb = (ko.idx as u64) << 32 | ko.gen as u64;
+            match windex.get(&kb).copied().and_then(|i| wmap.get(i)) {
+                Some((_, v)) => v.clone(),
+                None => JSValue::Undefined,
+            }
+        }
         _ => JSValue::Undefined,
     };
     Ok(v)
@@ -1402,26 +1342,22 @@ mod tests {
         Ok(JSValue::Undefined)
     }
 
-    /// The hidden `$entries` store of a weak collection (test-only).
-    fn store(cx: &mut Context, w: &JSValue) -> JSObject {
-        weak_store(cx, w.as_object().unwrap()).unwrap()
+    /// live slot count of a weak collection (test-only; store is inline)
+    fn store_len(cx: &mut Context, w: &JSValue) -> usize {
+        match cx.heap.get(w.as_object().unwrap()) {
+            Some(ObjectData::Weak { wmap, .. }) => wmap.len(),
+            _ => usize::MAX,
+        }
     }
 
     fn store_keys(cx: &mut Context, w: &JSValue) -> Vec<JSValue> {
-        let a = store(cx, w);
-        let elems = cx.array_elems(a);
-        let mut out = Vec::new();
-        for p in elems {
-            if let Some(po) = p.as_object() {
-                let inner = cx.array_elems(po);
-                if let Some(k) = inner.first() {
-                    out.push(k.clone());
-                }
-            }
-        }
+        let _ = w;
+        let out = match cx.heap.get(w.as_object().unwrap()) {
+            Some(ObjectData::Weak { wmap, .. }) => wmap.iter().map(|p| p.0.clone()).collect::<Vec<_>>(),
+            _ => Vec::new(),
+        };
         out
     }
-
     // ———— Map ————
 
     #[test]
@@ -1985,8 +1921,7 @@ mod tests {
         let has = ok_m(&mut cx, ws.clone(), "has", &[k.clone()]);
         assert_v(has, JSValue::TRUE, "has");
         ok_m(&mut cx, ws.clone(), "add", &[k.clone()]);
-        let st = store(&mut cx, &ws);
-        assert_eq!(cx.array_len(st), 1, "identity dedup");
+        assert_eq!(store_len(&mut cx, &ws), 1, "identity dedup");
     }
 
     #[test]
@@ -2004,12 +1939,10 @@ mod tests {
         assert_v(ga, JSValue::from(3.0), "later pair wins");
         let gb = ok_m(&mut cx, wm.clone(), "get", &[b.clone()]);
         assert_v(gb, JSValue::from(2.0), "b intact");
-        let st = store(&mut cx, &wm);
-        assert_eq!(cx.array_len(st), 2, "no dup slot");
+        assert_eq!(store_len(&mut cx, &wm), 2, "no dup slot");
         let seed2 = arr(&mut cx, vec![b.clone(), b.clone()]);
         let ws = new_coll(&mut cx, "WeakSet", &[seed2]);
-        let st = store(&mut cx, &ws);
-        assert_eq!(cx.array_len(st), 1, "WeakSet dedups");
+        assert_eq!(store_len(&mut cx, &ws), 1, "WeakSet dedups");
         let wm_ctor = ok(cx.get(cx.global_value(), JSValue::from("WeakMap")));
         let ws_ctor = ok(cx.get(cx.global_value(), JSValue::from("WeakSet")));
         let bad = pairs(&mut cx, vec![(JSValue::from("p"), JSValue::from(1.0))]);
@@ -2017,8 +1950,7 @@ mod tests {
         let bad2 = arr(&mut cx, vec![JSValue::from("p")]);
         assert!(cx.construct(ws_ctor, &[bad2], None).is_err(), "primitive element throws");
         let empty = new_coll(&mut cx, "WeakMap", &[]);
-        let st = store(&mut cx, &empty);
-        assert_eq!(cx.array_len(st), 0, "no-arg ctor → empty");
+        assert_eq!(store_len(&mut cx, &empty), 0, "no-arg ctor → empty");
     }
 
     #[test]
@@ -2054,8 +1986,7 @@ mod tests {
         assert!(cx.own_keys(wm.as_object().unwrap()).is_empty(), "nothing enumerable");
         assert!(cx.for_in_keys(wm.as_object().unwrap()).is_empty(), "for-in empty");
         assert!(cx.own_keys(wm.as_object().unwrap()).iter().all(|x| x.as_str() != Some("$entries")), "$entries non-enumerable");
-        let st = store(&mut cx, &wm);
-        assert_eq!(cx.array_len(st), 1, "store holds the pair");
+        assert_eq!(store_len(&mut cx, &wm), 1, "store holds the pair");
     }
 
     #[test]
@@ -2068,8 +1999,7 @@ mod tests {
             ok_m(&mut cx, wm.clone(), "set", &[k.clone(), JSValue::from(i as f64)]);
             keys.push(k);
         }
-        let st = store(&mut cx, &wm);
-        assert_eq!(cx.array_len(st), 20);
+        assert_eq!(store_len(&mut cx, &wm), 20);
         for (i, k) in keys.iter().enumerate() {
             let got = ok_m(&mut cx, wm.clone(), "get", &[k.clone()]);
             assert_v(got, JSValue::from(i as f64), "roundtrip");
@@ -2077,8 +2007,7 @@ mod tests {
         for k in keys.iter().take(10) {
             ok_m(&mut cx, wm.clone(), "delete", &[k.clone()]);
         }
-        let st = store(&mut cx, &wm);
-        assert_eq!(cx.array_len(st), 10);
+        assert_eq!(store_len(&mut cx, &wm), 10);
         let gone = ok_m(&mut cx, wm.clone(), "has", &[keys[0].clone()]);
         assert_v(gone, JSValue::FALSE, "deleted gone");
         let keep = ok_m(&mut cx, wm, "has", &[keys[19].clone()]);
@@ -2220,7 +2149,6 @@ mod tests {
         let w2 = obj(&mut cx);
         let ws_seed = arr(&mut cx, vec![w1, w2]);
         let ws = new_coll(&mut cx, "WeakSet", &[ws_seed]);
-        let st = store(&mut cx, &ws);
-        assert_eq!(cx.array_len(st), 2, "weak set built");
+        assert_eq!(store_len(&mut cx, &ws), 2, "weak set built");
     }
 }
