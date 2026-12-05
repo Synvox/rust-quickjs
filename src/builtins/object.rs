@@ -499,7 +499,27 @@ pub(crate) fn define_own_prop_bool(cx: &mut Context, o: JSObject, key: &PropKey,
                     }
                 }
             }
-        } else if let Some(Prop::Accessor { flags, .. }) = &existing {
+        } else if let Some(Prop::Accessor { get, set, flags }) = &existing {
+            // descriptor with ONLY flags (no value/writable/get/set): spec
+            // step 4.c preserves the slot KIND — the accessor survives with
+            // updated attributes (enumerable may flip; configurable may not
+            // be raised from false).
+            if !has_value && !has_writable {
+                // non-configurable accessor (spec step 5.b.iii): configurable
+                // may not be raised, enumerable may not change
+                if !flags.configurable {
+                    if new_flags.configurable {
+                        return Ok(false);
+                    }
+                    if has_enum && new_flags.enumerable != flags.enumerable {
+                        return Ok(false);
+                    }
+                }
+                let g = get.clone();
+                let st = set.clone();
+                cx.define(o, key.clone(), Prop::accessor(g, st, new_flags));
+                return Ok(true);
+            }
             if !flags.configurable {
                 return Ok(false);
             }

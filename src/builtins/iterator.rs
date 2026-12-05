@@ -44,8 +44,10 @@ pub fn iterator_proto(cx: &Context) -> JSObject {
 /// alloc, no define round-trips (profiled hot: allocated every iteration).
 pub fn iterator_result(cx: &mut Context, done: bool, value: JSValue) -> JSValue {
     let mut props = PropMap::new();
-    props.set(PropKey::from_atom(Atom::from("done")), Prop::data(JSValue::Bool(done), PropFlags::DEFAULT));
+    // spec CreateIterResultObject inserts `value` FIRST — Reflect.ownKeys
+    // order is observable (basic-{shortest,longest,strict} compareArray it)
     props.set(PropKey::from_atom(Atom::from("value")), Prop::data(value, PropFlags::DEFAULT));
+    props.set(PropKey::from_atom(Atom::from("done")), Prop::data(JSValue::Bool(done), PropFlags::DEFAULT));
     let o = cx.heap.alloc(ObjectData::Ordinary {
         shape: Shape::new(ObjKind::Ordinary, Atom::from("Object")),
         proto: Some(cx.realm().object_proto),
@@ -590,6 +592,39 @@ fn helper_return(cx: &mut Context, this: JSValue, _args: &[JSValue], _f: JSObjec
     if Context::to_boolean(read_hidden(cx, th, "$done")) {
         return Ok(iterator_result(cx, true, JSValue::Undefined));
     }
+    let kz = match read_hidden(cx, th, "$kind") {
+        JSValue::Str(s) => s.as_ref().to_string(),
+        _ => String::new(),
+    };
+    if kz == "zip" || kz == "zipKeyed" {
+        // GeneratorResumeAbrupt on the zip closure. NEVER STARTED: the
+        // abrupt entry completes the generator BEFORE closing — nested
+        // next/return see done, no TypeError. STARTED (suspended-yield):
+        // state is "executing" while closing — nested next/return throw a
+        // TypeError (GeneratorValidate).
+        let started = match read_hidden(cx, th, "$started") {
+            JSValue::Bool(b) => b,
+            _ => false,
+        };
+        if !started {
+            hprop(cx, th, "$done", JSValue::Bool(true));
+        } else {
+            hprop(cx, th, "$exec", JSValue::Bool(true));
+        }
+        let open = zip_open_recs(cx, th);
+        let cnt = match read_hidden(cx, th, "$recs").as_object().and_then(|o| cx.heap.get(o)) {
+            Some(ObjectData::Array { data, .. }) => data.length as usize / 2,
+            _ => 0,
+        };
+        for i in 0..cnt {
+            zip_set_flag(cx, th, "$open", i, false);
+        }
+        let r = close_all(cx, &open, None);
+        hprop(cx, th, "$exec", JSValue::Bool(false));
+        hprop(cx, th, "$done", JSValue::Bool(true));
+        r?;
+        return Ok(iterator_result(cx, true, JSValue::Undefined));
+    }
     let inner = read_hidden(cx, th, "$inner");
     hprop(cx, th, "$done", JSValue::Bool(true));
     hprop(cx, th, "$inner", JSValue::Undefined);
@@ -663,6 +698,10 @@ fn helper_next_impl(cx: &mut Context, this: JSValue, _args: &[JSValue], _f: JSOb
         JSValue::Str(s) => s.as_ref().to_string(),
         _ => "map".into(),
     };
+    // zip/zipKeyed carry their own record arrays, no $inner at all
+    if kind0 == "zip" || kind0 == "zipKeyed" {
+        return zip_step(cx, th, kind0 == "zipKeyed");
+    }
     // concat owns its inner binding: an unopened helper is NOT done
     let inner = read_hidden(cx, th, "$inner");
     if inner.is_undefined() && kind0 != "concat" {
@@ -1626,6 +1665,476 @@ fn it_concat(cx: &mut Context, _this: JSValue, args: &[JSValue], _f: JSObject) -
     Ok(JSValue::Object(w))
 }
 
+// ——————————————————————————————————————————————— zip / zipKeyed ——————————————————
+
+/// `GetIteratorFlattenable(v, ~reject-primitives~)` returning the full
+/// iterator record (iterator + its `next` method, fetched exactly once).
+fn gef_record(cx: &mut Context, v: JSValue) -> JsResult<(JSValue, JSValue)> {
+    match v {
+        JSValue::Object(_) => {
+            let m = cx.get(v.clone(), cx.realm().wks.iterator.clone())?;
+            if cx.typeof_value(m.clone()) == "function" {
+                let it = cx.call(m, v.clone(), &[])?;
+                let io = cx.to_object(it)?;
+                let iv = JSValue::Object(io);
+                let nx = cx.get(iv.clone(), JSValue::from("next"))?;
+                Ok((iv, nx))
+            } else {
+                let nx = cx.get(v.clone(), JSValue::from("next"))?;
+                Ok((v, nx))
+            }
+        }
+        _ => Err(JsError::type_err("value is not an object")),
+    }
+}
+
+/// `IteratorCloseAll(records, completion)`: REVERSE order; the first close
+/// error turns the completion into a throw completion — every LATER iterator
+/// still gets `return()` called, but any further error is swallowed (spec
+/// IteratorClose steps 3-5: GetMethod + Call happen even when the completion
+/// is already abrupt). With a normal completion the first close error
+/// PROPAGATES.
+fn close_all(cx: &mut Context, recs: &[(JSValue, JSValue)], pending: Option<JsError>) -> JsResult<()> {
+    let mut err = pending;
+    for (it, _) in recs.iter().rev() {
+        match cx.get(it.clone(), JSValue::from("return")) {
+            Ok(ret) => {
+                if ret.is_nullish() {
+                    continue;
+                }
+                let called = cx.call(ret, it.clone(), &[]);
+                if err.is_none() {
+                    match called {
+                        Err(e) => err = Some(e),
+                        Ok(v) if !v.is_object() => {
+                            err = Some(JsError::type_err("Iterator return() returned non-object"))
+                        }
+                        Ok(_) => {}
+                    }
+                }
+            }
+            Err(e) => {
+                // GetMethod abrupt (throwing `return` getter): consumed as
+                // the completion only when none is pending yet
+                if err.is_none() {
+                    err = Some(e);
+                }
+            }
+        }
+    }
+    match err {
+        Some(e) => Err(e),
+        None => Ok(()),
+    }
+}
+
+/// Common option prologue of `Iterator.zip`/`zipKeyed` (spec steps 1-8):
+/// iterables object check, GetOptionsObject, mode validation, and (longest
+/// only) the padding option retrieval + object check.
+fn zip_options(cx: &mut Context, args: &[JSValue]) -> JsResult<(JSValue, String, JSValue)> {
+    let iterables = args.first().cloned().unwrap_or(JSValue::Undefined);
+    if !iterables.is_object() {
+        return Err(JsError::type_err("iterables is not an object"));
+    }
+    let options = args.get(1).cloned().unwrap_or(JSValue::Undefined);
+    let opts = match options {
+        JSValue::Undefined => cx.new_plain().as_object().unwrap(),
+        JSValue::Object(o) => o,
+        _ => return Err(JsError::type_err("options is not an object")),
+    };
+    let mode = cx.get(JSValue::Object(opts), JSValue::from("mode"))?;
+    let mode = match &mode {
+        JSValue::Undefined => "shortest".to_string(),
+        JSValue::Str(s)
+            if s.as_ref() == "shortest" || s.as_ref() == "longest" || s.as_ref() == "strict" =>
+        {
+            s.as_ref().to_string()
+        }
+        _ => return Err(JsError::type_err("invalid zip mode")),
+    };
+    let mut padding_opt = JSValue::Undefined;
+    if mode == "longest" {
+        padding_opt = cx.get(JSValue::Object(opts), JSValue::from("padding"))?;
+        if !padding_opt.is_undefined() && !padding_opt.is_object() {
+            return Err(JsError::type_err("padding is not an object"));
+        }
+    }
+    Ok((iterables, mode, padding_opt))
+}
+
+/// Allocate the zip helper (proto %IteratorHelperPrototype%; spec creates it
+/// via CreateIteratorFromClosure, so next/return are fresh per instance):
+/// interleaved records ($recs [it,next,…]), padding $pad, $mode, optional
+/// $keys, and the open/spent masks.
+fn zip_alloc(cx: &mut Context, mode: &str, recs: &[(JSValue, JSValue)], pad: Vec<JSValue>, keys: Option<Vec<JSValue>>, keyed: bool) -> JSValue {
+    let _ = keyed;
+    let p = cx.realm().iterator_helper_proto;
+    let w = cx.heap.alloc(ObjectData::Ordinary {
+        shape: Shape::new(ObjKind::Ordinary, Atom::from("Iterator Helper")),
+        proto: Some(p),
+        props: PropMap::new(),
+    });
+    let mut flat: Vec<JSValue> = Vec::with_capacity(recs.len() * 2);
+    for (a, b) in recs {
+        flat.push(a.clone());
+        flat.push(b.clone());
+    }
+    let flatv = cx.new_array_of(flat);
+    let padv = cx.new_array_of(pad);
+    let openv = cx.new_array_of(vec![JSValue::Bool(true); recs.len()]);
+    let spentv = cx.new_array_of(vec![JSValue::Bool(false); recs.len()]);
+    hprop(cx, w, "$recs", flatv);
+    hprop(cx, w, "$pad", padv);
+    hprop(cx, w, "$open", openv);
+    hprop(cx, w, "$spent", spentv);
+    hprop(cx, w, "$mode", JSValue::from(mode));
+    hprop(cx, w, "$kind", JSValue::from(if keyed { "zipKeyed" } else { "zip" }));
+    hprop(cx, w, "$inner", JSValue::Undefined);
+    if let Some(kv) = keys {
+        let kvv = cx.new_array_of(kv);
+        hprop(cx, w, "$keys", kvv);
+    }
+    hprop(cx, w, "$done", JSValue::Bool(false));
+    hprop(cx, w, "$exec", JSValue::Bool(false));
+    hprop(cx, w, "$started", JSValue::Bool(false));
+    JSValue::Object(w)
+}
+
+/// `Iterator.zip(iterables [, options])` (Joint Iteration): ALL source
+/// iterators plus the padding iterator open EAGERLY; the returned helper
+/// steps them in lockstep per mode.
+fn it_zip(cx: &mut Context, _this: JSValue, args: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
+    let (iterables, mode, padding_opt) = zip_options(cx, args)?;
+    // GetIterator(iterables, ~sync~): @@iterator required
+    let m = cx.get(iterables.clone(), cx.realm().wks.iterator.clone())?;
+    if cx.typeof_value(m.clone()) != "function" {
+        return Err(JsError::type_err("iterables is not iterable"));
+    }
+    let ino = cx.call(m, iterables.clone(), &[])?;
+    let ino = cx.to_object(ino)?;
+    let inov = JSValue::Object(ino);
+    let inext = cx.get(inov.clone(), JSValue::from("next"))?;
+    let mut recs: Vec<(JSValue, JSValue)> = Vec::new();
+    loop {
+        match step_rx(cx, inov.clone(), &inext, true) {
+            Err(e) => {
+                // spec step 13.b: abrupt from the INPUT iterator's step
+                // closes only the collected SOURCE records — inputIter is
+                // not in `iters` yet (it is closed only by the flattenable
+                // failure arm, «inputIter» ++ iters)
+                return close_all_fail(cx, &recs, e);
+            }
+            Ok((true, _)) => break, // input done: never closed
+            Ok((false, v)) => match gef_record(cx, v) {
+                Ok(rec) => recs.push(rec),
+                Err(e) => {
+                    // list-concatenation of «inputIter» and iters, then
+                    // REVERSE close: sources (reverse) first, inputIter last
+                    let mut all: Vec<(JSValue, JSValue)> = Vec::with_capacity(recs.len() + 1);
+                    all.push((inov.clone(), inext.clone()));
+                    all.extend(recs);
+                    return close_all_fail(cx, &all, e);
+                }
+            },
+        }
+    }
+    // padding (longest only), eagerly consumed to a fixed iterCount list
+    let n = recs.len();
+    let mut pad: Vec<JSValue> = vec![JSValue::Undefined; n];
+    if mode == "longest" && !padding_opt.is_undefined() {
+        let pm = cx.get(padding_opt.clone(), cx.realm().wks.iterator.clone())?;
+        if cx.typeof_value(pm.clone()) != "function" {
+            return close_all_fail(cx, &recs, JsError::type_err("padding is not iterable"));
+        }
+        let pit = match cx.call(pm, padding_opt.clone(), &[]) {
+            Ok(it) => match cx.to_object(it) {
+                Ok(o) => JSValue::Object(o),
+                Err(e) => return close_all_fail(cx, &recs, e),
+            },
+            Err(e) => return close_all_fail(cx, &recs, e),
+        };
+        let pnext = match cx.get(pit.clone(), JSValue::from("next")) {
+            Ok(x) => x,
+            Err(e) => return close_all_fail(cx, &recs, e),
+        };
+        let mut using = true;
+        let mut idx = 0usize;
+        while idx < n {
+            if using {
+                match step_rx(cx, pit.clone(), &pnext, true) {
+                    Ok((true, _)) => using = false,
+                    Ok((false, v)) => pad[idx] = v,
+                    Err(e) => return close_all_fail(cx, &recs, e),
+                }
+            }
+            idx += 1;
+        }
+        // exhausted early: remaining slots stay undefined; close padding
+        // with a NORMAL completion — its error propagates AFTER the still
+        // open iters are closed (completion turns throw, later close
+        // errors swallowed)
+        if using {
+            if let Err(e) = close_it_r(cx, pit.clone()) {
+                return close_all_fail(cx, &recs, e);
+            }
+        }
+    }
+    Ok(zip_alloc(cx, &mode, &recs, pad, None, false))
+}
+
+/// closeAll with a THROW completion (close errors swallowed), then surface
+/// the original error (`close_all` guarantees it re-emerges).
+fn close_all_fail(cx: &mut Context, recs: &[(JSValue, JSValue)], e: JsError) -> JsResult<JSValue> {
+    match close_all(cx, recs, Some(e)) {
+        Err(x) => Err(x),
+        Ok(()) => Err(JsError::type_err("unreachable")),
+    }
+}
+
+/// `Iterator.zipKeyed(iterables [, options])`: sources are the OWN
+/// ENUMERABLE non-undefined properties of `iterables`, examined LIVE per
+/// key ([[OwnPropertyKeys]] order); results are null-prototype objects.
+fn it_zip_keyed(cx: &mut Context, _this: JSValue, args: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
+    let (iterables, mode, padding_opt) = zip_options(cx, args)?;
+    let io = iterables.as_object().unwrap();
+    // raw [[OwnPropertyKeys]] (NO pre-filter — enumerability is observed
+    // LIVE, per key, by the desc check below)
+    let all = if crate::builtins::proxy::is_proxy(cx, io) {
+        cx.own_keys_trap(io, false)?
+    } else {
+        cx.own_property_names(io)
+    };
+    let mut keys: Vec<JSValue> = Vec::new();
+    let mut recs: Vec<(JSValue, JSValue)> = Vec::new();
+    // snapshot key order; enumerability is re-observed LIVE per key (b's
+    // getter may flip c off / d's may flip e on mid-loop)
+    for k in all {
+        let desc = match cx.get_own_descriptor(io, k.clone()) {
+            Ok(d) => d,
+            Err(e) => {
+                let mut r: Vec<(JSValue, JSValue)> = Vec::new();
+                r.extend(recs);
+                return close_all_fail(cx, &r, e);
+            }
+        };
+        if desc.is_undefined() {
+            continue;
+        }
+        let en = Context::to_boolean(cx.get(desc.clone(), JSValue::from("enumerable"))?);
+        if !en {
+            continue;
+        }
+        let v = match cx.get(iterables.clone(), k.clone()) {
+            Ok(v) => v,
+            Err(e) => {
+                let mut r: Vec<(JSValue, JSValue)> = Vec::new();
+                r.extend(recs);
+                return close_all_fail(cx, &r, e);
+            }
+        };
+        if v.is_undefined() {
+            continue;
+        }
+        match gef_record(cx, v) {
+            Ok(rec) => {
+                keys.push(k);
+                recs.push(rec);
+            }
+            Err(e) => {
+                return close_all_fail(cx, &recs, e);
+            }
+        }
+    }
+    let n = recs.len();
+    let mut pad: Vec<JSValue> = vec![JSValue::Undefined; n];
+    if mode == "longest" && !padding_opt.is_undefined() {
+        for (i, k) in keys.iter().enumerate() {
+            match cx.get(padding_opt.clone(), k.clone()) {
+                Ok(v) => pad[i] = v,
+                Err(e) => {
+                    return close_all_fail(cx, &recs, e);
+                }
+            }
+        }
+    }
+    Ok(zip_alloc(cx, &mode, &recs, pad, Some(keys), true))
+}
+
+/// Extract record `i` (iterator, next) from the interleaved `$recs`.
+fn zip_rec(cx: &mut Context, th: JSObject, i: usize) -> Option<(JSValue, JSValue)> {
+    let flat = read_hidden(cx, th, "$recs");
+    let fo = flat.as_object()?;
+    let elems = match cx.heap.get(fo) {
+        Some(ObjectData::Array { data, .. }) => data.elems.clone(),
+        _ => return None,
+    };
+    match (elems.get(i * 2), elems.get(i * 2 + 1)) {
+        (Some(a), Some(b)) => Some((a.clone(), b.clone())),
+        _ => None,
+    }
+}
+
+fn zip_flag(cx: &mut Context, th: JSObject, slot: &str, i: usize) -> bool {
+    let v = read_hidden(cx, th, slot);
+    match v.as_object().and_then(|o| cx.heap.get(o)) {
+        Some(ObjectData::Array { data, .. }) => data.elems.get(i).map_or(false, |x| Context::to_boolean(x.clone())),
+        _ => false,
+    }
+}
+
+fn zip_set_flag(cx: &mut Context, th: JSObject, slot: &str, i: usize, val: bool) {
+    let v = read_hidden(cx, th, slot);
+    if let Some(o) = v.as_object() {
+        if let Some(ObjectData::Array { data, .. }) = cx.heap.get_mut(o) {
+            if let Some(e) = data.elems.get_mut(i) {
+                *e = JSValue::Bool(val);
+            }
+        }
+    }
+}
+
+/// openIters (ascending index): the records whose `return` still runs on
+/// completion.
+fn zip_open_recs(cx: &mut Context, th: JSObject) -> Vec<(JSValue, JSValue)> {
+    let mut out = Vec::new();
+    let cnt = match read_hidden(cx, th, "$recs").as_object().and_then(|o| cx.heap.get(o)) {
+        Some(ObjectData::Array { data, .. }) => data.length as usize / 2,
+        _ => 0,
+    };
+    for i in 0..cnt {
+        if zip_flag(cx, th, "$open", i) {
+            if let Some(r) = zip_rec(cx, th, i) {
+                out.push(r);
+            }
+        }
+    }
+    out
+}
+
+fn zip_pad_slot(cx: &mut Context, th: JSObject, i: usize) -> JSValue {
+    let pad = read_hidden(cx, th, "$pad");
+    pad.as_object()
+        .and_then(|o| cx.heap.get(o))
+        .and_then(|od| match od {
+            ObjectData::Array { data, .. } => data.elems.get(i).cloned(),
+            _ => None,
+        })
+        .unwrap_or(JSValue::Undefined)
+}
+
+/// The `IteratorZip` closure body (spec): one full lockstep round per step.
+fn zip_step(cx: &mut Context, th: JSObject, keyed: bool) -> JsResult<JSValue> {
+    hprop(cx, th, "$started", JSValue::Bool(true));
+    let mode = match read_hidden(cx, th, "$mode") {
+        JSValue::Str(s) => s.as_ref().to_string(),
+        _ => "shortest".into(),
+    };
+    let cnt = match read_hidden(cx, th, "$recs").as_object().and_then(|o| cx.heap.get(o)) {
+        Some(ObjectData::Array { data, .. }) => data.length as usize / 2,
+        _ => 0,
+    };
+    if cnt == 0 {
+        return Ok(iterator_result(cx, true, JSValue::Undefined));
+    }
+    let mut results: Vec<JSValue> = Vec::with_capacity(cnt);
+    for i in 0..cnt {
+        if zip_flag(cx, th, "$spent", i) {
+            results.push(zip_pad_slot(cx, th, i));
+            continue;
+        }
+        let (it, nx) = match zip_rec(cx, th, i) {
+            Some(r) => r,
+            None => continue,
+        };
+        match step_rx(cx, it.clone(), &nx, true) {
+            Err(e) => {
+                // abrupt step: remove from openIters, closeAll (throw —
+                // close errors swallowed, original wins)
+                zip_set_flag(cx, th, "$open", i, false);
+                let open = zip_open_recs(cx, th);
+                return close_all_fail(cx, &open, e);
+            }
+            Ok((true, _)) => {
+                zip_set_flag(cx, th, "$open", i, false);
+                match mode.as_str() {
+                    "shortest" => {
+                        // closeAll(openIters, ReturnCompletion): normal —
+                        // close errors propagate
+                        let open = zip_open_recs(cx, th);
+                        close_all(cx, &open, None)?;
+                        return Ok(iterator_result(cx, true, JSValue::Undefined));
+                    }
+                    "strict" => {
+                        if i != 0 {
+                            let open = zip_open_recs(cx, th);
+                            let te = JsError::type_err("strict mode: iterator lengths differ");
+                            return close_all_fail(cx, &open, te);
+                        }
+                        // i == 0: verify every remaining source is done too
+                        for k in 1..cnt {
+                            let (kit, knx) = match zip_rec(cx, th, k) {
+                                Some(r) => r,
+                                None => continue,
+                            };
+                            match step_rx(cx, kit.clone(), &knx, false) {
+                                Err(e) => {
+                                    zip_set_flag(cx, th, "$open", k, false);
+                                    let open = zip_open_recs(cx, th);
+                                    return close_all_fail(cx, &open, e);
+                                }
+                                Ok((true, _)) => zip_set_flag(cx, th, "$open", k, false),
+                                Ok((false, _)) => {
+                                    let open = zip_open_recs(cx, th);
+                                    let te = JsError::type_err("strict mode: iterator lengths differ");
+                                    return close_all_fail(cx, &open, te);
+                                }
+                            }
+                        }
+                        return Ok(iterator_result(cx, true, JSValue::Undefined));
+                    }
+                    _ => {
+                        // longest: still-open sources pad-substitute; all
+                        // done → complete
+                        if zip_open_recs(cx, th).is_empty() {
+                            return Ok(iterator_result(cx, true, JSValue::Undefined));
+                        }
+                        zip_set_flag(cx, th, "$spent", i, true);
+                        results.push(zip_pad_slot(cx, th, i));
+                    }
+                }
+            }
+            Ok((false, v)) => results.push(v),
+        }
+    }
+    // finishResults: fresh array (zip) / null-proto keyed object (zipKeyed)
+    let value = if keyed {
+        let obj = cx.new_object(None);
+        let oo = obj.as_object().unwrap();
+        let keys = read_hidden(cx, th, "$keys");
+        let kelems = keys.as_object().and_then(|o| cx.heap.get(o)).and_then(|od| match od {
+            ObjectData::Array { data, .. } => Some(data.elems.clone()),
+            _ => None,
+        });
+        if let Some(ks) = kelems {
+            for (j, k) in ks.iter().enumerate() {
+                let v = results.get(j).cloned().unwrap_or(JSValue::Undefined);
+                let pk = match k {
+                    JSValue::Str(s) => hkey(s.as_ref()),
+                    JSValue::Symbol(sym) => PropKey::symbol(*sym),
+                    _ => continue,
+                };
+                cx.define_value(oo, pk, v, PropFlags::DEFAULT);
+            }
+        }
+        obj
+    } else {
+        cx.new_array_of(results)
+    };
+    Ok(iterator_result(cx, false, value))
+}
+
+
+
 /// SetterThatIgnoresPrototypeProperties-style setters for the two accessor
 /// props on %Iterator.prototype% (spec ES2025): non-object receivers throw;
 /// the intrinsic itself refuses redefinition; plain objects create an own
@@ -1730,6 +2239,8 @@ pub fn install_iterator(cx: &mut Context, realm: &mut Realm) {
     for (name, len, f) in [
         ("from", 1, m_from as NativeFn),
         ("concat", 0, it_concat as NativeFn),
+        ("zip", 1, it_zip as NativeFn),
+        ("zipKeyed", 1, it_zip_keyed as NativeFn),
     ] {
         let nf = cx.new_native_fn(name, len, f, JSValue::Undefined);
         cx.define_value(ns, hkey(name), nf, PropFlags::HIDDEN);
