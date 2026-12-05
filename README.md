@@ -21,6 +21,7 @@ Validated continuously against the upstream `quickjs/tests/*.js` corpus
 | JSON / Date | ✅ |
 | TypedArrays / ArrayBuffer (resizable + growable) / DataView / `Atomics` | ✅ |
 | Promise + microtask queue (`then`/`catch`/`finally`/`all`/`allSettled`/`race`/`any`) | ✅ |
+| `Iterator` helpers (`map`/`filter`/`take`/`drop`/`flatMap`/`takeWhile`/`dropWhile`/`chunks`/`windows`/`forEach`/`reduce`/`find`/`some`/`every`/`includes`/`join`/`toArray`) + statics (`from`/`concat`/`zip`/`zipKeyed`, Joint Iteration) | ✅ |
 | Explicit Resource Management (`DisposableStack`/`AsyncDisposableStack`/`SuppressedError` runtime API) | ✅ |
 | RegExp engine (backtracking VM, named groups, sticky/unicode; `v`-mode basics: `\q{…}` + escape legality — set operators/nested classes/lookbehind honest `SyntaxError`) | ✅ |
 | Proxy (every trap: get/set/has/deleteProperty/ownKeys/getOwnPropertyDescriptor/isExtensible/getPrototypeOf/setPrototypeOf/preventExtensions + `apply`/`construct` delegation + `Proxy.revocable` + invariant checks + `Reflect` dispatch) | ✅ |
@@ -122,9 +123,9 @@ Last full run on this machine (M-series, 8 workers):
 
 | | pass | fail | skip | total |
 |---|---:|---:|---:|---:|
-| language + built-ins | 23 151 | 6 182 | 18 327 | 47 708 |
+| language + built-ins | 23 522 | 5 815 | 18 327 | 47 708 |
 
-**78.9 % of executed tests pass** (23 151 of 29 333 run; skips excluded).
+**80.1 % of executed tests pass** (23 522 of 29 381 run; skips excluded).
 Per-area breakdown (pass rate = pass / (pass + fail + timeout)):
 
 | area | pass | fail | skip | pass rate |
@@ -132,17 +133,17 @@ Per-area breakdown (pass rate = pass / (pass + fail + timeout)):
 | built-ins/Math | 303 | 9 | 15 | 97.1 % |
 | built-ins/Date | 571 | 28 | 11 | 95.3 % |
 | language/literals | 452 | 25 | 59 | 94.8 % |
-| language/expressions | 5 395 | 542 | 5 219 | 90.9 % |
-| built-ins/Object | 3 079 | 316 | 16 | 90.7 % |
-| built-ins/Set | 334 | 46 | 3 | 87.9 % |
-| language/statements | 3 789 | 806 | 4 804 | 82.5 % |
+| built-ins/Object | 3 102 | 293 | 16 | 91.4 % |
+| language/expressions | 5 401 | 536 | 5 219 | 91.0 % |
+| built-ins/Set | 334 | 45 | 3 | 88.1 % |
+| language/statements | 3 789 | 804 | 4 804 | 82.5 % |
 | built-ins/Number | 273 | 64 | 3 | 81.0 % |
-| built-ins/Array | 2 367 | 606 | 110 | 79.6 % |
+| built-ins/Array | 2 367 | 587 | 110 | 80.1 % |
 | built-ins/Function | 376 | 97 | 36 | 79.5 % |
-| built-ins/String | 904 | 313 | 6 | 74.3 % |
+| built-ins/Iterator | 492 | 151 | 41 | 76.5 % |
+| built-ins/String | 904 | 311 | 6 | 74.4 % |
 | built-ins/DataView | 306 | 109 | 145 | 73.7 % |
-| built-ins/RegExp | 969 | 898 | 12 | 51.9 % |
-| built-ins/Iterator | 210 | 433 | 41 | 32.7 % |
+| built-ins/RegExp | 969 | 892 | 12 | 52.1 % |
 | built-ins/TypedArray | 296 | 664 | 493 | 30.8 % |
 
 Skips are honest, not silent: generator/`async`/`await` body tests,
@@ -154,7 +155,7 @@ counted as passes. Remaining failures cluster in the same documented gaps
 Unicode property escapes — the 452-test `RegExp/property-escapes` directory
 needs the full UCD tables) plus spec-edge descriptor-ordering tests still
 under triage. quickjs-ng's own expected-fail list (`test262_errors.txt`)
-overlaps only 16 of our 6 476 failures: the parity gap is those 6 460
+overlaps only 16 of our 5 815 failures: the parity gap is those 5 799
 tests plus `annexB`/`internals` (393/659), not shared engine limitations.
 
 ### Performance
