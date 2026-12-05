@@ -15,7 +15,7 @@
 //! tokens (gate = quickjs-ng test262.conf minus OURS_MISSING), `$262.agent`,
 //! `$262.createRealm`, untagged `$262` refs.
 
-use quickjs::runtime::eval_script;
+use quickjs::runtime::{eval_script, eval_script_as_module};
 use quickjs::{Context, JsError, JSValue};
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
@@ -491,13 +491,22 @@ struct EvalResult {
 }
 
 fn eval_mode(body: &str, name: &str, strict: bool) -> EvalResult {
+    eval_mode_at(body, name, strict, false)
+}
+
+fn eval_module_mode(body: &str, name: &str) -> EvalResult {
+    eval_mode_at(body, name, false, true)
+}
+
+fn eval_mode_at(body: &str, name: &str, strict: bool, as_module: bool) -> EvalResult {
     PRINT_CAP.with(|c| c.borrow_mut().clear());
     let mut cx = Context::new();
     install_capture(&mut cx);
     install_test262(&mut cx);
     let src = if strict { format!("\"use strict\";\n{}", body) } else { body.to_string() };
     let mut r = EvalResult { threw: false, detail: String::new(), printed: String::new() };
-    match eval_script(&mut cx, &src, name) {
+    let er = if as_module { eval_script_as_module(&mut cx, &src, name) } else { eval_script(&mut cx, &src, name) };
+    match er {
         Ok(_) => pump(&mut cx),
         Err(e) => {
             r.threw = true;
@@ -563,7 +572,10 @@ fn run_test(root: &Path, rel: &str) -> Verdict {
     };
 
     if fm.is_negative {
-        let r = eval_mode(&body, rel, modes[0]);
+        // spec 2025 run harness: a module negative is parsed+instantiated
+        // as a MODULE (early errors at parse time), never run as script
+
+        let r = if fm.module { eval_module_mode(&body, rel) } else { eval_mode(&body, rel, modes[0]) };
         if !r.threw {
             return Verdict::Fail(format!("negative ({}): no error", fm.neg_phase.as_deref().unwrap_or("resolution")));
         }
@@ -577,6 +589,19 @@ fn run_test(root: &Path, rel: &str) -> Verdict {
     }
 
     let mut fails: Vec<String> = Vec::new();
+    if fm.module {
+        let r = eval_module_mode(&body, rel);
+        if r.threw {
+            fails.push(r.detail);
+        } else if fm.is_async {
+            if r.printed.contains("Test262:AsyncTestFailure") {
+                fails.push(format!("async failure: {}", r.printed.trim().replace('\n', " ")));
+            } else if !r.printed.contains("Test262:AsyncTestComplete") {
+                fails.push("$DONE() not called".into());
+            }
+        }
+    }
+    let modes: Vec<bool> = if fm.module { Vec::new() } else { modes };
     for strict in modes {
         let r = eval_mode(&body, rel, strict);
         if r.threw {

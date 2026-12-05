@@ -340,9 +340,21 @@ impl ExecCtx {
 /// (`<input>` for eval, the path for CLI files). Syntax/Reference failures
 /// upgrade while `<input>` is still current so their row names the eval text.
 pub fn eval_script(cx: &mut Context, src: &str, filename: &str) -> JsResult<JSValue> {
+    eval_script_at(cx, src, filename, false)
+}
+
+/// Parse+run under the MODULE goal (spec 16): `flags: [module]` test262
+/// files and any source the caller declares a module. Module early errors
+/// (top-level `return`, non-top-level `import`, contextual-keyword rules)
+/// surface as parse-time SyntaxErrors, never at run time.
+pub fn eval_script_as_module(cx: &mut Context, src: &str, filename: &str) -> JsResult<JSValue> {
+    eval_script_at(cx, src, filename, true)
+}
+
+fn eval_script_at(cx: &mut Context, src: &str, filename: &str, as_module: bool) -> JsResult<JSValue> {
     let rc_src: Rc<str> = Rc::from(src);
     cx.begin_src(rc_src.clone(), Rc::from(filename));
-    let r = match eval_script_inner(cx, &rc_src, filename) {
+    let r = match if as_module { eval_module_inner(cx, &rc_src, filename) } else { eval_script_inner(cx, &rc_src, filename) } {
         Ok(v) => Ok(v),
         Err(e @ (JsError::Syntax(..) | JsError::Reference(..))) => Err(cx.upgraded(e)),
         Err(e) => Err(e),
@@ -352,12 +364,36 @@ pub fn eval_script(cx: &mut Context, src: &str, filename: &str) -> JsResult<JSVa
 }
 
 fn eval_script_inner(cx: &mut Context, src: &str, filename: &str) -> JsResult<JSValue> {
-    let program = crate::parser::parse_script(cx, src)?;
-    if !program.imports.is_empty() || !program.exports.is_empty() {
-        eval_module(cx, &program, filename)?;
-        return Ok(JSValue::Undefined); // module completion value is undefined
+    match crate::parser::parse_script(cx, src) {
+        Ok(program) => {
+            if !program.imports.is_empty() || !program.exports.is_empty() {
+                eval_module(cx, &program, filename)?;
+                return Ok(JSValue::Undefined); // module completion value is undefined
+            }
+            eval_program(cx, &program)
+        }
+        // CLI/corpus convenience (ng/node parity): a source the SCRIPT goal
+        // rejects ONLY because of import/export syntax is re-parsed under
+        // the module goal, so `qjs module.js` and `import`-using corpus
+        // tests just work. A script error that survives module parsing is a
+        // genuine SyntaxError and stands.
+        Err(e @ JsError::Syntax(..)) => match crate::parser::parse_script_as_module(cx, src) {
+            Ok(program) if !program.imports.is_empty() || !program.exports.is_empty() => {
+                eval_module(cx, &program, filename)?;
+                Ok(JSValue::Undefined)
+            }
+            _ => Err(e),
+        },
+        Err(e) => Err(e),
     }
-    eval_program(cx, &program)
+}
+
+fn eval_module_inner(cx: &mut Context, src: &str, filename: &str) -> JsResult<JSValue> {
+    let program = crate::parser::parse_script_as_module(cx, src)?;
+    // a module ALWAYS links through the module machinery, even with no
+    // import/export statements (fresh declarative env, strict bindings)
+    eval_module(cx, &program, filename)?;
+    Ok(JSValue::Undefined) // module completion value is undefined
 }
 
 // ————————————————————————— module linking —————————————————————————
@@ -571,7 +607,8 @@ pub fn link_namespace(cx: &mut Context, path: &str) -> JsResult<JSValue> {
         None => {
             let src = std::fs::read_to_string(path)
                 .map_err(|e| JsError::type_err(format!("cannot open module {}: {}", path, e)))?;
-            let p = Rc::new(crate::parser::parse_script(cx, &src)?);
+            // imported files ALWAYS parse under the module goal
+            let p = Rc::new(crate::parser::parse_script_as_module(cx, &src)?);
             cx.module_progs.insert(Rc::from(path), p.clone());
             p
         }

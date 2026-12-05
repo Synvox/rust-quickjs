@@ -64,6 +64,11 @@ fn prologue_strict_here(t: &[Token], p: usize) -> bool {
     }
 }
 
+/// Leaves the ModuleItem position: `import`/`export` declarations are only
+/// ModuleItems (spec 16.2) — every nested statement list, function body and
+/// block pushes this so a declaration at depth stops being legal syntax.
+struct NotModuleItem(bool);
+
 /// Decrement for [`Parser::enter`]; one per entered parse scope.
 struct DepthGuard(Rc<std::cell::Cell<u32>>);
 
@@ -111,6 +116,35 @@ fn parse_script_seeded(cx: &mut Context, src: &str, home: bool, ctor: bool, inhe
     }
     let (strict, has_with) = (p.strict, p.has_with);
     Ok(Program { scope: scope_of(&[], &stmts, strict, has_with), stmts, strict, imports, exports })
+}
+
+/// Parse under the MODULE goal (spec 16): always strict, `import`/`export`
+/// declarations legal at top level, top-level `return` an early
+/// SyntaxError. The test262 runner routes `flags: [module]` files here so
+/// module early errors surface at PARSE time, exactly as the spec's
+/// "Parse a source text as Module" step demands.
+pub fn parse_script_as_module(cx: &mut Context, src: &str) -> JsResult<Program> {
+    let toks = tokenize(src)?;
+    let mut p = Parser::new(cx, toks);
+    // module code is always strict (spec 16.0); the prologue is irrelevant
+    p.strict = true;
+    p.is_module = true;
+    p.mod_item = true;
+    let mut stmts: Vec<Stmt> = Vec::new();
+    let mut imports: Vec<ImportDecl> = Vec::new();
+    let mut exports: Vec<ExportDecl> = Vec::new();
+    while !p.at_eof() {
+        // every statement position at the top of ModuleBody is a ModuleItem
+        p.mod_item = true;
+        let st = p.parse_statement()?;
+        match &st {
+            Stmt::Import { decl, .. } => imports.push(decl.clone()),
+            Stmt::Export { decl, .. } => exports.push(decl.clone()),
+            _ => {}
+        }
+        stmts.push(st);
+    }
+    Ok(Program { scope: scope_of(&[], &stmts, true, p.has_with), stmts, strict: true, imports, exports })
 }
 
 /// Parse a single block (used by eval()); `{ ... }` or a bare statement list.
@@ -165,6 +199,20 @@ struct Parser<'a> {
     /// currently inside a generator function/method body: `yield` is then an
     /// operator, not an identifier
     in_gen: bool,
+    /// module parse goal (spec 16): `import`/`export` declarations are legal
+    /// syntax ONLY under this goal; module code is ALWAYS strict, and
+    /// top-level `return` is an early SyntaxError (script goal allows it,
+    /// AnnexB-style, and `yield`/`await` stay contextual)
+    is_module: bool,
+    /// inside ANY function body (incl. arrows/methods): module-goal
+    /// top-level `return` is an early SyntaxError only OUTSIDE functions
+    in_fnc: bool,
+    /// parse position is a ModuleItem (module goal, top of ModuleBody):
+    /// `import`/`export` ONLY appear there (spec 16.2 ModuleItem) — the
+    /// moment the parser descends into any block/statement/function body
+    /// the position stops being a ModuleItem and a declaration there is a
+    /// SyntaxError (parse-err-decl-pos-* cluster)
+    mod_item: bool,
 }
 
 struct PrivFrame {
@@ -177,7 +225,7 @@ impl<'a> Parser<'a> {
         if t.is_empty() {
             t.push(Token { kind: TokenKind::EOF, loc: Loc::UNKNOWN, lf: false, escaped: false, octal: false, start: 0, end: 0 });
         }
-        Parser { cx, t, p: 0, strict: false, depth: Rc::new(std::cell::Cell::new(0)), no_in: false, has_with: false, priv_scopes: Vec::new(), home: Vec::new(), ctor: Vec::new(), cur_derived: false, in_gen: false }
+        Parser { cx, t, p: 0, strict: false, depth: Rc::new(std::cell::Cell::new(0)), no_in: false, has_with: false, priv_scopes: Vec::new(), home: Vec::new(), ctor: Vec::new(), cur_derived: false, in_gen: false, is_module: false, in_fnc: false, mod_item: false }
     }
 
     // ——— token primitives ———
@@ -374,6 +422,11 @@ impl<'a> Parser<'a> {
         let _d = self.enter()?;
         let tk = self.cur().clone();
         let loc = tk.loc;
+        // ModuleItem position is CONSUMED at entry: only the statement
+        // parsed directly at module top level may be an import/export;
+        // every nested position (blocks, loop/function bodies, labeled
+        // bodies) sees `false` because each descent re-enters here
+        let mi = std::mem::replace(&mut self.mod_item, false);
         match tk.kind {
             TokenKind::Semi => {
                 self.p += 1;
@@ -447,8 +500,18 @@ impl<'a> Parser<'a> {
                     Self::check_with_body(&body, loc)?;
                     Ok(Stmt::With { obj: Box::new(obj), body: Box::new(body), loc })
                 }
-                Keyword::Import => self.import_stmt(loc),
-                Keyword::Export => self.export_stmt(loc),
+                Keyword::Import if self.is_module && mi => self.import_stmt(loc),
+                Keyword::Export if self.is_module && mi => self.export_stmt(loc),
+                Keyword::Import | Keyword::Export if self.is_module => {
+                    // module goal, nested position: ModuleItem is top-level
+                    Err(self.syn_at("import or export declarations are only permitted at the top level of a module", loc))
+                }
+                // script goal: `import`/`export` are not statement syntax —
+                // dynamic `import(...)` still parses as an expression
+                Keyword::Import if self.ahead(1).kind == TokenKind::LParen => self.expr_stmt(),
+                Keyword::Import | Keyword::Export => {
+                    Err(self.syn_at("cannot use an import or export declaration in a script", loc))
+                }
                 _ => self.expr_stmt(),
             },
             _ => self.labeled_or_expr_stmt(loc),
@@ -880,6 +943,11 @@ impl<'a> Parser<'a> {
 
     fn return_stmt(&mut self) -> JsResult<Stmt> {
         let loc = self.expect_kw(Keyword::Return)?;
+        // spec 16.0 (StatementList[~Return]): top-level `return` is illegal
+        // under the module goal (sloppy script tolerates it, ng-pinned)
+        if self.is_module && !self.in_fnc {
+            return Err(self.syn_at("'return' outside of function is not allowed in modules", loc));
+        }
         let arg = if self.at(TokenKind::Semi) || self.at_eof() || self.at(TokenKind::RBrace) || self.cur().lf {
             None
         } else {
@@ -1212,6 +1280,7 @@ impl<'a> Parser<'a> {
         let saved_strict = self.strict;
         // an arrow is never a generator: `yield` closes to an identifier/error
         let saved_in_gen = std::mem::replace(&mut self.in_gen, false);
+        let saved_in_fnc = std::mem::replace(&mut self.in_fnc, true);
         let (body, is_expr_body) = if self.at(TokenKind::LBrace) {
             (self.block_body()?, false)
         } else {
@@ -1226,6 +1295,7 @@ impl<'a> Parser<'a> {
         self.no_in = saved_no_in;
         self.depth.set(saved_depth);
         self.in_gen = saved_in_gen;
+        self.in_fnc = saved_in_fnc;
         check_strict_body_params(&params, body_strict, loc)?;
         check_param_dupes(&params, true, false, strict, loc)?;
         check_lex_param_collision(&params, &body, loc)?;
@@ -2138,8 +2208,10 @@ impl<'a> Parser<'a> {
         self.ctor.push(false);
         // generator body: `yield` becomes the YieldExpression operator
         let saved_in_gen = std::mem::replace(&mut self.in_gen, is_gen);
+        let saved_in_fnc = std::mem::replace(&mut self.in_fnc, true);
         let body = self.block_body()?;
         self.in_gen = saved_in_gen;
+        self.in_fnc = saved_in_fnc;
         self.home.pop();
         self.ctor.pop();
         let strict = self.strict;
@@ -2167,11 +2239,13 @@ impl<'a> Parser<'a> {
         // the class-element caller pushes around this call
         // generator body: `yield` becomes the YieldExpression operator
         let saved_in_gen = std::mem::replace(&mut self.in_gen, is_gen);
+        let saved_in_fnc = std::mem::replace(&mut self.in_fnc, true);
         self.home.push(true);
         let params = self.formals()?;
         let body = self.block_body()?;
         self.home.pop();
         self.in_gen = saved_in_gen;
+        self.in_fnc = saved_in_fnc;
         let body_strict = prologue_strict(&body);
         let strict = self.strict || body_strict;
         check_strict_body_params(&params, body_strict, loc)?;
@@ -2609,9 +2683,11 @@ impl<'a> Parser<'a> {
                 // `super.x` legal, `super()` never (spec 15.7.1 + 12.3.7)
                 self.home.push(true);
                 self.ctor.push(false);
+                let saved_in_fnc = std::mem::replace(&mut self.in_fnc, true);
                 let block = self.block_body();
                 self.home.pop();
                 self.ctor.pop();
+                self.in_fnc = saved_in_fnc;
                 let block = block?;
                 return Ok(ClassElement { key: PropKey::Ident(self.intern("static")), kind: ClassElementKind::StaticInit(block), is_static: true });
             }
@@ -3377,6 +3453,11 @@ mod tests {
         let mut cx = Context::new();
         parse_script(&mut cx, src).unwrap_or_else(|e| panic!("parse failed for {src:?}: {e}"))
     }
+    /// module-goal parse (import/export declarations are module-only syntax)
+    fn okm(src: &str) -> Program {
+        let mut cx = Context::new();
+        parse_script_as_module(&mut cx, src).unwrap_or_else(|e| panic!("parse failed for {src:?}: {e}"))
+    }
     fn bad(src: &str) -> JsError {
         let mut cx = Context::new();
         match parse_script(&mut cx, src) {
@@ -3720,14 +3801,14 @@ mod tests {
 
     #[test]
     fn modules_import_export() {
-        let p = ok("import a from 'm'; import { x, y as z } from 'm'; import * as ns from 'm'; import 'm';");
+        let p = okm("import a from 'm'; import { x, y as z } from 'm'; import * as ns from 'm'; import 'm';");
         assert_eq!(p.imports.len(), 4);
         assert_eq!(p.imports[0].default_local.as_ref().unwrap().as_str(), "a");
         assert_eq!(p.imports[1].named.len(), 2);
         assert_eq!(p.imports[1].named[1].1.as_str(), "z");
         assert_eq!(p.imports[2].namespace_local.as_ref().unwrap().as_str(), "ns");
         assert_eq!(&*p.imports[3].source, "m");
-        let p = ok("export default 1; export default function f(){}; export default class C {}; export const x = 1; export function g(){}; export class D {}; export { a, b as c }; export * from 'm';");
+        let p = okm("export default 1; export default function f(){}; export default class C {}; export const x = 1; export function g(){}; export class D {}; export { a, b as c }; export * from 'm';");
         assert_eq!(p.exports.len(), 8);
         assert!(matches!(p.exports[0], ExportDecl::DefaultExpr(_)));
         assert!(matches!(p.exports[1], ExportDecl::DefaultFunc(_)));
