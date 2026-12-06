@@ -592,6 +592,13 @@ impl FnData {
         if let Some(v) = &self.arrow_nt {
             v.gc_push(out);
         }
+        if let FnFlavor::Bound { target, this, args } = &self.flavor {
+            out.push(*target);
+            this.gc_push(out);
+            for a in args {
+                a.gc_push(out);
+            }
+        }
     }
 }
 
@@ -957,6 +964,41 @@ impl Heap {
         for m in self.marks.iter_mut() {
             *m = false;
         }
+    }
+
+    /// Drop Weak entries whose key object died. MUST run before sweep but
+    /// after mark: keys not marked ⇒ the pair is garbage for this cycle.
+    /// (Keys are never roots, so an unmarked key is dead for sure.)
+    pub fn purge_weak(&mut self) {
+        let alive: Vec<bool> = self.marks.clone();
+        for slot in self.slots.iter_mut() {
+            if let ObjectData::Weak { wmap, windex, .. } = slot {
+                let mut keep: Vec<(JSValue, JSValue)> = Vec::with_capacity(wmap.len());
+                let mut keep_index: Vec<(u64, usize)> = Vec::with_capacity(wmap.len());
+                for pair in wmap.drain(..) {
+                    let (k, _) = &pair;
+                    let kb = match k {
+                        JSValue::Object(o) | JSValue::Symbol(o) => {
+                            if !alive[o.idx as usize] {
+                                continue;
+                            }
+                            (o.idx as u64) << 32 | o.gen as u64
+                        }
+                        _ => 0,
+                    };
+                    keep_index.push((kb, keep.len()));
+                    keep.push(pair);
+                }
+                wmap.extend(keep);
+                windex.clear();
+                windex.extend(keep_index);
+            }
+        }
+    }
+
+    /// total slots allocated (arena capacity probe)
+    pub fn slot_count(&self) -> usize {
+        self.slots.len()
     }
 
     /// slot handles of every LIVE slot (the sweep candidate list)

@@ -450,8 +450,10 @@ fn decode_uri_component(cx: &mut Context, _this: JSValue, args: &[JSValue], f: J
 /// there is nothing to run: the global exists for test parity (`tests/*.js`
 /// call it to flush pending garbage before an assertion) and is a documented
 /// vacuous no-op.
-fn gc_fn(_cx: &mut Context, _this: JSValue, _args: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
-    Ok(JSValue::Undefined)
+fn gc_fn(cx: &mut Context, _this: JSValue, _args: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
+    let before = cx.heap.live;
+    cx.gc_collect();
+    Ok(JSValue::Number((before - cx.heap.live) as f64))
 }
 
 // ——— queueMicrotask ———

@@ -113,6 +113,23 @@ impl Environment {
         Rc::new(Environment { vars: RefCell::new(Vec::new()), fwd: RefCell::new(Vec::new()), parent, with_obj: Some(obj), is_var_scope: false, is_global: false })
     }
 
+    /// GC: push every object reachable through this env's bindings onto
+    /// `work`, its parent onto `envs`. (with_obj: `with (obj)` scope.)
+    pub fn gc_push(&self, work: &mut Vec<crate::value::JSValue>, envs: &mut Vec<Rc<Environment>>) {
+        for (_, slot) in self.vars.borrow().iter() {
+            work.push(slot.value.clone());
+        }
+        for (_, ns, _) in self.fwd.borrow().iter() {
+            work.push(ns.clone());
+        }
+        if let Some(o) = self.with_obj {
+            work.push(crate::value::JSValue::Object(o));
+        }
+        if let Some(p) = &self.parent {
+            envs.push(p.clone());
+        }
+    }
+
     /// Bind an import name live to `ns.exported` (read-through accessors).
     pub fn define_forward(&self, name: &Atom, ns: JSValue, exported: Atom) {
         self.fwd.borrow_mut().push((name.clone(), ns, exported));
@@ -753,8 +770,10 @@ pub fn eval_program(cx: &mut Context, program: &Program) -> JsResult<JSValue> {
     let mut ec = ExecCtx::new(env, JSValue::Object(cx.realm().global));
     ec.in_strict = program.strict || cx.strict;
     let mut result = JSValue::Undefined;
+    let mut result_pin = None;
     for st in &program.stmts {
         cx.tick_frame(st_loc(st));
+        result_pin = cx.sticky(&result);
         match eval_stmt(cx, &mut ec, st) {
             Ok(v) => result = v,
             Err(JsError::Flow(f)) => match f {

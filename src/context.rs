@@ -182,7 +182,42 @@ pub struct Context {
     pub(crate) module_evaluated: std::collections::HashSet<Rc<str>>,
     /// stack of modules currently LINKING (link cycle detection).
     pub(crate) link_stack: Vec<Rc<str>>,
+    /// scratch of live ExecCtx frames: eval_stmt registers the frame it is
+    /// about to run, so a GC fired at any statement tick reaches the
+    /// Environments and `this`/`new.target`/`cur_func` of every live frame
+    pub(crate) ec_scratch: Vec<crate::runtime::ExecCtx>,
+    /// native frames currently running: GC NEVER fires inside one (their
+    /// intermediate values live in Rust locals the roots cannot see)
+    pub(crate) native_depth: u32,
+    /// objects allocated since the last collect (trigger bookkeeping)
+    pub(crate) gc_last_live: usize,
+    /// pins for values held ONLY in engine locals across statement ticks
+    /// (pending thrown values, switch completions, iterators, class ctors…).
+    /// A shared store so RAII guards (`sticky`) can release out of order.
+    pub(crate) gc_sticky: std::rc::Rc<std::cell::RefCell<Vec<JSObject>>>,
+    /// eval_expr frames in flight: GC NEVER fires while any expression is
+    /// mid-evaluation (its intermediates live in unrootable Rust locals)
+    pub(crate) expr_depth: u32,
+    /// collect triggers after this many allocations since the last one
+    gc_growth: usize,
 }
+
+/// RAII sticky-pin: keeps one object slot reachable until the guard drops.
+pub(crate) struct StickyPin {
+    o: JSObject,
+    store: std::rc::Rc<std::cell::RefCell<Vec<JSObject>>>,
+}
+
+impl Drop for StickyPin {
+    fn drop(&mut self) {
+        let mut v = self.store.borrow_mut();
+        if let Some(pos) = v.iter().position(|x| *x == self.o) {
+            v.swap_remove(pos);
+        }
+    }
+}
+
+
 
 /// One live call frame: name of the callee (`None` when anonymous),
 /// source file, and the position of the call (or, for the innermost frame of
@@ -240,6 +275,12 @@ impl Context {
             module_progs: std::collections::HashMap::new(),
             module_evaluated: std::collections::HashSet::new(),
             link_stack: Vec::new(),
+            ec_scratch: Vec::new(),
+            native_depth: 0,
+            gc_last_live: 0,
+            gc_sticky: std::rc::Rc::new(std::cell::RefCell::new(Vec::new())),
+            expr_depth: 0,
+            gc_growth: std::env::var("QJS_GC_THRESHOLD").ok().and_then(|v| v.parse().ok()).unwrap_or(200_000),
         };
         cx.realm = crate::builtins::create_realm(&mut cx);
         cx
@@ -2456,7 +2497,11 @@ impl Context {
                 if framed {
                     self.push_native_frame(func, false);
                 }
+                // GC never fires inside native frames: builtin locals hold
+                // handles across callbacks the roots cannot see
+                self.native_depth += 1;
                 let r = f(self, this, args, func);
+                self.native_depth -= 1;
                 if framed {
                     self.pop_frame();
                 }
@@ -2519,6 +2564,8 @@ impl Context {
             };
             let inst = self.new_object(Some(proto));
             self.call_depth += 1;
+            self.native_depth += 1;
+            let _inst_pin = self.sticky(&inst);
             let r = match self.heap.get(o) {
                 Some(ObjectData::Function { func, .. }) => match &func.flavor {
                     FnFlavor::NativeCtor { construct, .. } => {
@@ -2529,6 +2576,7 @@ impl Context {
                 },
                 _ => Err(JsError::type_err("not a constructor")),
             };
+            self.native_depth -= 1;
             self.call_depth -= 1;
             match r {
                 Ok(v) if v.is_object() => Ok(v),
@@ -2619,11 +2667,190 @@ impl Context {
     }
 
     /// Drain the microtask queue; jobs may enqueue more jobs.
+    /// Statement tick: collect when the safe-point conditions hold — no
+    /// native and no expression frame in flight — and enough objects have
+    /// been allocated since the last cycle.
+    #[inline]
+    pub(crate) fn gc_tick(&mut self) {
+        if self.native_depth != 0 || self.expr_depth != 0 {
+            return;
+        }
+        let live = self.heap.live;
+        if live > 50_000 && live.saturating_sub(self.gc_last_live) > self.gc_growth {
+            self.gc_collect();
+        }
+    }
+
+    /// RAII: pin `v` (if an object) in `gc_sticky` until the guard drops.
+    /// Used for engine locals that hold handles across GC ticks (try
+    /// outcomes, switch completions, iterators, class ctors, job records).
+    pub(crate) fn sticky(&mut self, v: &JSValue) -> Option<StickyPin> {
+        let o = match v {
+            JSValue::Object(o) => *o,
+            _ => return None,
+        };
+        let st = self.gc_sticky.clone();
+        st.borrow_mut().push(o);
+        Some(StickyPin { o, store: st })
+    }
+
+    /// Mark-sweep the slot arena. Roots: realm intrinsics + ctx state +
+    /// live frames (`ec_scratch`, sticky pins) + module registries. The
+    /// Environment Rc graph is walked, never freed (acyclic parent-only
+    /// chains die with the function slots that hold them).
+    pub(crate) fn gc_collect(&mut self) {
+        self.heap.unmark_all();
+        let mut work: Vec<JSObject> = Vec::new();
+        let mut envs: Vec<Rc<crate::runtime::Environment>> = Vec::new();
+
+        // — context roots —
+        let r = &self.realm;
+        for o in [
+            r.global, r.object_proto, r.function_proto, r.array_proto, r.string_proto,
+            r.number_proto, r.boolean_proto, r.symbol_proto, r.date_proto, r.regexp_proto,
+            r.map_proto, r.set_proto, r.weak_map_proto, r.weak_set_proto, r.promise_proto,
+            r.array_buffer_proto, r.data_view_proto, r.typed_array_proto, r.iterator_proto,
+            r.array_iterator_proto, r.map_iterator_proto, r.set_iterator_proto,
+            r.wrap_iterator_proto, r.iterator_helper_proto, r.generator_proto,
+            r.async_generator_proto, r.disposable_stack_proto, r.async_disposable_stack_proto,
+        ] {
+            work.push(o);
+        }
+        for (_, o) in r.error_protos.iter() {
+            work.push(*o);
+        }
+        for (_, o) in r.ctors.iter() {
+            work.push(*o);
+        }
+        let w = &self.realm.wks;
+        for s in [
+            w.iterator.clone(), w.async_iterator.clone(), w.has_instance.clone(),
+            w.to_primitive.clone(), w.to_string_tag.clone(), w.species.clone(),
+            w.unscopables.clone(), w.match_.clone(), w.match_all.clone(), w.replace.clone(),
+            w.search.clone(), w.split.clone(), w.is_concat_spreadable.clone(),
+            w.async_dispose.clone(), w.dispose.clone(),
+        ] {
+            self.root_push(&mut work, &s);
+        }
+        self.root_push(&mut work, &self.ctor_new_target);
+        self.root_push(&mut work, &self.error_prepare_stack);
+        self.root_push(&mut work, &self.error_stack_trace_limit);
+        if let Some(o) = self.callsite_proto {
+            work.push(o);
+        }
+        for (_, v) in self.symbol_registry.iter() {
+            self.root_push(&mut work, v);
+        }
+        for o in self.iter_log.iter().flatten() {
+            work.push(*o);
+        }
+        // jobs still on the queue
+        for j in self.jobs.iter() {
+            self.root_push(&mut work, &j.callback);
+            self.root_push(&mut work, &j.this);
+            for a in &j.args {
+                self.root_push(&mut work, a);
+            }
+            if let Some((res, rej)) = &j.cap {
+                self.root_push(&mut work, res);
+                self.root_push(&mut work, rej);
+            }
+        }
+        // module registries: namespaces and their live envs
+        for ns in self.module_cache.values() {
+            self.root_push(&mut work, ns);
+        }
+        envs.extend(self.module_envs.values().cloned());
+        // live ExecCtx scratch: every statement tick registers its frame
+        for ec in self.ec_scratch.iter() {
+            self.root_push(&mut work, &ec.this);
+            self.root_push(&mut work, &ec.new_target);
+            if let Some(f) = ec.cur_func {
+                work.push(f);
+            }
+            envs.push(ec.env.clone());
+        }
+        // sticky pins (engine locals holding handles across ticks)
+        for o in self.gc_sticky.borrow().iter() {
+            work.push(*o);
+        }
+
+        // — mark closure: objects <-> envs interleaved to fixpoint —
+        let mut seen_envs: std::collections::HashSet<usize> = std::collections::HashSet::new();
+        loop {
+            while let Some(o) = work.pop() {
+                if !self.heap.is_live(o) || self.heap.marked(o) {
+                    continue;
+                }
+                self.heap.mark(o);
+                if let Some(ObjectData::Function { func, .. }) = self.heap.get(o) {
+                    if let Some(e) = &func.env {
+                        envs.push(e.clone());
+                    }
+                }
+                self.heap.walk(o, &mut work);
+            }
+            while let Some(e) = envs.pop() {
+                if !seen_envs.insert(Rc::as_ptr(&e) as usize) {
+                    continue;
+                }
+                let mut vals: Vec<JSValue> = Vec::new();
+                let mut child_envs: Vec<Rc<crate::runtime::Environment>> = Vec::new();
+                e.gc_push(&mut vals, &mut child_envs);
+                envs.extend(child_envs);
+                for v in vals.iter() {
+                    self.root_push(&mut work, v);
+                }
+            }
+            if work.is_empty() && envs.is_empty() {
+                break;
+            }
+        }
+        // — weak purge: entries whose KEY died lose the pair (quickjs
+        // js_weakmap_mark's "live key ⇒ keep value" rule applied at sweep) —
+        self.heap.purge_weak();
+        // — sweep —
+        let cand = self.heap.live_handles();
+        let mut freed = 0usize;
+        for o in cand {
+            if !self.heap.marked(o) {
+                self.heap.free(o);
+                freed += 1;
+            }
+        }
+        self.gc_last_live = self.heap.live;
+        if std::env::var_os("QJS_DEBUG").is_some() {
+            eprintln!("[gc] freed {} live={} pins={}", freed, self.heap.live, self.gc_sticky.borrow().len());
+        }
+    }
+
+    #[inline]
+    fn root_push(&self, work: &mut Vec<JSObject>, v: &JSValue) {
+        match v {
+            JSValue::Object(o) => {
+                if self.heap.get(*o).is_some() {
+                    work.push(*o);
+                }
+            }
+            JSValue::Symbol(o) => work.push(*o),
+            _ => {}
+        }
+    }
+
     pub fn run_jobs(&mut self) -> JsResult<()> {
         while let Some(job) = self.jobs.pop_front() {
+            // the popped job lives only in Rust locals from here on — pin
+            // every handle it holds across the callback and settlement calls
+            let _pin_cb = self.sticky(&job.callback);
+            let _pin_this = self.sticky(&job.this);
+            let _pin_args: Vec<StickyPin> = job.args.iter().filter_map(|a| self.sticky(a)).collect();
+            let cap_res = job.cap.as_ref().map(|(r, _)| self.sticky(r));
+            let cap_rej = job.cap.as_ref().map(|(_, r)| self.sticky(r));
             let r = self.call(job.callback, job.this, &job.args);
+            let v_pin = r.as_ref().ok().and_then(|v| self.sticky(v));
             match (r, job.cap) {
                 (Ok(v), Some((resolve, _))) => {
+                    drop(v_pin);
                     let _ = self.call(resolve, JSValue::Undefined, &[v]);
                 }
                 (Ok(_), None) => {}
@@ -2632,6 +2859,7 @@ impl Context {
                 }
                 (Err(e), None) => return Err(e),
             }
+            drop((cap_res, cap_rej));
         }
         Ok(())
     }

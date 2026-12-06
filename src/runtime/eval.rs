@@ -36,7 +36,7 @@ use crate::ast::{
     MemberProp, ObjectProp, ObjectPropKind, ParamPattern, Pattern, PropKey, Stmt, SwitchCase,
     UnaryOp, VarKind, VarDeclarator,
 };
-use crate::context::Context;
+use crate::context::{Context, StickyPin};
 use crate::error::{JsError, JsResult};
 use crate::object::{
     FnBody, FnFlavor, ObjectData, Prop, PropFlags, PropKey as HeapKey, Shape, ObjKind, JSObject,
@@ -114,6 +114,17 @@ fn unstage_new_target(func: JSObject) {
 /// Evaluate one statement; its completion value.
 pub fn eval_stmt(cx: &mut Context, ec: &mut ExecCtx, st: &Stmt) -> JsResult<JSValue> {
     cx.tick_frame(st_loc(st));
+    // safe point: statement boundary, no expression frame in flight. The
+    // frame registers itself so its env/this/new.target/cur_func are roots
+    // for any collect fired from here on down.
+    cx.ec_scratch.push(ec.clone());
+    cx.gc_tick();
+    let r = eval_stmt_inner(cx, ec, st);
+    cx.ec_scratch.pop();
+    r
+}
+
+fn eval_stmt_inner(cx: &mut Context, ec: &mut ExecCtx, st: &Stmt) -> JsResult<JSValue> {
     match st {
         Stmt::Expr { expr, .. } => eval_expr(cx, ec, expr),
         Stmt::Block(b) => eval_block(cx, ec, b),
@@ -283,9 +294,12 @@ fn eval_block(cx: &mut Context, ec: &mut ExecCtx, b: &Block) -> JsResult<JSValue
 /// Evaluate statements in order, yielding the last completion value.
 fn run_seq(cx: &mut Context, ec: &mut ExecCtx, stmts: &[Stmt]) -> JsResult<JSValue> {
     let mut last = JSValue::Undefined;
+    let mut pin = None;
     for st in stmts {
+        pin = cx.sticky(&last).or(None);
         last = eval_stmt(cx, ec, st)?;
     }
+    drop(pin);
     Ok(last)
 }
 
@@ -293,9 +307,12 @@ fn run_seq(cx: &mut Context, ec: &mut ExecCtx, stmts: &[Stmt]) -> JsResult<JSVal
 /// an empty list (spec V = «empty»), `Some(v)` for the last body value.
 fn run_seq_completion(cx: &mut Context, ec: &mut ExecCtx, stmts: &[Stmt]) -> Result<Option<JSValue>, JsError> {
     let mut last: Option<JSValue> = None;
+    let mut pin = None;
     for st in stmts {
+        pin = last.as_ref().and_then(|v| cx.sticky(v));
         last = Some(eval_stmt(cx, ec, st)?);
     }
+    drop(pin);
     Ok(last)
 }
 
@@ -558,6 +575,18 @@ fn run_enumeration(cx: &mut Context, ec: &mut ExecCtx, target: &AssignTarget, bo
     let mut prev = base.clone();
     let mut i: usize = 0;
     let mut bubbled: Option<Flow> = None;
+    // engine-locals of the whole loop: the iterator pair and the pre-bound
+    // key/value of the current iteration must survive body-tick collects
+    let _it_pin: Vec<StickyPin> = match &it {
+        Some((o, next)) => {
+            let mut p = Vec::with_capacity(2);
+            p.extend(cx.sticky(&JSValue::Object(*o)));
+            p.extend(cx.sticky(next));
+            p
+        }
+        None => Vec::new(),
+    };
+    let _keys_pin: Vec<StickyPin> = keys.iter().flatten().filter_map(|k| cx.sticky(k)).collect();
     // quickjs nulls the iterator once `done` is seen (also when `next()`
     // throws), so the loop's trailing close — OP_iterator_close behind
     // OP_source_loc at the loop's own position — only fires when a
@@ -588,6 +617,7 @@ fn run_enumeration(cx: &mut Context, ec: &mut ExecCtx, target: &AssignTarget, bo
                 _ => break,
             }
         };
+        let v_pin = cx.sticky(&v);
         let (mut child, mine) = loop_child(ec);
         child.env = if lexical { carry_head(cx, &base, &prev, &names) } else { prev.clone() };
         if destructure {
@@ -690,9 +720,12 @@ fn eval_switch(cx: &mut Context, ec: &mut ExecCtx, disc: &Expr, cases: &[SwitchC
     // value replaces it, empty bodies preserve it; unlabeled break and the
     // clause-walk end both return Normal(V)
     let mut v: Option<JSValue> = None;
+    let _d_pin = cx.sticky(&d);
+    let mut v_pin: Option<StickyPin> = None;
     while idx < cases.len() {
         // `switch` absorbs unlabeled `break` ONLY — `continue` belongs to the
         // enclosing loop and bubbles; so does labeled flow for outer owners.
+        v_pin = v.as_ref().and_then(|x| cx.sticky(x));
         match run_seq_completion(cx, &mut child, &cases[idx].body) {
             Ok(Some(x)) => v = Some(x),
             Ok(None) => {}
@@ -747,6 +780,11 @@ fn completion_err(c: Completion) -> JsResult<JSValue> {
 
 fn eval_try(cx: &mut Context, ec: &mut ExecCtx, body: &Block, catch: Option<&CatchClause>, finally: Option<&Block>) -> JsResult<JSValue> {
     let mut outcome = completion_of(eval_block(cx, ec, body), cx);
+    // the pending outcome is engine-local: pin it through catch and finally
+    let mut outcome_pin = match &outcome {
+        Completion::Throw(v) | Completion::Ret(v) | Completion::Done(v) => cx.sticky(v),
+        _ => None,
+    };
     // only a *thrown* value enters `catch`; break/return flow passes through
     if let Completion::Throw(v) = &outcome {
         if let Some(c) = catch {
@@ -759,6 +797,10 @@ fn eval_try(cx: &mut Context, ec: &mut ExecCtx, body: &Block, catch: Option<&Cat
             }
             declare_let(&c.body.stmts, &env);
             outcome = completion_of(run_seq(cx, &mut child, &c.body.stmts), cx);
+            outcome_pin = match &outcome {
+                Completion::Throw(v) | Completion::Ret(v) | Completion::Done(v) => cx.sticky(v),
+                _ => None,
+            };
         }
     }
     if let Some(f) = finally {
@@ -769,6 +811,7 @@ fn eval_try(cx: &mut Context, ec: &mut ExecCtx, body: &Block, catch: Option<&Cat
         declare_let(&f.stmts, &child.env);
         let f_out = completion_of(run_seq(cx, &mut child, &f.stmts), cx);
         if !matches!(f_out, Completion::Done(_)) {
+            drop(outcome_pin);
             outcome = f_out;
         }
     }
@@ -791,6 +834,16 @@ pub fn eval_expr(cx: &mut Context, ec: &mut ExecCtx, e: &Expr) -> JsResult<JSVal
 /// base is forwarded (the latch stays set) so the parent link skips the rest
 /// of the chain.
 pub fn eval_expr_link(cx: &mut Context, ec: &mut ExecCtx, e: &Expr) -> JsResult<JSValue> {
+    // GC fires ONLY at statement ticks with expr_depth == 0: every local
+    // intermediate of a partially-evaluated expression (binary lhs, call
+    // args, literal props, spread elements) is rooted by this counter
+    cx.expr_depth += 1;
+    let r = eval_expr_link_inner(cx, ec, e);
+    cx.expr_depth -= 1;
+    r
+}
+
+fn eval_expr_link_inner(cx: &mut Context, ec: &mut ExecCtx, e: &Expr) -> JsResult<JSValue> {
     match e {
         Expr::Bool(b, _) => Ok(JSValue::from(*b)),
         Expr::Number(n, _) => Ok(JSValue::Number(*n)),
@@ -2058,6 +2111,9 @@ fn eval_export(cx: &mut Context, ec: &mut ExecCtx, decl: &crate::ast::ExportDecl
 fn eval_class(cx: &mut Context, ec: &mut ExecCtx, c: &ClassDecl) -> JsResult<JSValue> {
     let loc = c.loc;
     let mut super_v = JSValue::Undefined;
+    // ctor / prototype / element-loop methods live in engine locals across
+    // many nested eval ticks — pinned against collects
+    let mut _cls_pin: Vec<StickyPin> = Vec::new();
     if let Some(sc) = &c.super_class {
         super_v = eval_expr(cx, ec, sc)?;
         if !super_v.is_undefined() && !super_v.is_object() && !super_v.is_null() {
@@ -2117,6 +2173,8 @@ fn eval_class(cx: &mut Context, ec: &mut ExecCtx, c: &ClassDecl) -> JsResult<JSV
     });
     let ctor = cx.new_function_js((*body).clone(), Some(ctor_env.clone()), c.name.clone(), None);
     let ctor_o = ctor.as_object().unwrap();
+    _cls_pin.extend(cx.sticky(&ctor));
+    _cls_pin.extend(cx.sticky(&super_v));
     // the constructor's [[HomeObject]] is the class prototype: `super.X` in
     // its body (incl. `new super.K(...)`) resolves through it
     if let Some(po) = cx.get(ctor.clone(), JSValue::from("prototype"))?.as_object() {
@@ -2184,6 +2242,7 @@ fn eval_class(cx: &mut Context, ec: &mut ExecCtx, c: &ClassDecl) -> JsResult<JSV
                 let f = make_method(cx, ec, m, target);
                 let nm = format!("get {}", disp);
                 cx.set_anon_name(f.clone(), &nm);
+                _cls_pin.extend(cx.sticky(&f));
                 if el.is_static {
                     stat_acc.push((key, f, JSValue::Undefined));
                 } else {
@@ -2194,6 +2253,7 @@ fn eval_class(cx: &mut Context, ec: &mut ExecCtx, c: &ClassDecl) -> JsResult<JSV
                 let f = make_method(cx, ec, m, target);
                 let nm = format!("set {}", disp);
                 cx.set_anon_name(f.clone(), &nm);
+                _cls_pin.extend(cx.sticky(&f));
                 if el.is_static {
                     stat_acc.push((key, JSValue::Undefined, f));
                 } else {
