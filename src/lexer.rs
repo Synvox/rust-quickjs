@@ -15,7 +15,8 @@ use std::rc::Rc;
 
 /// Tokenize a full source into tokens (contract used by the parser).
 pub fn tokenize(src: &str) -> JsResult<Vec<Token>> {
-    Lexer { s: src.as_bytes(), i: 0, line: 1, col: 1, lf: false, toks: Vec::new(), start_line: 1, start_col: 1, start_i: 0, start_escaped: false, tmpl_head: true, interp: 0, brace_depth: 0, brace_stack: Vec::new() }.run()
+    Lexer { s: src.as_bytes(), i: 0, line: 1, col: 1, lf: false, toks: Vec::new(), start_line: 1, start_col: 1, start_i: 0, start_escaped: false,
+            str_strict_bad: false, tmpl_head: true, interp: 0, brace_depth: 0, brace_stack: Vec::new() }.run()
 }
 
 pub fn keyword_of(s: &str) -> Option<Keyword> {
@@ -55,6 +56,11 @@ struct Lexer<'a> {
     start_i: usize,
     /// identifier text for the token about to be emitted carried a `\u` escape
     start_escaped: bool,
+    /// the string literal being scanned contains a Annex B legacy octal
+    /// escape (`\1`..`\7`, `\0`+digit) or a NonEscapeCharacter `\8`/`\9`:
+    /// legal sloppy, SyntaxError under strict (the PARSER enforces — strict
+    /// is only known at directive-prologue time)
+    str_strict_bad: bool,
     /// next template chunk starts a literal (head:true)
     tmpl_head: bool,
     /// number of open `${ ... }` interpolations (nesting-aware)
@@ -140,12 +146,14 @@ impl<'a> Lexer<'a> {
     fn mk(&mut self, kind: TokenKind) {
         let escaped = self.start_escaped;
         self.start_escaped = false;
+        let sbad = std::mem::replace(&mut self.str_strict_bad, false);
         self.toks.push(Token {
             kind,
             loc: Loc { line: self.start_line, col: self.start_col },
             lf: self.lf,
             escaped,
             octal: false,
+            str_strict_bad: sbad,
             start: self.start_i as u32,
             end: self.i as u32,
         });
@@ -670,6 +678,12 @@ impl<'a> Lexer<'a> {
                     return Ok(());
                 }
                 // legacy octal escape
+                // spec StrictLegacyOctalEscapeSequence: `\0` ALONE is the
+                // NULL character and stays legal in strict mode; `\1`..`\7`
+                // or `\0`+digit is flagged strict-illegal
+                if b != b'0' || matches!(self.ch(), Some(b'0'..=b'9')) {
+                    self.str_strict_bad = true;
+                }
                 let mut v: u32 = (b - b'0') as u32;
                 while v < 0o400 {
                     match self.ch() {
@@ -690,6 +704,9 @@ impl<'a> Lexer<'a> {
                     // no cooked value for `\8` / `\9` in a template literal
                     return Err(self.err("invalid escape sequence in template"));
                 }
+                // StrictNonEscapeCharacter: `\8`/`\9` are NonEscapeCharacters
+                // (identity escape) in sloppy strings, SyntaxError in strict
+                self.str_strict_bad = true;
                 out.push(b as u16);
             }
             c if c >= 0x80 => {

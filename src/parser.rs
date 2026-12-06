@@ -223,7 +223,7 @@ struct PrivFrame {
 impl<'a> Parser<'a> {
     fn new(cx: &'a mut Context, mut t: Vec<Token>) -> Parser<'a> {
         if t.is_empty() {
-            t.push(Token { kind: TokenKind::EOF, loc: Loc::UNKNOWN, lf: false, escaped: false, octal: false, start: 0, end: 0 });
+            t.push(Token { kind: TokenKind::EOF, loc: Loc::UNKNOWN, lf: false, escaped: false, octal: false, str_strict_bad: false, start: 0, end: 0 });
         }
         Parser { cx, t, p: 0, strict: false, depth: Rc::new(std::cell::Cell::new(0)), no_in: false, has_with: false, priv_scopes: Vec::new(), home: Vec::new(), ctor: Vec::new(), cur_derived: false, in_gen: false, is_module: false, in_fnc: false, mod_item: false }
     }
@@ -1873,6 +1873,7 @@ impl<'a> Parser<'a> {
     fn primary(&mut self) -> JsResult<Expr> {
         let _d = self.enter()?;
         let tk = self.cur().clone();
+        let str_bad = tk.str_strict_bad;
         match tk.kind {
             TokenKind::Number(n) => {
                 self.reject_octal(&tk)?;
@@ -1880,6 +1881,10 @@ impl<'a> Parser<'a> {
                 Ok(Expr::Number(n, tk.loc))
             }
             TokenKind::Str(s) => {
+                // Annex B legacy escapes (`\1`, `\8`…): strict code rejects
+                if self.strict && str_bad {
+                    return Err(self.syn_at("octal escape sequences are forbidden in strict mode", tk.loc));
+                }
                 // `12n` (BigInt) arrives here as Str("12n") - kept verbatim.
                 self.p += 1;
                 Ok(Expr::Str(s, tk.loc))
@@ -2096,9 +2101,17 @@ impl<'a> Parser<'a> {
         Ok(())
     }
 
+    fn reject_str_octal(&self, tk: &Token) -> JsResult<()> {
+        if self.strict && tk.str_strict_bad {
+            return Err(self.syn_at("octal escape sequences are forbidden in strict mode", tk.loc));
+        }
+        Ok(())
+    }
+
     fn prop_key(&mut self) -> JsResult<PropKey> {
         let _d = self.enter()?;
         let tk = self.cur().clone();
+        let str_bad = tk.str_strict_bad;
         match tk.kind {
             TokenKind::LBracket => {
                 self.p += 1;
@@ -2109,6 +2122,9 @@ impl<'a> Parser<'a> {
                 Ok(PropKey::Computed(e))
             }
             TokenKind::Str(s) => {
+                if self.strict && str_bad {
+                    return Err(self.syn_at("octal escape sequences are forbidden in strict mode", tk.loc));
+                }
                 self.p += 1;
                 Ok(PropKey::Str(s))
             }

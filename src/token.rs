@@ -323,6 +323,11 @@ pub struct Token {
     /// zero-led integer literal (Annex B LegacyOctalIntegerLiteral or the
     /// nonoctal `0`-prefixed decimal): legal sloppy, SyntaxError strict
     pub octal: bool,
+    /// string literal whose escapes include a StrictNumericEscape (`\1`..
+    /// `\7`, `\0`+digit) or StrictNonEscapeCharacter (`\8`/`\9`): legal
+    /// sloppy (Annex B), SyntaxError once the enclosing code is strict —
+    /// the parser enforces at directive-prologue / strict-consume time
+    pub str_strict_bad: bool,
     /// first byte offset of the token in its source (inclusive).
     pub start: u32,
     /// one past the last byte of the token (exclusive).
