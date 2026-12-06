@@ -126,7 +126,11 @@ pub fn eval_stmt(cx: &mut Context, ec: &mut ExecCtx, st: &Stmt) -> JsResult<JSVa
 
 fn eval_stmt_inner(cx: &mut Context, ec: &mut ExecCtx, st: &Stmt) -> JsResult<JSValue> {
     match st {
-        Stmt::Expr { expr, .. } => eval_expr(cx, ec, expr),
+        Stmt::Expr { expr, .. } => {
+            let v = eval_expr(cx, ec, expr)?;
+            *ec.eval_ret.borrow_mut() = v.clone();
+            Ok(v)
+        }
         Stmt::Block(b) => eval_block(cx, ec, b),
         Stmt::Empty(_) | Stmt::Debugger(_) => Ok(JSValue::Undefined),
         Stmt::Var { decls, kind, .. } => {
@@ -134,16 +138,21 @@ fn eval_stmt_inner(cx: &mut Context, ec: &mut ExecCtx, st: &Stmt) -> JsResult<JS
             Ok(JSValue::Undefined)
         }
         Stmt::If { cond, then, els, .. } => {
+            // head reset (ng set_eval_ret_undefined): a branch that completes
+            // without publishing leaves the if's value at undefined
+            *ec.eval_ret.borrow_mut() = JSValue::Undefined;
             if Context::to_boolean(eval_expr(cx, ec, cond)?) {
-                eval_stmt(cx, ec, then)
+                eval_stmt(cx, ec, then)?;
             } else if let Some(e) = els {
-                eval_stmt(cx, ec, e)
-            } else {
-                Ok(JSValue::Undefined)
+                eval_stmt(cx, ec, e)?;
             }
+            Ok(ec.eval_ret.borrow().clone())
         }
         Stmt::While { cond, body, .. } => {
             let (mut child, mine) = loop_child(ec);
+            // V lives in the shared eval_ret slot the body publishes into;
+            // the head reset is the loop's single `V = empty` marker
+            *child.eval_ret.borrow_mut() = JSValue::Undefined;
             loop {
                 if !Context::to_boolean(eval_expr(cx, &mut child, cond)?) {
                     break;
@@ -158,10 +167,12 @@ fn eval_stmt_inner(cx: &mut Context, ec: &mut ExecCtx, st: &Stmt) -> JsResult<JS
                     Err(e) => return Err(e),
                 }
             }
-            Ok(JSValue::Undefined)
+            let rv = child.eval_ret.borrow().clone();
+            Ok(rv)
         }
         Stmt::DoWhile { body, cond, .. } => {
             let (mut child, mine) = loop_child(ec);
+            *child.eval_ret.borrow_mut() = JSValue::Undefined;
             loop {
                 match eval_stmt(cx, &mut child, body) {
                     Ok(_) => {}
@@ -176,7 +187,8 @@ fn eval_stmt_inner(cx: &mut Context, ec: &mut ExecCtx, st: &Stmt) -> JsResult<JS
                     break;
                 }
             }
-            Ok(JSValue::Undefined)
+            let rv = child.eval_ret.borrow().clone();
+            Ok(rv)
         }
         Stmt::For(f) => eval_for(cx, ec, f),
         Stmt::Continue { label, .. } => Err(JsError::Flow(Flow::Continue(label.clone()))),
@@ -204,7 +216,7 @@ fn eval_stmt_inner(cx: &mut Context, ec: &mut ExecCtx, st: &Stmt) -> JsResult<JS
                 // only `break <label>` targets the label; an unlabeled `break`
                 // belongs to the innermost enclosing loop and bubbles up
                 // (bug741: `while (i < 3) label: { break }` exits the loop)
-                Err(JsError::Flow(Flow::Break(t))) if t.as_ref() == Some(label) => Ok(JSValue::Undefined),
+                Err(JsError::Flow(Flow::Break(t))) if t.as_ref() == Some(label) => { let rv = child.eval_ret.borrow().clone(); Ok(rv) }
                 Err(JsError::Flow(f)) => Err(JsError::Flow(f)),
                 Err(e) => return Err(e),
             }
@@ -226,7 +238,10 @@ fn eval_stmt_inner(cx: &mut Context, ec: &mut ExecCtx, st: &Stmt) -> JsResult<JS
             let o = cx.to_object(ov)?;
             let mut child = ec.clone();
             child.env = Environment::with_scope(Some(ec.env.clone()), o);
-            eval_stmt(cx, &mut child, body)
+            *child.eval_ret.borrow_mut() = JSValue::Undefined;
+            eval_stmt(cx, &mut child, body)?;
+            let rv = child.eval_ret.borrow().clone();
+            Ok(rv)
         }
         // static module syntax is linked by the module loader, not evaluated
         Stmt::Import { .. } => Ok(JSValue::Undefined),
@@ -293,27 +308,21 @@ fn eval_block(cx: &mut Context, ec: &mut ExecCtx, b: &Block) -> JsResult<JSValue
 
 /// Evaluate statements in order, yielding the last completion value.
 fn run_seq(cx: &mut Context, ec: &mut ExecCtx, stmts: &[Stmt]) -> JsResult<JSValue> {
-    let mut last = JSValue::Undefined;
-    let mut pin = None;
     for st in stmts {
-        pin = cx.sticky(&last).or(None);
-        last = eval_stmt(cx, ec, st)?;
+        eval_stmt(cx, ec, st)?;
     }
-    drop(pin);
-    Ok(last)
+    // the frame's completion value is the shared eval_ret slot: expression
+    // statements publish into it; declarations and empty statements leave it
+    Ok(ec.eval_ret.borrow().clone())
 }
 
 /// StatementList completion with the spec's *empty* distinction: `None` for
 /// an empty list (spec V = «empty»), `Some(v)` for the last body value.
 fn run_seq_completion(cx: &mut Context, ec: &mut ExecCtx, stmts: &[Stmt]) -> Result<Option<JSValue>, JsError> {
-    let mut last: Option<JSValue> = None;
-    let mut pin = None;
     for st in stmts {
-        pin = last.as_ref().and_then(|v| cx.sticky(v));
-        last = Some(eval_stmt(cx, ec, st)?);
+        eval_stmt(cx, ec, st)?;
     }
-    drop(pin);
-    Ok(last)
+    Ok(Some(ec.eval_ret.borrow().clone()))
 }
 
 fn kind_slot(kind: VarKind) -> SlotKind {
@@ -435,6 +444,8 @@ fn eval_for(cx: &mut Context, ec: &mut ExecCtx, f: &ForStmt) -> JsResult<JSValue
         return Err(JsError::type_err("`for await` unsupported (no async iteration)"));
     }
     if let Some((target, iter_expr)) = &f.enumerate {
+        // ng 'for' head reset (shared slot); the enumeration completes with it
+        *ec.eval_ret.borrow_mut() = JSValue::Undefined;
         return if f.is_of {
             let src = eval_expr(cx, ec, iter_expr)?;
             let rec = cx.get_iterator_record(src)?;
@@ -492,6 +503,7 @@ fn eval_for(cx: &mut Context, ec: &mut ExecCtx, f: &ForStmt) -> JsResult<JSValue
         child.env = base;
         let mine = child.labels.pop().flatten();
         let labels = child.labels.clone();
+        *child.eval_ret.borrow_mut() = JSValue::Undefined;
         loop {
             child.labels.clone_from(&labels);
             if let Some(t) = &f.test {
@@ -512,9 +524,10 @@ fn eval_for(cx: &mut Context, ec: &mut ExecCtx, f: &ForStmt) -> JsResult<JSValue
                 eval_expr(cx, &mut child, u)?;
             }
         }
-        return Ok(JSValue::Undefined);
+        return Ok(child.eval_ret.borrow().clone());
     }
     let mut prev = base.clone();
+    *ec.eval_ret.borrow_mut() = JSValue::Undefined;
     loop {
         let (mut child, mine) = loop_child(ec);
         // per-iteration binding: a fresh copy so closures capture *this*
@@ -547,7 +560,7 @@ fn eval_for(cx: &mut Context, ec: &mut ExecCtx, f: &ForStmt) -> JsResult<JSValue
         }
         prev = next;
     }
-    Ok(JSValue::Undefined)
+    Ok(ec.eval_ret.borrow().clone())
 }
 
 /// CreatePerIterationEnvironment: a fresh env seeded with the loop head's
@@ -665,7 +678,7 @@ fn run_enumeration(cx: &mut Context, ec: &mut ExecCtx, target: &AssignTarget, bo
     if let Some(fl) = bubbled {
         return Err(JsError::Flow(fl));
     }
-    Ok(JSValue::Undefined)
+    Ok(ec.eval_ret.borrow().clone())
 }
 
 /// Bind a loop / catch head value into the current iteration env.
@@ -688,6 +701,10 @@ fn bind_head_value(cx: &mut Context, ec: &mut ExecCtx, target: &AssignTarget, v:
 // ——— switch ———
 
 fn eval_switch(cx: &mut Context, ec: &mut ExecCtx, disc: &Expr, cases: &[SwitchCase]) -> JsResult<JSValue> {
+    // head reset runs on EVERY path (ng emits set_eval_ret_undefined right
+    // after `switch`, before the discriminant): even a switch that matches
+    // no clause completes empty
+    *ec.eval_ret.borrow_mut() = JSValue::Undefined;
     let d = eval_expr(cx, ec, disc)?;
     // one lexical scope shared by all case bodies (spec's switch scope)
     let env = Environment::new(Some(ec.env.clone()), false);
@@ -716,26 +733,25 @@ fn eval_switch(cx: &mut Context, ec: &mut ExecCtx, disc: &Expr, cases: &[SwitchC
     let mut child = ec.clone();
     child.env = env;
     let mut idx = first;
-    // spec 14.11 CaseBlockEvaluation: V = empty; each executed clause body's
-    // value replaces it, empty bodies preserve it; unlabeled break and the
-    // clause-walk end both return Normal(V)
-    let mut v: Option<JSValue> = None;
+    // spec 14.11 CaseBlockEvaluation: V = empty (head reset); each executed
+    // clause body's expression statements publish into the shared eval_ret
+    // slot, empty bodies preserve it; unlabeled break and the clause-walk
+    // end both complete with V
     let _d_pin = cx.sticky(&d);
-    let mut v_pin: Option<StickyPin> = None;
     while idx < cases.len() {
         // `switch` absorbs unlabeled `break` ONLY — `continue` belongs to the
-        // enclosing loop and bubbles; so does labeled flow for outer owners.
-        v_pin = v.as_ref().and_then(|x| cx.sticky(x));
-        match run_seq_completion(cx, &mut child, &cases[idx].body) {
-            Ok(Some(x)) => v = Some(x),
-            Ok(None) => {}
+        // enclosing loop and bubbles; so does labeled flow for outer owners
+        // (bubbled flows leave the slot for that owner to read).
+        match run_seq(cx, &mut child, &cases[idx].body) {
+            Ok(_) => {}
             Err(JsError::Flow(Flow::Break(None))) => break,
             Err(JsError::Flow(f)) => return Err(JsError::Flow(f)),
             Err(e) => return Err(e),
         }
         idx += 1;
     }
-    Ok(v.unwrap_or(JSValue::Undefined))
+    let rv = child.eval_ret.borrow().clone();
+    Ok(rv)
 }
 
 // ——— try / catch / finally ———
@@ -779,6 +795,9 @@ fn completion_err(c: Completion) -> JsResult<JSValue> {
 }
 
 fn eval_try(cx: &mut Context, ec: &mut ExecCtx, body: &Block, catch: Option<&CatchClause>, finally: Option<&Block>) -> JsResult<JSValue> {
+    // ng set_eval_ret_undefined at the `try` head: a body that publishes
+    // nothing leaves the try's value empty, not the outer accumulator
+    *ec.eval_ret.borrow_mut() = JSValue::Undefined;
     let mut outcome = completion_of(eval_block(cx, ec, body), cx);
     // the pending outcome is engine-local: pin it through catch and finally
     let mut outcome_pin = match &outcome {
@@ -804,12 +823,18 @@ fn eval_try(cx: &mut Context, ec: &mut ExecCtx, body: &Block, catch: Option<&Cat
         }
     }
     if let Some(f) = finally {
-        // finally always runs; a non-trivial completion from it wins
+        // finally always runs; a non-trivial completion from it wins. Its
+        // expression statements write into eval_ret but ng *restores* the
+        // body/catch value afterwards (`finally` updates eval_ret only if
+        // not a normal termination), so the slot is saved and put back.
         let mut child = ec.clone();
         child.env = Environment::new(Some(ec.env.clone()), false);
         hoist_var_scope(cx, &f.stmts, &var_scope(&child.env));
         declare_let(&f.stmts, &child.env);
+        let saved = child.eval_ret.borrow().clone();
+        *child.eval_ret.borrow_mut() = JSValue::Undefined;
         let f_out = completion_of(run_seq(cx, &mut child, &f.stmts), cx);
+        *child.eval_ret.borrow_mut() = saved;
         if !matches!(f_out, Completion::Done(_)) {
             drop(outcome_pin);
             outcome = f_out;
@@ -1822,15 +1847,16 @@ fn direct_eval_inner(cx: &mut Context, ec: &mut ExecCtx, src: &str) -> JsResult<
     // eval'd code runs in the *caller's* function frame (quickjs): `home`
     // (`super`), strictness and the frame-name for stack rows carry over.
     ec2.cur_func = ec.cur_func.clone();
-    let mut result = JSValue::Undefined;
     for st in &program.stmts {
         match eval_stmt(cx, &mut ec2, st) {
-            Ok(v) => result = v,
+            Ok(_) => {}
             Err(JsError::Flow(Flow::Throw(v))) => return Err(JsError::Throw(crate::error::Thrown(v))),
             Err(e) => return Err(e),
         }
     }
-    Ok(result)
+    // eval()'s completion is the eval_ret slot (spec 19.2.1.1.6)
+    let rv = ec2.eval_ret.borrow().clone();
+    Ok(rv)
 }
 
 /// `super.m` / `super[k]`: OrdinaryGet on the home object's prototype, with

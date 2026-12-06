@@ -350,11 +350,17 @@ pub struct ExecCtx {
     pub is_async: bool,
     /// active labeled loops (innermost last)
     pub labels: Vec<Option<Atom>>,
+    /// shared completion-value slot (quickjs `eval_ret`, one per function
+    /// frame): expression statements write it; `if`/loop/`switch`/`with`
+    /// heads reset it to undefined; loops/switch/labeled blocks complete
+    /// with its current content. Rc so every child ExecCtx of the same
+    /// frame reads and updates the same slot.
+    pub eval_ret: Rc<RefCell<JSValue>>,
 }
 
 impl ExecCtx {
     pub fn new(env: Rc<Environment>, this: JSValue) -> ExecCtx {
-        ExecCtx { env, this, new_target: JSValue::Undefined, cur_func: None, in_strict: false, is_generator: false, is_async: false, labels: Vec::new() }
+        ExecCtx { env, this, new_target: JSValue::Undefined, cur_func: None, in_strict: false, is_generator: false, is_async: false, labels: Vec::new(), eval_ret: Rc::new(RefCell::new(JSValue::Undefined)) }
     }
 }
 
@@ -844,10 +850,10 @@ pub fn eval_program(cx: &mut Context, program: &Program) -> JsResult<JSValue> {
         cx.tick_frame(st_loc(st));
         result_pin = cx.sticky(&result);
         match eval_stmt(cx, &mut ec, st) {
-            Ok(v) => result = v,
+            Ok(_) => {}
             Err(JsError::Flow(f)) => match f {
                 Flow::Return(v) => {
-                    result = v;
+                    *ec.eval_ret.borrow_mut() = v;
                     break;
                 }
                 Flow::Throw(v) => return Err(JsError::Throw(crate::error::Thrown(v))),
@@ -857,7 +863,9 @@ pub fn eval_program(cx: &mut Context, program: &Program) -> JsResult<JSValue> {
         }
     }
     cx.run_jobs()?;
-    Ok(result)
+    // script completion is the eval_ret slot (ng parity: `3;var x` ⇒ 3)
+    let rv = ec.eval_ret.borrow().clone();
+    Ok(rv)
 }
 
 /// Hoist `var` and function declarations into the nearest var scope.

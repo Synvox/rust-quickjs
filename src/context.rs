@@ -2765,6 +2765,7 @@ impl Context {
         for ec in self.ec_scratch.iter() {
             self.root_push(&mut work, &ec.this);
             self.root_push(&mut work, &ec.new_target);
+            self.root_push(&mut work, &ec.eval_ret.borrow());
             if let Some(f) = ec.cur_func {
                 work.push(f);
             }
