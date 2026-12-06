@@ -282,6 +282,15 @@ pub struct PropMap {
     rr: std::cell::Cell<usize>,
 }
 
+/// Weak-map key liveness probe for the GC: a key counts as live only if
+/// its slot is allocated AND marked (reachable from the roots).
+fn is_symbol_or_object_live(v: JSValue, h: &Heap) -> bool {
+    match v {
+        JSValue::Object(o) | JSValue::Symbol(o) => !matches!(h.get(o), None | Some(ObjectData::Dead)) && h.marked(o),
+        _ => false,
+    }
+}
+
 impl PropMap {
     pub fn new() -> PropMap {
         PropMap::default()
@@ -448,6 +457,22 @@ impl PropMap {
     pub fn iter(&self) -> impl Iterator<Item = (PropKey, &Prop)> {
         self.entries.iter().flatten().map(|(k, p)| (k.clone(), p))
     }
+
+    /// push every object/symbol this map references (keys + values)
+    pub fn gc_push(&self, out: &mut Vec<JSObject>) {
+        for (k, p) in self.entries.iter().flatten() {
+            if let PropKey::Symbol(o) = k {
+                out.push(*o);
+            }
+            match p {
+                Prop::Data { value, .. } => value.gc_push(out),
+                Prop::Accessor { get, set, .. } => {
+                    get.gc_push(out);
+                    set.gc_push(out);
+                }
+            }
+        }
+    }
 }
 
 // ——— object data shapes ———
@@ -552,6 +577,24 @@ pub struct FnData {
     pub src: Option<Rc<FnSpan>>,
 }
 
+impl FnData {
+    /// NOTE: `env` is walked by the Context-level collector (Rc graph).
+    pub fn gc_push(&self, out: &mut Vec<JSObject>) {
+        if let Some(p) = self.proto_obj {
+            out.push(p);
+        }
+        if let Some(h) = self.home {
+            out.push(h);
+        }
+        if let Some(v) = &self.arrow_this {
+            v.gc_push(out);
+        }
+        if let Some(v) = &self.arrow_nt {
+            v.gc_push(out);
+        }
+    }
+}
+
 /// A function's definition site inside its source text: `src` owns (or
 /// shares) the full text of the script; `span` is the byte range of the
 /// whole function definition. `file` is the script's name for stack rows.
@@ -573,6 +616,14 @@ pub struct ArrayData {
     pub length: u32,
     /// sorted ascending; every entry is `< elems.len()`
     pub holes: Vec<u32>,
+}
+
+impl ArrayData {
+    pub fn gc_push(&self, out: &mut Vec<JSObject>) {
+        for e in self.elems.iter() {
+            e.gc_push(out);
+        }
+    }
 }
 
 /// Cap on how many virtual holes a single operation may materialize into
@@ -744,6 +795,25 @@ pub struct PromiseData {
     pub reactions: Vec<Reaction>,
 }
 
+impl PromiseData {
+    pub fn gc_push(&self, out: &mut Vec<JSObject>) {
+        self.result.gc_push(out);
+        for r in &self.reactions {
+            r.gc_push(out);
+        }
+    }
+}
+
+impl Reaction {
+    pub fn gc_push(&self, out: &mut Vec<JSObject>) {
+        self.on_fulfilled.gc_push(out);
+        self.on_rejected.gc_push(out);
+        self.capability_promise.gc_push(out);
+        self.resolve.gc_push(out);
+        self.reject.gc_push(out);
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Reaction {
     pub on_fulfilled: JSValue,
@@ -839,28 +909,62 @@ impl Shape {
     }
 }
 
-/// The heap: slots + generations.
+/// The heap: slots + generations + GC mark bits.
 #[derive(Debug, Default)]
 pub struct Heap {
     slots: Vec<ObjectData>,
     gens: Vec<u32>,
     free: Vec<u32>,
+    /// mark bits (parallel to `slots`): alloc sets true, sweep of an
+    /// unmarked slot frees it and clears; a collect cycle resets all to
+    /// false before re-marking from the roots
+    marks: Vec<bool>,
+    /// live (allocated, non-Dead) slot count
+    pub live: usize,
 }
 
 impl Heap {
     pub fn alloc(&mut self, data: ObjectData) -> JSObject {
+        self.live += 1;
         match self.free.pop() {
             Some(i) => {
                 self.gens[i as usize] += 1;
                 self.slots[i as usize] = data;
+                self.marks[i as usize] = true;
                 JSObject { idx: i, gen: self.gens[i as usize] }
             }
             None => {
                 self.slots.push(data);
                 self.gens.push(0);
+                self.marks.push(true);
                 JSObject { idx: (self.slots.len() - 1) as u32, gen: 0 }
             }
         }
+    }
+
+    #[inline]
+    pub fn mark(&mut self, o: JSObject) {
+        self.marks[o.idx as usize] = true;
+    }
+
+    #[inline]
+    pub fn marked(&self, o: JSObject) -> bool {
+        self.marks[o.idx as usize]
+    }
+
+    /// reset every mark bit before a mark cycle
+    pub fn unmark_all(&mut self) {
+        for m in self.marks.iter_mut() {
+            *m = false;
+        }
+    }
+
+    /// slot handles of every LIVE slot (the sweep candidate list)
+    pub fn live_handles(&self) -> Vec<JSObject> {
+        (0..self.slots.len())
+            .filter(|i| !matches!(self.slots[*i], ObjectData::Dead))
+            .map(|i| JSObject { idx: i as u32, gen: self.gens[i] })
+            .collect()
     }
 
     #[inline]
@@ -888,9 +992,122 @@ impl Heap {
 
     pub fn free(&mut self, o: JSObject) {
         if let Some(s) = self.get_mut(o) {
+            if matches!(s, ObjectData::Dead) {
+                return;
+            }
             *s = ObjectData::Dead;
+            self.live -= 1;
             self.gens[o.idx as usize] += 1;
+            self.marks[o.idx as usize] = false;
             self.free.push(o.idx);
+        }
+    }
+
+    /// Push every object/symbol handle this slot references onto `out`
+    /// (the GC worklist). Rc<Environment> references are walked by the
+    /// caller (context lives outside the heap module).
+    pub fn walk(&self, o: JSObject, out: &mut Vec<JSObject>) {
+        let Some(d) = self.get(o) else { return };
+        match d {
+            ObjectData::Ordinary { proto, props, .. } => {
+                if let Some(p) = proto {
+                    out.push(*p);
+                }
+                props.gc_push(out);
+            }
+            ObjectData::Array { proto, props, data, .. } => {
+                if let Some(p) = proto {
+                    out.push(*p);
+                }
+                props.gc_push(out);
+                data.gc_push(out);
+            }
+            ObjectData::Function { proto, props, func, .. } => {
+                if let Some(p) = proto {
+                    out.push(*p);
+                }
+                props.gc_push(out);
+                func.gc_push(out);
+            }
+            ObjectData::Error { proto, props, .. }
+            | ObjectData::Date { proto, props, .. } => {
+                if let Some(p) = proto {
+                    out.push(*p);
+                }
+                props.gc_push(out);
+            }
+            ObjectData::Wrapper { proto, props, prim, .. } => {
+                if let Some(p) = proto {
+                    out.push(*p);
+                }
+                props.gc_push(out);
+                prim.gc_push(out);
+            }
+            ObjectData::SymbolObj { proto, .. } => out.push(*proto),
+            ObjectData::RegExp { proto, props, .. } => {
+                if let Some(p) = proto {
+                    out.push(*p);
+                }
+                props.gc_push(out);
+            }
+            ObjectData::Map { proto, props, entries, .. } => {
+                if let Some(p) = proto {
+                    out.push(*p);
+                }
+                props.gc_push(out);
+                for e in entries.iter().flatten() {
+                    e.0.gc_push(out);
+                    e.1.gc_push(out);
+                }
+            }
+            ObjectData::Set { proto, props, entries, .. } => {
+                if let Some(p) = proto {
+                    out.push(*p);
+                }
+                props.gc_push(out);
+                for e in entries.iter().flatten() {
+                    e.gc_push(out);
+                }
+            }
+            ObjectData::Weak { proto, props, wmap, .. } => {
+                if let Some(p) = proto {
+                    out.push(*p);
+                }
+                props.gc_push(out);
+                // weak semantics: keys stay weak (never marked); a value
+                // lives exactly as long as its key is reachable elsewhere —
+                // marked keys keep their pair value alive
+                for (k, v) in wmap.iter() {
+                    if is_symbol_or_object_live(k.clone(), self) {
+                        v.gc_push(out);
+                    }
+                }
+            }
+            ObjectData::ArrayBuffer { proto, props, .. } => {
+                if let Some(p) = proto {
+                    out.push(*p);
+                }
+                props.gc_push(out);
+            }
+            ObjectData::TypedArray { proto, props, view, .. } | ObjectData::DataView { proto, props, view, .. } => {
+                if let Some(p) = proto {
+                    out.push(*p);
+                }
+                props.gc_push(out);
+                out.push(view.buffer);
+            }
+            ObjectData::Promise { proto, props, promise, .. } => {
+                if let Some(p) = proto {
+                    out.push(*p);
+                }
+                props.gc_push(out);
+                promise.gc_push(out);
+            }
+            ObjectData::Proxy { target, handler, .. } => {
+                out.push(*target);
+                out.push(*handler);
+            }
+            ObjectData::Dead => {}
         }
     }
 
@@ -1030,12 +1247,16 @@ mod tests {
     #[test]
     fn heap_generation_recycles() {
         let mut h = Heap::default();
-        let a = h.alloc(ObjectData::Dead);
+        let live = || ObjectData::Ordinary { shape: Shape::new(ObjKind::Ordinary, Atom::from("Object")), proto: None, props: PropMap::new() };
+        let a = h.alloc(live());
+        assert_eq!(h.live, 1);
         h.free(a);
-        let b = h.alloc(ObjectData::Dead);
+        assert_eq!(h.live, 0);
+        let b = h.alloc(live());
         assert_eq!(a.idx, b.idx);
         assert_ne!(a.gen, b.gen);
         assert!(h.get(a).is_none());
         assert!(h.get(b).is_some());
+        assert_eq!(h.live, 1);
     }
 }

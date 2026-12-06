@@ -225,6 +225,15 @@ pub enum JSValue {
 }
 
 impl JSValue {
+    /// GC trace: object/symbol payloads are heap edges
+    #[inline]
+    pub fn gc_push(&self, out: &mut Vec<crate::object::JSObject>) {
+        match self {
+            JSValue::Object(o) | JSValue::Symbol(o) => out.push(*o),
+            _ => {}
+        }
+    }
+
     pub const UNDEFINED: JSValue = JSValue::Undefined;
     pub const NULL: JSValue = JSValue::Null;
     pub const NAN: JSValue = JSValue::Number(f64::NAN);

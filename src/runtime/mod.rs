@@ -426,10 +426,33 @@ fn ns_star_getter(cx: &mut Context, _this: JSValue, _args: &[JSValue], f: JSObje
 
 /// Module namespace object: getter accessors over the live module env
 /// (cycles: bindings are live, visible once initialized).
-fn make_namespace(cx: &mut Context, program: &Program, env: &Rc<Environment>) -> JSValue {
+fn make_namespace(cx: &mut Context, program: &Program, env: &Rc<Environment>, shell: bool) -> JSValue {
     let ns = cx.new_plain();
     let o = ns.as_object().unwrap();
     cx.define_value(o, PropKey::Atom(Atom::from("$ns")), JSValue::Bool(true), PropFlags::HIDDEN);
+    if shell {
+        return ns;
+    }
+    populate_namespace(cx, &ns, program, env);
+    ns
+}
+
+/// The resolved `export * from "src"` path of a namespace, if any —
+/// recorded at populate time so a BFS expansion can step transitively.
+fn ns_star_src(cx: &Context, ns: JSObject) -> Option<Rc<str>> {
+    match cx.heap.own_prop(ns, &PropKey::Atom(Atom::from("$starPath"))) {
+        Some(Prop::Data { value: JSValue::Str(s), .. }) => Some(s.rc().clone()),
+        _ => None,
+    }
+}
+
+/// Define this module's OWN export accessors (+ the `export *` expansion)
+/// on a namespace object. Star expansion is BFS with a visited set: a
+/// circular `export *` graph terminates, re-exported names are added once
+/// (first definition wins), `default` is excluded from star, and a key the
+/// namespace already owns is never overwritten (local > star order).
+fn populate_namespace(cx: &mut Context, ns: &JSValue, program: &Program, env: &Rc<Environment>) {
+    let o = ns.as_object().unwrap();
     let mut declared: Vec<(Atom, Atom)> = Vec::new(); // (local, exported)
     let mut star_source: Option<Rc<str>> = None;
     let mut has_default = false;
@@ -481,34 +504,44 @@ fn make_namespace(cx: &mut Context, program: &Program, env: &Rc<Environment>) ->
     }
     if let Some(src) = star_source {
         let fname = cx.filename.clone();
-        let path = resolve_module_path(cx, &fname, &src);
-        let src_ns = match link_namespace(cx, &path) {
-            Ok(v) => v,
-            Err(e) => {
-                eprintln!("warning: export * from \"{}\": {}", src, e);
-                return ns;
+        let star_path = resolve_module_path(cx, &fname, &src);
+        cx.define_value(o, PropKey::Atom(Atom::from("$starPath")), JSValue::Str(JsStr::new(star_path.clone())), PropFlags::HIDDEN);
+        let mut visited: std::collections::HashSet<Rc<str>> = std::collections::HashSet::new();
+        visited.insert(cx.filename.clone());
+        let mut queue: std::collections::VecDeque<Rc<str>> = std::collections::VecDeque::new();
+        queue.push_back(star_path.clone());
+        while let Some(path) = queue.pop_front() {
+            if !visited.insert(path.clone()) {
+                continue;
             }
-        };
-        if let Some(so) = src_ns.as_object() {
+            let src_ns = match link_namespace(cx, &path) {
+                Ok(v) => v,
+                Err(e) => {
+                    eprintln!("warning: export * from \"{}\": {}", src, e);
+                    continue;
+                }
+            };
+            let Some(so) = src_ns.as_object() else { continue };
+            // transitively re-exported star sources queued by that module
+            if let Some(inner) = ns_star_src(cx, so) {
+                queue.push_back(inner);
+            }
             let keys = cx.own_keys(so);
             for k in keys {
                 if let JSValue::Str(s) = &k {
-                    if &**s == "$ns" {
+                    if &**s == "$ns" || &**s == "default" || &**s == "$starSrc" {
                         continue;
                     }
                     let ki = PropKey::Atom(cx.intern(s));
-                    let exists = cx.heap.own_prop(o, &ki).is_some();
-                    if exists {
+                    if cx.heap.own_prop(o, &ki).is_some() {
                         continue;
                     }
-                    let g = cx.new_native_fn_with_home("get", 0, ns_star_getter, JSValue::Str(s.clone()), src_ns.as_object().unwrap());
-                    let kk = PropKey::Atom(cx.intern(s));
-                    cx.define_accessor(o, kk, g, JSValue::Undefined, PropFlags { writable: false, enumerable: true, configurable: false });
+                    let g = cx.new_native_fn_with_home("get", 0, ns_star_getter, JSValue::Str(s.clone()), so);
+                    cx.define_accessor(o, ki, g, JSValue::Undefined, PropFlags { writable: false, enumerable: true, configurable: false });
                 }
             }
         }
     }
-    ns
 }
 
 /// Resolve a module specifier relative to `from` (file path).
@@ -545,13 +578,17 @@ fn instantiate_module(cx: &mut Context, program: &Program, filename: &str) -> Js
         return Ok(ns.clone());
     }
     if cx.link_stack.iter().any(|f| &**f == filename) {
-        // cycle: the in-flight instantiation owns the live env
+        // cycle: the in-flight instantiation owns the namespace — return
+        // its shell (re-linking it here would recurse through `export *`)
+        if let Some(ns) = cx.module_cache.get(filename) {
+            return Ok(ns.clone());
+        }
         let env = cx.module_envs.get(filename).cloned().unwrap_or_else(|| {
             let fresh = Environment::new(None, true);
             hoist_var_scope(cx, &program.stmts, &fresh);
             fresh
         });
-        return Ok(make_namespace(cx, program, &env));
+        return Ok(make_namespace(cx, program, &env, false));
     }
     let prev_file = cx.filename.clone();
     let prev_strict = cx.strict;
@@ -559,6 +596,11 @@ fn instantiate_module(cx: &mut Context, program: &Program, filename: &str) -> Js
     cx.strict = true;
     let r = (|cx: &mut Context| -> JsResult<JSValue> {
         let env = Environment::new(None, true);
+        // shell first: `export *` (possibly of a cycle back to this very
+        // module) re-enters link_namespace and must find the cache entry —
+        // the SAME object populate_namespace later fills in
+        let shell = make_namespace(cx, program, &env, true);
+        cx.module_cache.insert(Rc::from(filename), shell.clone());
         hoist_var_scope(cx, &program.stmts, &env);
         // exported function declarations hoist at instantiation (cycles see them)
         for st in &program.stmts {
@@ -587,8 +629,9 @@ fn instantiate_module(cx: &mut Context, program: &Program, filename: &str) -> Js
             }
         }
         cx.link_stack.pop();
-        let ns = make_namespace(cx, program, &env);
-        cx.module_cache.insert(Rc::from(filename), ns.clone());
+        // reuse the shell (star-expanded into the real env now)
+        let ns = cx.module_cache.get(filename).cloned().unwrap_or_else(|| make_namespace(cx, program, &env, false));
+        populate_namespace(cx, &ns, program, &env);
         Ok(ns)
     })(cx);
     cx.strict = prev_strict;

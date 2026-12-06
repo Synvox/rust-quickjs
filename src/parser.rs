@@ -3709,7 +3709,17 @@ impl DeclCheck {
         }
         stack.push(DScope { kind: DFrame::Loop, lex: head, vars: Vec::new() });
         let li = stack.len() - 1;
-        self.single(&f.body, stack, li);
+        // the loop head's scope IS the body's scope (spec 14.1.4): run the
+        // body statement list directly in the loop frame so its own lexical
+        // names collide with the head (`for (let f;;) { let f }` rejects)
+        match &*f.body {
+            Stmt::Block(b) => {
+                for st in &b.stmts {
+                    self.stmt(st, stack, li);
+                }
+            }
+            other => self.single(other, stack, li),
+        }
         self.close(stack);
     }
 
