@@ -46,6 +46,15 @@ fn regexp_flags_ok(f: &str) -> bool {
 
 /// Directive prologue scan: does the token stream at `p` begin with
 /// ("use strict";)* ?
+/// where a single-statement-position declaration sits: decides which
+/// web-compat exception applies (see `check_single_stmt`)
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StmtPos {
+    IfBody,
+    Loop,
+    Label,
+}
+
 fn prologue_strict_here(t: &[Token], p: usize) -> bool {
     let mut q = p;
     loop {
@@ -115,7 +124,9 @@ fn parse_script_seeded(cx: &mut Context, src: &str, home: bool, ctor: bool, inhe
         stmts.push(st);
     }
     let (strict, has_with) = (p.strict, p.has_with);
-    Ok(Program { scope: scope_of(&[], &stmts, strict, has_with), stmts, strict, imports, exports })
+    let prog = Program { scope: scope_of(&[], &stmts, strict, has_with), stmts, strict, imports, exports };
+    check_decl_conflicts(&prog, false)?;
+    Ok(prog)
 }
 
 /// Parse under the MODULE goal (spec 16): always strict, `import`/`export`
@@ -144,7 +155,9 @@ pub fn parse_script_as_module(cx: &mut Context, src: &str) -> JsResult<Program> 
         }
         stmts.push(st);
     }
-    Ok(Program { scope: scope_of(&[], &stmts, true, p.has_with), stmts, strict: true, imports, exports })
+    let prog = Program { scope: scope_of(&[], &stmts, true, p.has_with), stmts, strict: true, imports, exports };
+    check_decl_conflicts(&prog, true)?;
+    Ok(prog)
 }
 
 /// Parse a single block (used by eval()); `{ ... }` or a bare statement list.
@@ -522,6 +535,17 @@ impl<'a> Parser<'a> {
         if self.ident().is_some() && self.ahead(1).kind == TokenKind::Colon {
             let (label, _) = self.ident_req()?;
             self.expect(TokenKind::Colon)?;
+            // `lbl: function` parses ONLY in sloppy code; `lbl: class` and
+            // `lbl: let|const` never parse (spec 14.13 LabelItem, ng-pinned)
+            if self.at_kw(Keyword::Function) && self.strict {
+                return Err(self.syn("function declarations can't appear in single-statement context"));
+            }
+            if self.at_kw(Keyword::Class) {
+                return Err(self.syn("class declarations can't appear in single-statement context"));
+            }
+            if (self.at_kw(Keyword::Let) && self.let_is_decl()) || self.at_kw(Keyword::Const) {
+                return Err(self.syn("lexical declaration cannot appear in a single-statement context"));
+            }
             let body = self.parse_statement()?;
             return Ok(Stmt::Labeled { label, body: Box::new(body), loc });
         }
@@ -728,14 +752,10 @@ impl<'a> Parser<'a> {
         let cond = self.expression()?;
         self.expect(TokenKind::RParen)?;
         let then = self.parse_statement()?;
-        if self.strict {
-            Self::check_strict_single_stmt(&then, loc)?;
-        }
+        Self::check_single_stmt(&then, loc, StmtPos::IfBody, self.strict)?;
         let els = if self.eat_kw(Keyword::Else) { Some(Box::new(self.parse_statement()?)) } else { None };
-        if self.strict {
-            if let Some(e) = &els {
-                Self::check_strict_single_stmt(e, loc)?;
-            }
+        if let Some(e) = &els {
+            Self::check_single_stmt(e, loc, StmtPos::IfBody, self.strict)?;
         }
         Ok(Stmt::If { cond: Box::new(cond), then: Box::new(then), els, loc })
     }
@@ -746,18 +766,14 @@ impl<'a> Parser<'a> {
         let cond = self.expression()?;
         self.expect(TokenKind::RParen)?;
         let body = self.parse_statement()?;
-        if self.strict {
-            Self::check_strict_single_stmt(&body, loc)?;
-        }
+        Self::check_single_stmt(&body, loc, StmtPos::Loop, self.strict)?;
         Ok(Stmt::While { cond: Box::new(cond), body: Box::new(body), loc })
     }
 
     fn do_while_stmt(&mut self) -> JsResult<Stmt> {
         let loc = self.expect_kw(Keyword::Do)?;
         let body = self.parse_statement()?;
-        if self.strict {
-            Self::check_strict_single_stmt(&body, loc)?;
-        }
+        Self::check_single_stmt(&body, loc, StmtPos::Loop, self.strict)?;
         self.expect_kw(Keyword::While)?;
         self.expect(TokenKind::LParen)?;
         let cond = self.expression()?;
@@ -776,12 +792,15 @@ impl<'a> Parser<'a> {
         let mut init: Option<ForInit> = None;
         let mut enumerate: Option<(AssignTarget, Expr)> = None;
         let mut is_of = false;
+        let mut enum_kind: Option<VarKind> = None;
 
         if self.at(TokenKind::Semi) {
             // empty head
         } else if self.at_kw(Keyword::Var) || self.at_kw(Keyword::Const) || (self.at_kw(Keyword::Let) && self.let_is_decl()) {
             let kind = decl_kind(&self.cur().kind);
             self.p += 1;
+            // lexical enumerate head (`for (let x of y)`) makes a loop scope
+            enum_kind = if matches!(kind, VarKind::Var) { None } else { Some(kind) };
             let decls = self.for_declarators()?;
             if self.eat_kw(Keyword::In) {
                 // sloppy `for (var k = init in it)`: bind init first, iterate k
@@ -848,10 +867,8 @@ impl<'a> Parser<'a> {
             self.expect(TokenKind::RParen)?;
         }
         let body = self.parse_statement()?;
-        if self.strict {
-            Self::check_strict_single_stmt(&body, loc)?;
-        }
-        Ok(Stmt::For(Box::new(ForStmt { init, test, update, body: Box::new(body), enumerate, is_of, is_await, loc })))
+        Self::check_single_stmt(&body, loc, StmtPos::Loop, self.strict)?;
+        Ok(Stmt::For(Box::new(ForStmt { init, test, update, body: Box::new(body), enumerate, is_of, is_await, enum_kind, loc })))
     }
 
     /// `for (var k = init in it)` (sloppy): evaluate `init`, then iterate.
@@ -882,6 +899,8 @@ impl<'a> Parser<'a> {
                 enumerate: Some((target, iter)),
                 is_of,
                 is_await,
+                // the head binding was split out into `bind` above
+                enum_kind: None,
                 loc,
             }));
             Ok(Stmt::Block(Block { stmts: vec![bind, inner], loc }))
@@ -2519,22 +2538,33 @@ impl<'a> Parser<'a> {
         }
     }
 
-    /// spec 14.1.1 / 14.7.1.2 & friends: in STRICT code a function or
-    /// class declaration may not sit directly in single-statement position
-    /// (`if (x) function f(){}`, `while (x) class C{}`, …). Labels are
-    /// transparent to the check (`lbl: while (x) function h(){}` rejects);
-    /// a Block body is its own StatementList and stays legal. In SLOPPY
-    /// mode the declarations parse (Annex B web-compat hoisting), so the
-    /// check runs only when `self.strict`.
-    fn check_strict_single_stmt(s: &Stmt, loc: crate::ast::Loc) -> JsResult<()> {
+    /// spec 14.1.1 / 14.7.1.2 & friends (ng-pinned): declarations may not
+    /// sit in single-statement position, with one web-compat exception —
+    /// a BARE function in an `if` body parses in SLOPPY code (Annex B
+    /// `if (x) function f(){}`); adding a label (`if (x) lbl: function`)
+    /// kills the exception, loops never grant it, and classes/lexical
+    /// declarations reject in every position and mode. A Block body is its
+    /// own StatementList and stays legal everywhere.
+    fn check_single_stmt(s: &Stmt, loc: crate::ast::Loc, pos: StmtPos, strict: bool) -> JsResult<()> {
         match s {
-            Stmt::FunctionDef(_) => {
-                Err(JsError::syntax("function declarations can't appear in single-statement context", loc))
+            Stmt::FunctionDef(_) => match pos {
+                StmtPos::IfBody if !strict => Ok(()),
+                _ => Err(JsError::syntax("function declarations can't appear in single-statement context", loc)),
+            },
+            Stmt::ClassDef(_) => Err(JsError::syntax("class declarations can't appear in single-statement context", loc)),
+            Stmt::Var { kind, .. } if matches!(kind, VarKind::Let | VarKind::Const | VarKind::Using | VarKind::AwaitUsing) => {
+                Err(JsError::syntax("lexical declaration cannot appear in a single-statement context", loc))
             }
-            Stmt::ClassDef(_) => {
-                Err(JsError::syntax("class declarations can't appear in single-statement context", loc))
+            Stmt::Labeled { body, .. } => {
+                // a label through the Annex-B `if` exception: `if (x) lbl: function`
+                // is NOT web-compat (the exception grammar only covers the bare
+                // production); every other position stays transparent
+                let inner = match pos {
+                    StmtPos::IfBody => StmtPos::Label,
+                    p => p,
+                };
+                Self::check_single_stmt(body, loc, inner, strict)
             }
-            Stmt::Labeled { body, .. } => Self::check_strict_single_stmt(body, loc),
             _ => Ok(()),
         }
     }
@@ -3372,6 +3402,513 @@ fn scope_of(params: &[FormalParam], stmts: &[Stmt], strict: bool, has_with: bool
         collect_vars(st, &mut vars);
     }
     Rc::new(FunctionScope { vars, is_strict: strict, has_with, param_count: params.len() })
+}
+
+// ————————————————————— early errors: redeclaration —————————————————————
+
+/// One lexical scope frame of the redeclaration early-error pass
+/// (spec 14.2.1.3 / 15.2.1.3 / 16.2.1.3, ng-pinned).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DFrame {
+    /// function/module/script var scope: `function` declarations bind as
+    /// VARS here (fn+fn and fn+var duplicates are legal)
+    Root,
+    /// block / CaseBlock: `function` declarations bind as LEXICAL
+    Block,
+    /// catch scope: parameter is lexical, escaping `var`s are exempt
+    /// (`catch(e){ var e }` parses)
+    Catch,
+    /// lexical for-head scope the body merges into (`for (let f;;) { var f }` throws)
+    Loop,
+}
+
+struct DScope {
+    kind: DFrame,
+    lex: Vec<(Atom, Loc)>,
+    vars: Vec<(Atom, Loc)>,
+}
+
+struct DeclCheck {
+    err: Option<(Loc, &'static str)>,
+}
+
+/// Post-parse redeclaration early errors over a parsed Program: in every
+/// lexical scope the BoundNames of lexical declarations must be unique, and
+/// no var-scoped name reaching the scope may collide with one of them.
+pub fn check_decl_conflicts(prog: &Program, module: bool) -> JsResult<()> {
+    let mut dc = DeclCheck { err: None };
+    let mut stack = vec![DScope { kind: DFrame::Root, lex: Vec::new(), vars: Vec::new() }];
+    if module {
+        // import bindings are lexical names of the module var scope
+        for imp in &prog.imports {
+            let u = Loc::UNKNOWN;
+            if let Some(d) = &imp.default_local {
+                dc.add_lex(&mut stack[0], d.clone(), u);
+            }
+            if let Some(n) = &imp.namespace_local {
+                dc.add_lex(&mut stack[0], n.clone(), u);
+            }
+            for (_, local) in &imp.named {
+                dc.add_lex(&mut stack[0], local.clone(), u);
+            }
+        }
+    }
+    dc.stmts(&prog.stmts, &mut stack, DFrame::Root);
+    match dc.err.take() {
+        Some((loc, msg)) => Err(JsError::syntax(msg, loc)),
+        None => Ok(()),
+    }
+}
+
+impl DeclCheck {
+    fn fail(&mut self, loc: Loc) {
+        if self.err.is_none() {
+            self.err = Some((loc, "identifier has already been declared"));
+        }
+    }
+
+    fn add_lex(&mut self, fr: &mut DScope, name: Atom, loc: Loc) {
+        if fr.lex.iter().any(|(n, _)| *n == name) {
+            self.fail(loc);
+        } else {
+            fr.lex.push((name, loc));
+        }
+    }
+    fn add_var(&mut self, fr: &mut DScope, name: Atom, loc: Loc) {
+        if !fr.vars.iter().any(|(n, _)| *n == name) {
+            fr.vars.push((name, loc));
+        }
+    }
+    /// close-time collision: var names reaching the frame vs its lex names
+    fn check_frame(&mut self, fr: &DScope) {
+        if self.err.is_some() || fr.kind == DFrame::Catch {
+            return;
+        }
+        if let Some((_, l)) = fr.vars.iter().find(|(n, _)| fr.lex.iter().any(|(m, _)| m == n)) {
+            self.fail(*l);
+        }
+    }
+
+    /// open a frame, run the list, close it: lex dies, vars escape upward
+    fn stmts(&mut self, list: &[Stmt], stack: &mut Vec<DScope>, kind: DFrame) {
+        stack.push(DScope { kind, lex: Vec::new(), vars: Vec::new() });
+        let fi = stack.len() - 1;
+        for st in list {
+            self.stmt(st, stack, fi);
+        }
+        self.close(stack);
+    }
+
+    /// push+bind params (function bodies): params are vars of the new Root
+    fn fn_body(&mut self, params: &[FormalParam], stmts: &[Stmt], stack: &mut Vec<DScope>) {
+        stack.push(DScope { kind: DFrame::Root, lex: Vec::new(), vars: Vec::new() });
+        let fi = stack.len() - 1;
+        for prm in params {
+            match &prm.pattern {
+                ParamPattern::Ident(a) => self.add_var(&mut stack[fi], a.clone(), Loc::UNKNOWN),
+                ParamPattern::Destruct(p) => {
+                    for n in pattern_lex_names(p) {
+                        self.add_var(&mut stack[fi], n, Loc::UNKNOWN);
+                    }
+                }
+            }
+            if let Some(d) = &prm.default {
+                self.expr(d, stack);
+            }
+        }
+        for st in stmts {
+            self.stmt(st, stack, fi);
+        }
+        self.close(stack);
+    }
+
+    /// close the top frame: collision check, then vars escape to the parent
+    /// — EXCEPT function/module var scopes (Root): `var` never escapes a
+    /// function boundary
+    fn close(&mut self, stack: &mut Vec<DScope>) {
+        self.check_frame(&stack[stack.len() - 1]);
+        let done = stack.pop().unwrap();
+        if done.kind == DFrame::Root {
+            return;
+        }
+        let top = stack.last_mut().unwrap();
+        for (n, l) in done.vars {
+            self.add_var(top, n, l);
+        }
+    }
+
+    /// statement in single-statement position: a Block opens its own scope;
+    /// a bare (Annex-B) function binds as VAR at the current level
+    fn single(&mut self, s: &Stmt, stack: &mut Vec<DScope>, fi: usize) {
+        match s {
+            Stmt::Block(b) => self.stmts(&b.stmts, stack, DFrame::Block),
+            Stmt::FunctionDef(f) => {
+                if let Some(n) = &f.name {
+                    self.add_var(&mut stack[fi], n.clone(), f.loc);
+                }
+                self.fn_body(&f.params, &f.body.stmts, stack);
+            }
+            other => self.stmt(other, stack, fi),
+        }
+    }
+
+    fn stmt(&mut self, st: &Stmt, stack: &mut Vec<DScope>, fi: usize) {
+        match st {
+            Stmt::Var { decls, kind, loc } => {
+                let lexical = !matches!(kind, VarKind::Var);
+                for d in decls {
+                    if let Some(e) = &d.init {
+                        self.expr(e, stack);
+                    }
+                    for n in crate::runtime::bind_names(&d.target) {
+                        if lexical {
+                            self.add_lex(&mut stack[fi], n, *loc);
+                        } else {
+                            self.add_var(&mut stack[fi], n, *loc);
+                        }
+                    }
+                }
+            }
+            Stmt::FunctionDef(f) => {
+                if let Some(n) = &f.name {
+                    if stack[fi].kind == DFrame::Root {
+                        self.add_var(&mut stack[fi], n.clone(), f.loc);
+                    } else {
+                        self.add_lex(&mut stack[fi], n.clone(), f.loc);
+                    }
+                }
+                self.fn_body(&f.params, &f.body.stmts, stack);
+            }
+            Stmt::ClassDef(c) => {
+                if let Some(n) = &c.name {
+                    self.add_lex(&mut stack[fi], n.clone(), c.loc);
+                }
+                self.class_body(c, stack);
+            }
+            Stmt::Block(b) => self.stmts(&b.stmts, stack, DFrame::Block),
+            Stmt::If { cond, then, els, .. } => {
+                self.expr(cond, stack);
+                self.single(then, stack, fi);
+                if let Some(e) = els {
+                    self.single(e, stack, fi);
+                }
+            }
+            Stmt::While { cond, body, .. } => {
+                self.expr(cond, stack);
+                self.single(body, stack, fi);
+            }
+            Stmt::DoWhile { body, cond, .. } => {
+                self.single(body, stack, fi);
+                self.expr(cond, stack);
+            }
+            Stmt::For(f) => self.for_stmt(f, stack, fi),
+            Stmt::Switch { disc, cases, .. } => {
+                self.expr(disc, stack);
+                // the whole CaseBlock is one lexical scope
+                stack.push(DScope { kind: DFrame::Block, lex: Vec::new(), vars: Vec::new() });
+                let si = stack.len() - 1;
+                for c in cases {
+                    for s in &c.body {
+                        self.stmt(s, stack, si);
+                    }
+                }
+                self.close(stack);
+            }
+            Stmt::Try { body, catch, finally, .. } => {
+                self.stmts(&body.stmts, stack, DFrame::Block);
+                if let Some(c) = catch {
+                    stack.push(DScope { kind: if c.target.is_some() { DFrame::Catch } else { DFrame::Block }, lex: Vec::new(), vars: Vec::new() });
+                    let ci = stack.len() - 1;
+                    if let Some(t) = &c.target {
+                        for n in crate::runtime::bind_names(t) {
+                            self.add_lex(&mut stack[ci], n, Loc::UNKNOWN);
+                        }
+                    }
+                    for s in &c.body.stmts {
+                        self.stmt(s, stack, ci);
+                    }
+                    self.close(stack);
+                }
+                if let Some(f) = finally {
+                    self.stmts(&f.stmts, stack, DFrame::Block);
+                }
+            }
+            Stmt::Labeled { body, .. } => self.single(body, stack, fi),
+            Stmt::With { obj, body, .. } => {
+                self.expr(obj, stack);
+                self.single(body, stack, fi);
+            }
+            Stmt::Export { decl, loc } => {
+                match decl {
+                    ExportDecl::Var { decls, kind } => {
+                        let d = Stmt::Var { decls: decls.clone(), kind: *kind, loc: *loc };
+                        self.stmt(&d, stack, fi);
+                    }
+                    ExportDecl::Func(f) => {
+                        if let Some(n) = &f.name {
+                            self.add_var(&mut stack[fi], n.clone(), f.loc);
+                        }
+                        self.fn_body(&f.params, &f.body.stmts, stack);
+                    }
+                    ExportDecl::Class(c) => {
+                        if let Some(n) = &c.name {
+                            self.add_lex(&mut stack[fi], n.clone(), c.loc);
+                        }
+                        self.class_body(c, stack);
+                    }
+                    _ => {}
+                }
+            }
+            Stmt::Expr { expr, .. } => self.expr(expr, stack),
+            _ => {}
+        }
+    }
+
+    fn for_stmt(&mut self, f: &ForStmt, stack: &mut Vec<DScope>, fi: usize) {
+        let mut head: Vec<(Atom, Loc)> = Vec::new();
+        if let Some(ForInit::Var { decls, kind }) = &f.init {
+            let lex = !matches!(kind, VarKind::Var);
+            for d in decls {
+                if let Some(e) = &d.init {
+                    self.expr(e, stack);
+                }
+                for n in crate::runtime::bind_names(&d.target) {
+                    if lex {
+                        head.push((n, f.loc));
+                    } else {
+                        self.add_var(&mut stack[fi], n, f.loc);
+                    }
+                }
+            }
+        }
+        if let Some((t, it)) = &f.enumerate {
+            self.expr(it, stack);
+            match f.enum_kind {
+                Some(k) if !matches!(k, VarKind::Var) => {
+                    for n in crate::runtime::bind_names(t) {
+                        head.push((n, f.loc));
+                    }
+                }
+                Some(_) => {
+                    for n in crate::runtime::bind_names(t) {
+                        self.add_var(&mut stack[fi], n, f.loc);
+                    }
+                }
+                None => self.assign_target_binds(t, stack),
+            }
+        }
+        if let Some(e) = &f.test {
+            self.expr(e, stack);
+        }
+        if let Some(e) = &f.update {
+            self.expr(e, stack);
+        }
+        if head.is_empty() {
+            self.single(&f.body, stack, fi);
+            return;
+        }
+        stack.push(DScope { kind: DFrame::Loop, lex: head, vars: Vec::new() });
+        let li = stack.len() - 1;
+        self.single(&f.body, stack, li);
+        self.close(stack);
+    }
+
+    fn class_body(&mut self, c: &ClassDecl, stack: &mut Vec<DScope>) {
+        if let Some(sc) = &c.super_class {
+            self.expr(sc, stack);
+        }
+        for el in &c.elements {
+            match &el.kind {
+                ClassElementKind::Method(f) | ClassElementKind::Getter(f) | ClassElementKind::Setter(f) => {
+                    self.fn_body(&f.params, &f.body.stmts, stack)
+                }
+                ClassElementKind::Field(cf) => {
+                    if let Some(e) = &cf.init {
+                        self.expr(e, stack);
+                    }
+                }
+                ClassElementKind::StaticInit(b) => self.stmts(&b.stmts, stack, DFrame::Block),
+            }
+        }
+    }
+
+    fn expr(&mut self, e: &Expr, stack: &mut Vec<DScope>) {
+        match e {
+            Expr::Arrow(f, _) | Expr::Function(f, _) => self.fn_body(&f.params, &f.body.stmts, stack),
+            Expr::Class(c, _) => self.class_body(c, stack),
+            Expr::Yield { arg: Some(a), .. } | Expr::Unary { arg: a, .. } | Expr::Update { arg: a, .. } => {
+                self.expr(a, stack)
+            }
+            Expr::Await(a, _) => self.expr(a, stack),
+            Expr::Binary { lhs, rhs, .. } | Expr::Logical { lhs, rhs, .. } => {
+                self.expr(lhs, stack);
+                self.expr(rhs, stack);
+            }
+            Expr::Assign { target, value, .. } => {
+                self.assign_target_binds(target, stack);
+                self.expr(value, stack);
+            }
+            Expr::Cond { cond, cons, alt, .. } => {
+                self.expr(cond, stack);
+                self.expr(cons, stack);
+                self.expr(alt, stack);
+            }
+            Expr::Seq(list, _) => {
+                for x in list {
+                    self.expr(x, stack);
+                }
+            }
+            Expr::Array { items, .. } => {
+                for it in items {
+                    match it {
+                        ArrayItem::Expr(x) | ArrayItem::Spread(x) => self.expr(x, stack),
+                        ArrayItem::Hole => {}
+                    }
+                }
+            }
+            Expr::Object { props, .. } => {
+                for pr in props {
+                    match &pr.kind {
+                        ObjectPropKind::Value(x) | ObjectPropKind::Spread(x) => self.expr(x, stack),
+                        ObjectPropKind::Shorthand(_) => {}
+                        ObjectPropKind::Getter(f) | ObjectPropKind::Setter(f) | ObjectPropKind::Method(f) => {
+                            self.fn_body(&f.params, &f.body.stmts, stack)
+                        }
+                    }
+                }
+            }
+            Expr::Template { exprs, .. } => {
+                for x in exprs {
+                    self.expr(x, stack);
+                }
+            }
+            Expr::Call { callee, args, .. } | Expr::New { callee, args, .. } => {
+                self.expr(callee, stack);
+                for a in args {
+                    match a {
+                        CallArg::Expr(x) | CallArg::Spread(x) => self.expr(x, stack),
+                    }
+                }
+            }
+            Expr::Member { obj, prop, .. } => {
+                self.expr(obj, stack);
+                if let MemberProp::Expr(x) = prop {
+                    self.expr(x, stack);
+                }
+            }
+            Expr::ImportCall(a, b, _) => {
+                self.expr(a, stack);
+                if let Some(b) = b {
+                    self.expr(b, stack);
+                }
+            }
+            Expr::BrandCheck(_, obj, _) => self.expr(obj, stack),
+            _ => {}
+        }
+    }
+
+    /// an assignment target can be a destructuring pattern whose defaults
+    /// are expressions (nested functions matter); the names bind at the
+    /// CURRENT level as vars? NO — plain assignment patterns never bind
+    /// new names outside destructuring: they are targets of plain
+    /// assignments (var/lex already handled at declaration sites)
+    fn assign_target_binds(&mut self, t: &AssignTarget, stack: &mut Vec<DScope>) {
+        if let AssignTarget::Pattern(p, _) = t {
+            self.pattern_exprs(p, stack);
+        }
+    }
+
+    /// walk the default values / member bases of an assignment pattern
+    fn pattern_exprs(&mut self, p: &Pattern, stack: &mut Vec<DScope>) {
+        match p {
+            Pattern::Target(e) => self.expr(e, stack),
+            Pattern::Array { items, rest } => {
+                for it in items {
+                    match it {
+                        PatternItem::Pat(x) => self.pattern_exprs(x, stack),
+                        PatternItem::Default { target, default } => {
+                            self.pattern_exprs(target, stack);
+                            self.expr(default, stack);
+                        }
+                        PatternItem::Hole => {}
+                    }
+                }
+                if let Some(r) = rest {
+                    self.pattern_exprs(r, stack);
+                }
+            }
+            Pattern::Object { props, rest } => {
+                for pr in props {
+                    if let Some(v) = &pr.value {
+                        self.expr(v, stack);
+                    }
+                    if let Some(d) = &pr.default {
+                        self.expr(d, stack);
+                    }
+                }
+                if let Some(r) = rest {
+                    self.pattern_exprs(r, stack);
+                }
+            }
+            Pattern::Ident(_) => {}
+        }
+    }
+}
+
+/// BoundNames of a destructuring pattern (params / catch / heads).
+fn pattern_lex_names(p: &crate::ast::Pattern) -> Vec<Atom> {
+    fn go(p: &crate::ast::Pattern, out: &mut Vec<Atom>) {
+        use crate::ast::Pattern;
+        match p {
+            Pattern::Ident(a) => out.push(a.clone()),
+            Pattern::Target(_) => {}
+            Pattern::Array { items, rest } => {
+                for it in items {
+                    match it {
+                        crate::ast::PatternItem::Pat(x) => go(x, out),
+                        crate::ast::PatternItem::Default { target, .. } => go(target, out),
+                        crate::ast::PatternItem::Hole => {}
+                    }
+                }
+                if let Some(r) = rest {
+                    go(r, out);
+                }
+            }
+            Pattern::Object { props, rest } => {
+                for pr in props {
+                    match &pr.value {
+                        // `{a: b}` binds b; shorthand `{a}` binds the key
+                        Some(Expr::Ident(a, _)) => out.push(a.clone()),
+                        Some(Expr::Assign { target, .. }) => {
+                            if let AssignTarget::Pattern(pp, _) = &**target {
+                                go(pp, out);
+                            }
+                        }
+                        None => {
+                            if let Some(a) = prop_key_atom(&pr.key) {
+                                out.push(a.clone());
+                            }
+                        }
+                        Some(_) => {}
+                    }
+                }
+                if let Some(r) = rest {
+                    go(r, out);
+                }
+            }
+        }
+    }
+    let mut out = Vec::new();
+    go(p, &mut out);
+    out
+}
+
+fn prop_key_atom(k: &PropKey) -> Option<Atom> {
+    match k {
+        PropKey::Ident(a) => Some(a.clone()),
+        PropKey::Str(s) => Some(Atom::from(&**s)),
+        _ => None,
+    }
 }
 
 fn collect_vars(st: &Stmt, out: &mut Vec<ScopeVar>) {

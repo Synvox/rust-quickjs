@@ -2636,6 +2636,7 @@ mod tests {
             enumerate: None,
             is_of: false,
             is_await: false,
+            enum_kind: None,
             loc: L,
         }))
     }
@@ -2648,14 +2649,15 @@ mod tests {
             enumerate: None,
             is_of: false,
             is_await: false,
+            enum_kind: None,
             loc: L,
         }))
     }
     fn for_in(name: &str, o: Expr, body: Stmt) -> Stmt {
-        Stmt::For(Box::new(ForStmt { init: None, test: None, update: None, body: Box::new(body), enumerate: Some((AssignTarget::Ident(Atom::from(name), L), o)), is_of: false, is_await: false, loc: L }))
+        Stmt::For(Box::new(ForStmt { init: None, test: None, update: None, body: Box::new(body), enumerate: Some((AssignTarget::Ident(Atom::from(name), L), o)), is_of: false, is_await: false, enum_kind: None, loc: L }))
     }
     fn for_of(t: AssignTarget, it: Expr, body: Stmt) -> Stmt {
-        Stmt::For(Box::new(ForStmt { init: None, test: None, update: None, body: Box::new(body), enumerate: Some((t, it)), is_of: true, is_await: false, loc: L }))
+        Stmt::For(Box::new(ForStmt { init: None, test: None, update: None, body: Box::new(body), enumerate: Some((t, it)), is_of: true, is_await: false, enum_kind: None, loc: L }))
     }
     fn throw(e: Expr) -> Stmt {
         Stmt::Throw { arg: Box::new(e), loc: L }

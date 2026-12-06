@@ -336,6 +336,8 @@ pub struct ForStmt {
     pub body: Box<Stmt>,
     /// for-in/of: pattern/target, iterable
     pub enumerate: Option<(AssignTarget, Expr)>,
+    /// for-in/of head declaration kind (None ⇒ assignment target, no binding)
+    pub enum_kind: Option<VarKind>,
     pub is_of: bool,
     pub is_await: bool,
     pub loc: Loc,
