@@ -46,6 +46,14 @@ fn regexp_flags_ok(f: &str) -> bool {
 
 /// Directive prologue scan: does the token stream at `p` begin with
 /// ("use strict";)* ?
+/// jump-target frame kinds (see Parser::jctx)
+enum JC {
+    Func,
+    Loop(Option<Atom>),
+    Switch(Option<Atom>),
+    Block(Option<Atom>),
+}
+
 /// where a single-statement-position declaration sits: decides which
 /// web-compat exception applies (see `check_single_stmt`)
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -158,7 +166,79 @@ pub fn parse_script_as_module(cx: &mut Context, src: &str) -> JsResult<Program> 
     }
     let prog = Program { scope: scope_of(&[], &stmts, true, p.has_with), stmts, strict: true, imports, exports };
     check_decl_conflicts(&prog, true)?;
+    module_early_errors(&prog)?;
     Ok(prog)
+}
+
+/// Module early errors on the finished Program (spec 16.2.1.3 + 16.2.2.1):
+/// exported names must be UNIQUE across all export forms (`export {a};
+/// export {b as a}` and `export * as a` collide, two `export default`
+/// collide), and `export { x }` (no source) must name a top-level DECLARED
+/// binding — globals and undeclared names are SyntaxErrors (ng-pinned).
+fn module_early_errors(prog: &Program) -> JsResult<()> {
+    let u = Loc::UNKNOWN;
+    // exported names, in source order
+    let mut exported: Vec<(Atom, Loc)> = Vec::new();
+    // module-top local binding names visible to export { x }
+    let mut declared: Vec<Atom> = Vec::new();
+    for imp in &prog.imports {
+        declared.extend(imp.default_local.clone());
+        declared.extend(imp.namespace_local.clone());
+        declared.extend(imp.named.iter().map(|(_, l)| l.clone()));
+    }
+    for st in &prog.stmts {
+        match st {
+            Stmt::Var { decls, .. } | Stmt::Export { decl: ExportDecl::Var { decls, .. }, .. } => {
+                for d in decls {
+                    declared.extend(crate::runtime::bind_names(&d.target));
+                }
+            }
+            Stmt::FunctionDef(f) => declared.extend(f.name.clone()),
+            Stmt::ClassDef(c) => declared.extend(c.name.clone()),
+            Stmt::Export { decl, .. } => match decl {
+                ExportDecl::Func(f) => declared.extend(f.name.clone()),
+                ExportDecl::Class(c) => declared.extend(c.name.clone()),
+                _ => {}
+            },
+            _ => {}
+        }
+    }
+    for ex in &prog.exports {
+        match ex {
+            ExportDecl::Named { names, source } => {
+                for (local, exported_name) in names {
+                    exported.push((exported_name.clone(), u));
+                    if source.is_none() && !declared.iter().any(|d| d == local) {
+                        return Err(JsError::syntax(&format!("exported variable '{}' does not exist", local.as_str()), u));
+                    }
+                }
+            }
+            ExportDecl::All { alias, .. } => {
+                if let Some(a) = alias {
+                    exported.push((a.clone(), u));
+                }
+            }
+            // `export var/let x`, `export function f`, `export class C`
+            // export their own bound names (spec ExportedNames 16.2.4)
+            ExportDecl::Var { decls, .. } => {
+                for d in decls {
+                    exported.extend(crate::runtime::bind_names(&d.target).into_iter().map(|n| (n, u)));
+                }
+            }
+            ExportDecl::Func(f) => exported.extend(f.name.clone().map(|n| (n, u))),
+            ExportDecl::Class(c) => exported.extend(c.name.clone().map(|n| (n, u))),
+            ExportDecl::DefaultFunc(_) | ExportDecl::DefaultClass(_) | ExportDecl::DefaultExpr(_) => {
+                exported.push((Atom::from("default"), u));
+            }
+            _ => {}
+        }
+    }
+    for i in 0..exported.len() {
+        if exported[..i].iter().any(|(n, _)| *n == exported[i].0) {
+            return Err(JsError::syntax(&format!("duplicate exported name '{}'", exported[i].0.as_str()), exported[i].1));
+        }
+    }
+    Ok(())
 }
 
 /// Parse a single block (used by eval()); `{ ... }` or a bare statement list.
@@ -227,6 +307,14 @@ struct Parser<'a> {
     /// is a SyntaxError, `function f(){ eval("new.target") }` is legal)
     nt_ok: bool,
     in_fnc: bool,
+    /// jump-target stack for break/continue early errors (spec 14.13 +
+    /// 16.2): Loop/Switch/Block frames carry their label (a `L: loop` binds
+    /// the label to the LOOP frame); Func closes the context (a function
+    /// body never breaks/continues into its parent). try/catch/finally are
+    /// TRANSPARENT (flows pass through). `pending_label` carries a label
+    /// from `labeled_or_expr_stmt` down to the loop/switch that consumes it
+    jctx: Vec<JC>,
+    pending_label: Option<Atom>,
     /// parse position is a ModuleItem (module goal, top of ModuleBody):
     /// `import`/`export` ONLY appear there (spec 16.2 ModuleItem) — the
     /// moment the parser descends into any block/statement/function body
@@ -245,7 +333,7 @@ impl<'a> Parser<'a> {
         if t.is_empty() {
             t.push(Token { kind: TokenKind::EOF, loc: Loc::UNKNOWN, lf: false, escaped: false, octal: false, str_strict_bad: false, start: 0, end: 0 });
         }
-        Parser { cx, t, p: 0, strict: false, depth: Rc::new(std::cell::Cell::new(0)), no_in: false, has_with: false, priv_scopes: Vec::new(), home: Vec::new(), ctor: Vec::new(), cur_derived: false, in_gen: false, is_module: false, in_fnc: false, mod_item: false, nt_ok: false }
+        Parser { cx, t, p: 0, strict: false, depth: Rc::new(std::cell::Cell::new(0)), no_in: false, has_with: false, priv_scopes: Vec::new(), home: Vec::new(), ctor: Vec::new(), cur_derived: false, in_gen: false, is_module: false, in_fnc: false, mod_item: false, nt_ok: false, jctx: Vec::new(), pending_label: None }
     }
 
     // ——— token primitives ———
@@ -581,7 +669,34 @@ impl<'a> Parser<'a> {
             if (self.at_kw(Keyword::Let) && self.let_is_decl()) || self.at_kw(Keyword::Const) {
                 return Err(self.syn("lexical declaration cannot appear in a single-statement context"));
             }
+            // duplicate label (spec 14.13): a label may not shadow a label
+            // still in scope (same Func region) nor collide with the pending
+            // label of the same labelled-statement chain
+            if self.pending_label.as_ref() == Some(&label)
+                || self.jctx.iter().rev().take_while(|j| !matches!(j, JC::Func)).any(|j| match j {
+                    JC::Block(l) | JC::Loop(l) | JC::Switch(l) => l.as_ref() == Some(&label),
+                    JC::Func => false,
+                })
+            {
+                return Err(self.syn_at("duplicate label", loc));
+            }
+            // the label binds to a loop/switch body (Loop(Some)/Switch(Some)
+            // frame, consumed by that parser); any other statement gets a
+            // Block(Some) frame — breakable by label, never continuable
+            let pushed_block = match self.cur().kind {
+                TokenKind::Keyword(kw) if matches!(kw, Keyword::While | Keyword::Do | Keyword::For | Keyword::Switch) => {
+                    self.pending_label = Some(label.clone());
+                    false
+                }
+                _ => {
+                    self.jctx.push(JC::Block(Some(label.clone())));
+                    true
+                }
+            };
             let body = self.parse_statement()?;
+            if pushed_block {
+                self.jctx.pop();
+            }
             return Ok(Stmt::Labeled { label, body: Box::new(body), loc });
         }
         self.expr_stmt()
@@ -803,17 +918,23 @@ impl<'a> Parser<'a> {
 
     fn while_stmt(&mut self) -> JsResult<Stmt> {
         let loc = self.expect_kw(Keyword::While)?;
+        let lbl = self.pending_label.take();
+        self.jctx.push(JC::Loop(lbl));
         self.expect(TokenKind::LParen)?;
         let cond = self.expression()?;
         self.expect(TokenKind::RParen)?;
         let body = self.parse_statement()?;
+        self.jctx.pop();
         Self::check_single_stmt(&body, loc, StmtPos::Loop, self.strict)?;
         Ok(Stmt::While { cond: Box::new(cond), body: Box::new(body), loc })
     }
 
     fn do_while_stmt(&mut self) -> JsResult<Stmt> {
         let loc = self.expect_kw(Keyword::Do)?;
+        let lbl = self.pending_label.take();
+        self.jctx.push(JC::Loop(lbl));
         let body = self.parse_statement()?;
+        self.jctx.pop();
         Self::check_single_stmt(&body, loc, StmtPos::Loop, self.strict)?;
         self.expect_kw(Keyword::While)?;
         self.expect(TokenKind::LParen)?;
@@ -825,6 +946,8 @@ impl<'a> Parser<'a> {
 
     fn for_stmt(&mut self) -> JsResult<Stmt> {
         let loc = self.expect_kw(Keyword::For)?;
+        let lbl = self.pending_label.take();
+        self.jctx.push(JC::Loop(lbl));
         let is_await = self.eat_kw(Keyword::Await);
         self.expect(TokenKind::LParen)?;
         let saved_no_in = self.no_in;
@@ -877,6 +1000,7 @@ impl<'a> Parser<'a> {
                     self.no_in = saved_no_in;
                     self.expect(TokenKind::RParen)?;
                     let body = self.parse_statement()?;
+                    self.jctx.pop();
                     return self.wrap_var_init_decl(decls, kind, target, iter, body, false, is_await, loc);
                 }
                 enumerate = Some((head_target(&decls)?, self.expression()?));
@@ -889,6 +1013,7 @@ impl<'a> Parser<'a> {
                     self.no_in = saved_no_in;
                     self.expect(TokenKind::RParen)?;
                     let body = self.parse_statement()?;
+                    self.jctx.pop();
                     return self.wrap_var_init_decl(decls, kind, target, iter, body, true, is_await, loc);
                 }
                 enumerate = Some((head_target(&decls)?, self.assign()?));
@@ -951,6 +1076,7 @@ impl<'a> Parser<'a> {
             self.expect(TokenKind::RParen)?;
         }
         let body = self.parse_statement()?;
+        self.jctx.pop();
         Self::check_single_stmt(&body, loc, StmtPos::Loop, self.strict)?;
         Ok(Stmt::For(Box::new(ForStmt { init, test, update, body: Box::new(body), enumerate, is_of, is_await, enum_kind, loc })))
     }
@@ -995,6 +1121,8 @@ impl<'a> Parser<'a> {
 
     fn switch_stmt(&mut self) -> JsResult<Stmt> {
         let loc = self.expect_kw(Keyword::Switch)?;
+        let lbl = self.pending_label.take();
+        self.jctx.push(JC::Switch(lbl));
         self.expect(TokenKind::LParen)?;
         let disc = self.expression()?;
         self.expect(TokenKind::RParen)?;
@@ -1015,6 +1143,7 @@ impl<'a> Parser<'a> {
             cases.push(SwitchCase { test, body });
         }
         self.expect(TokenKind::RBrace)?;
+        self.jctx.pop();
         Ok(Stmt::Switch { disc: Box::new(disc), cases, loc })
     }
 
@@ -1070,6 +1199,47 @@ impl<'a> Parser<'a> {
         Ok(Stmt::Throw { arg: Box::new(arg), loc })
     }
 
+    /// break/continue target resolution (ng-pinned): scanning outward from
+    /// the innermost frame to the nearest `Func` boundary — a labeled break
+    /// binds a Loop/Switch/Block frame with that label, a bare break binds
+    /// any Loop/Switch, `continue` only Loops
+    fn check_jump(&self, label: Option<&Atom>, cont: bool, loc: Loc) -> JsResult<()> {
+        for jc in self.jctx.iter().rev() {
+            match jc {
+                JC::Func => break,
+                JC::Loop(l) => match label {
+                    None => return Ok(()),
+                    Some(w) if l.as_ref() == Some(w) => return Ok(()),
+                    _ => {}
+                },
+                JC::Switch(l) => {
+                    if !cont {
+                        match label {
+                            None => return Ok(()),
+                            Some(w) if l.as_ref() == Some(w) => return Ok(()),
+                            _ => {}
+                        }
+                    }
+                }
+                JC::Block(l) => {
+                    if !cont && label.is_some() && l.as_ref() == label {
+                        return Ok(());
+                    }
+                }
+            }
+        }
+        Err(self.syn_at(
+            if label.is_some() {
+                "break/continue label not found"
+            } else if cont {
+                "continue must be inside loop"
+            } else {
+                "break must be inside loop or switch"
+            },
+            loc,
+        ))
+    }
+
     fn jump_stmt(&mut self, cont: bool) -> JsResult<Stmt> {
         let tk = self.bump();
         let loc = tk.loc;
@@ -1084,6 +1254,7 @@ impl<'a> Parser<'a> {
                 None => None,
             }
         };
+        self.check_jump(label.as_ref(), cont, loc)?;
         self.semi()?;
         Ok(if cont { Stmt::Continue { label, loc } } else { Stmt::Break { label, loc } })
     }
@@ -1137,6 +1308,19 @@ impl<'a> Parser<'a> {
             }
             if !self.eat_word_lit("from") {
                 return Err(self.syn("expected `from` in import declaration"));
+            }
+        }
+        // ImportBinding Identifiers may never be eval/arguments (spec
+        // 16.2.4; module code is always strict)
+        {
+            let mut names: Vec<Atom> = Vec::new();
+            names.extend(decl.default_local.clone());
+            names.extend(decl.namespace_local.clone());
+            names.extend(decl.named.iter().map(|(_, l)| l.clone()));
+            for a in names {
+                if matches!(a.as_str(), "eval" | "arguments") {
+                    return Err(self.syn_at("invalid import binding", loc));
+                }
             }
         }
         decl.source = match &self.cur().kind {
@@ -1378,6 +1562,13 @@ impl<'a> Parser<'a> {
     }
 
     fn finish_arrow(&mut self, params: Vec<FormalParam>, is_async: bool, loc: Loc, start_off: u32) -> JsResult<Expr> {
+        self.jctx.push(JC::Func);
+        let r = self.finish_arrow_inner(params, is_async, loc, start_off);
+        self.jctx.pop();
+        r
+    }
+
+    fn finish_arrow_inner(&mut self, params: Vec<FormalParam>, is_async: bool, loc: Loc, start_off: u32) -> JsResult<Expr> {
         let saved_no_in = std::mem::replace(&mut self.no_in, false);
         let saved_depth = self.depth.replace(1);
         let saved_strict = self.strict;
@@ -2341,7 +2532,13 @@ impl<'a> Parser<'a> {
     /// default (name optional), None=expression.
     fn function(&mut self, is_async: Option<bool>, _force: bool, start_off: u32) -> JsResult<FunctionDef> {
         let _d = self.enter()?;
-        let is_async = is_async.unwrap_or(false);
+        self.jctx.push(JC::Func);
+        let r = self.function_inner(is_async.unwrap_or(false), start_off);
+        self.jctx.pop();
+        r
+    }
+
+    fn function_inner(&mut self, is_async: bool, start_off: u32) -> JsResult<FunctionDef> {
         let loc = self.expect_kw(Keyword::Function)?;
         let is_gen = self.eat(TokenKind::Bin(BinOpTok::Mul));
         let name = match &self.cur().kind {
@@ -2394,6 +2591,13 @@ impl<'a> Parser<'a> {
     /// body of an object/class method: `(params) { ... }`
     fn method_body(&mut self, is_async: bool, is_gen: bool, start_off: u32) -> JsResult<FunctionDef> {
         let _d = self.enter()?;
+        self.jctx.push(JC::Func);
+        let r = self.method_body_inner(is_async, is_gen, start_off);
+        self.jctx.pop();
+        r
+    }
+
+    fn method_body_inner(&mut self, is_async: bool, is_gen: bool, start_off: u32) -> JsResult<FunctionDef> {
         let loc = self.loc();
         // a method body provides a [[HomeObject]]: `super.x` is legal inside
         // it (spec 12.8.5); `super()` is gated separately by `ctor`, which
@@ -2952,10 +3156,12 @@ impl<'a> Parser<'a> {
                 // `super.x` legal, `super()` never (spec 15.7.1 + 12.3.7)
                 self.home.push(true);
                 self.ctor.push(false);
+                self.jctx.push(JC::Func);
                 let saved_in_fnc = std::mem::replace(&mut self.in_fnc, true);
                 let block = self.block_body();
                 self.home.pop();
                 self.ctor.pop();
+                self.jctx.pop();
                 self.in_fnc = saved_in_fnc;
                 let block = block?;
                 return Ok(ClassElement { key: PropKey::Ident(self.intern("static")), kind: ClassElementKind::StaticInit(block), is_static: true });
@@ -3653,13 +3859,17 @@ struct DScope {
 
 struct DeclCheck {
     err: Option<(Loc, &'static str)>,
+    /// module code: top-level `function` is a LEXICAL binding and a `var`
+    /// may not precede it (ng-pinned asymmetry: `function x(){} var x;`
+    /// parses, `var x; function x(){}` is a SyntaxError)
+    module: bool,
 }
 
 /// Post-parse redeclaration early errors over a parsed Program: in every
 /// lexical scope the BoundNames of lexical declarations must be unique, and
 /// no var-scoped name reaching the scope may collide with one of them.
 pub fn check_decl_conflicts(prog: &Program, module: bool) -> JsResult<()> {
-    let mut dc = DeclCheck { err: None };
+    let mut dc = DeclCheck { err: None, module };
     let mut stack = vec![DScope { kind: DFrame::Root, lex: Vec::new(), vars: Vec::new() }];
     if module {
         // import bindings are lexical names of the module var scope
@@ -3794,8 +4004,16 @@ impl DeclCheck {
             }
             Stmt::FunctionDef(f) => {
                 if let Some(n) = &f.name {
-                    if stack[fi].kind == DFrame::Root {
+                    if stack[fi].kind == DFrame::Root && !self.module {
                         self.add_var(&mut stack[fi], n.clone(), f.loc);
+                    } else if stack[fi].kind == DFrame::Root {
+                        // module top: fn is lexical; collides with ANY earlier
+                        // name (lexical dup OR var-before-fn) — ng-pinned
+                        if stack[fi].lex.iter().any(|(m, _)| m == n) || stack[fi].vars.iter().any(|(m, _)| m == n) {
+                            self.fail(f.loc);
+                        } else {
+                            stack[fi].lex.push((n.clone(), f.loc));
+                        }
                     } else {
                         self.add_lex(&mut stack[fi], n.clone(), f.loc);
                     }
@@ -3864,12 +4082,26 @@ impl DeclCheck {
             Stmt::Export { decl, loc } => {
                 match decl {
                     ExportDecl::Var { decls, kind } => {
+                        // exported var keeps its VAR binding at module top:
+                        // `export var x; var x` is legal (ng-pinned) — only
+                        // the EXPORTED NAMES must stay unique (checked in
+                        // module_early_errors)
                         let d = Stmt::Var { decls: decls.clone(), kind: *kind, loc: *loc };
                         self.stmt(&d, stack, fi);
                     }
                     ExportDecl::Func(f) => {
                         if let Some(n) = &f.name {
-                            self.add_var(&mut stack[fi], n.clone(), f.loc);
+                            if stack[fi].kind == DFrame::Root && self.module {
+                                if stack[fi].lex.iter().any(|(m, _)| m == n) || stack[fi].vars.iter().any(|(m, _)| m == n) {
+                                    self.fail(f.loc);
+                                } else {
+                                    stack[fi].lex.push((n.clone(), f.loc));
+                                }
+                            } else if stack[fi].kind == DFrame::Root {
+                                self.add_var(&mut stack[fi], n.clone(), f.loc);
+                            } else {
+                                self.add_lex(&mut stack[fi], n.clone(), f.loc);
+                            }
                         }
                         self.fn_body(&f.params, &f.body.stmts, stack);
                     }
@@ -4596,16 +4828,21 @@ mod tests {
         assert_eq!(p.imports[1].named[1].1.as_str(), "z");
         assert_eq!(p.imports[2].namespace_local.as_ref().unwrap().as_str(), "ns");
         assert_eq!(&*p.imports[3].source, "m");
-        let p = okm("export default 1; export default function f(){}; export default class C {}; export const x = 1; export function g(){}; export class D {}; export { a, b as c }; export * from 'm';");
-        assert_eq!(p.exports.len(), 8);
+        // a module may have ONE default export, so the default variants are
+        // exercised in separate parses; the rest share a legal module body
+        let p = okm("export default 1;");
         assert!(matches!(p.exports[0], ExportDecl::DefaultExpr(_)));
-        assert!(matches!(p.exports[1], ExportDecl::DefaultFunc(_)));
-        assert!(matches!(p.exports[2], ExportDecl::DefaultClass(_)));
-        assert!(matches!(p.exports[3], ExportDecl::Var { kind: VarKind::Const, .. }));
-        assert!(matches!(p.exports[4], ExportDecl::Func(_)));
-        assert!(matches!(p.exports[5], ExportDecl::Class(_)));
-        assert!(matches!(&p.exports[6], ExportDecl::Named { names, .. } if names.len() == 2));
-        assert!(matches!(&p.exports[7], ExportDecl::All { .. }));
+        let p = okm("export default function f(){}");
+        assert!(matches!(p.exports[0], ExportDecl::DefaultFunc(_)));
+        let p = okm("export default class C {}");
+        assert!(matches!(p.exports[0], ExportDecl::DefaultClass(_)));
+        let p = okm("var a, b; export const x = 1; export function g(){}; export class D {}; export { a, b as c }; export * from 'm';");
+        assert_eq!(p.exports.len(), 5);
+        assert!(matches!(p.exports[0], ExportDecl::Var { kind: VarKind::Const, .. }));
+        assert!(matches!(p.exports[1], ExportDecl::Func(_)));
+        assert!(matches!(p.exports[2], ExportDecl::Class(_)));
+        assert!(matches!(&p.exports[3], ExportDecl::Named { names, .. } if names.len() == 2));
+        assert!(matches!(&p.exports[4], ExportDecl::All { .. }));
         // dynamic import is an expression statement
         assert!(matches!(last("import('m')"), Stmt::Expr { expr: Expr::ImportCall(..), .. }));
     }
