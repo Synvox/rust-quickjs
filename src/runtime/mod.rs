@@ -430,7 +430,9 @@ fn ns_getter(cx: &mut Context, _this: JSValue, _args: &[JSValue], f: JSObject) -
     env.get(cx, &Atom::from(&*name))
 }
 
-/// star-export getter: `$data` = exported name, `home` = source namespace.
+/// star-export / re-export accessor: `$data` = exported name, `home` =
+/// source namespace — reads `name` through the source, never this module's
+/// own env (which is what breaks self-import cycles)
 fn ns_star_getter(cx: &mut Context, _this: JSValue, _args: &[JSValue], f: JSObject) -> JsResult<JSValue> {
     let d = cx.fn_data(f);
     let name: Rc<str> = match &d {
@@ -456,10 +458,10 @@ fn make_namespace(cx: &mut Context, program: &Program, env: &Rc<Environment>, sh
 
 /// The resolved `export * from "src"` path of a namespace, if any —
 /// recorded at populate time so a BFS expansion can step transitively.
-fn ns_star_src(cx: &Context, ns: JSObject) -> Option<Rc<str>> {
+fn ns_star_src(cx: &Context, ns: JSObject) -> Vec<Rc<str>> {
     match cx.heap.own_prop(ns, &PropKey::Atom(Atom::from("$starPath"))) {
-        Some(Prop::Data { value: JSValue::Str(s), .. }) => Some(s.rc().clone()),
-        _ => None,
+        Some(Prop::Data { value: JSValue::Str(s), .. }) => s.split('\n').filter(|p| !p.is_empty()).map(Rc::from).collect(),
+        _ => Vec::new(),
     }
 }
 
@@ -471,11 +473,22 @@ fn ns_star_src(cx: &Context, ns: JSObject) -> Option<Rc<str>> {
 fn populate_namespace(cx: &mut Context, ns: &JSValue, program: &Program, env: &Rc<Environment>) {
     let o = ns.as_object().unwrap();
     let mut declared: Vec<(Atom, Atom)> = Vec::new(); // (local, exported)
-    let mut star_source: Option<Rc<str>> = None;
+    // re-exports: (exported, source, exported-IN-source) — accessors read
+    // the SOURCE namespace, never this module's env (self-import cycles!)
+    let mut reexports: Vec<(Atom, Rc<str>, Atom)> = Vec::new();
+    let mut star_sources: Vec<Rc<str>> = Vec::new(); // every `export * from`
+    let mut star_as: Vec<(Atom, Rc<str>)> = Vec::new(); // (alias, source)
     let mut has_default = false;
     for ex in &program.exports {
         match ex {
-            ExportDecl::Named { names } => declared.extend(names.iter().cloned()),
+            ExportDecl::Named { names, source } => match source {
+                None => declared.extend(names.iter().cloned()),
+                Some(src) => {
+                    for (local, exported) in names {
+                        reexports.push((exported.clone(), src.clone(), local.clone()));
+                    }
+                }
+            },
             ExportDecl::Var { decls, .. } => {
                 for dd in decls {
                     for a in bind_names(&dd.target) {
@@ -501,7 +514,37 @@ fn populate_namespace(cx: &mut Context, ns: &JSValue, program: &Program, env: &R
             }
             ExportDecl::DefaultExpr(_) => has_default = true,
             ExportDecl::DefaultFunc(_) | ExportDecl::DefaultClass(_) => has_default = true,
-            ExportDecl::All { source } => star_source = Some(source.clone()),
+            ExportDecl::All { source, alias } => match alias {
+                None => star_sources.push(source.clone()),
+                Some(a) => star_as.push((a.clone(), source.clone())),
+            },
+        }
+    }
+    let fname0 = cx.filename.clone();
+    // re-export accessors: home = source namespace, name = exported-in-source
+    for (exported, src, local) in &reexports {
+        let path = resolve_module_path(cx, &fname0, src);
+        let so = match link_namespace(cx, &path) {
+            Ok(v) => v.as_object(),
+            Err(e) => {
+                eprintln!("warning: export re-export \"{}\": {}", src, e);
+                None
+            }
+        };
+        let home = match so {
+            Some(o) => o,
+            None => continue,
+        };
+        let g = cx.new_native_fn_with_home("get", 0, ns_star_getter, JSValue::Str(JsStr::new(local.0.clone())), home);
+        let k = PropKey::Atom(cx.intern(exported.as_str()));
+        cx.define_accessor(o, k, g, JSValue::Undefined, PropFlags { writable: false, enumerable: true, configurable: false });
+    }
+    // `export * as ns from "./m"`: the ns key holds the source namespace
+    for (alias, src) in &star_as {
+        let path = resolve_module_path(cx, &fname0, src);
+        if let Ok(v) = link_namespace(cx, &path) {
+            let k = PropKey::Atom(cx.intern(alias.as_str()));
+            cx.define_value(o, k, v, PropFlags { writable: false, enumerable: true, configurable: false });
         }
     }
     for (local, exported) in &declared {
@@ -519,14 +562,16 @@ fn populate_namespace(cx: &mut Context, ns: &JSValue, program: &Program, env: &R
         let k = PropKey::Atom(cx.intern("default"));
         cx.define_accessor(o, k, g, JSValue::Undefined, PropFlags { writable: false, enumerable: true, configurable: false });
     }
-    if let Some(src) = star_source {
+    if !star_sources.is_empty() {
         let fname = cx.filename.clone();
-        let star_path = resolve_module_path(cx, &fname, &src);
-        cx.define_value(o, PropKey::Atom(Atom::from("$starPath")), JSValue::Str(JsStr::new(star_path.clone())), PropFlags::HIDDEN);
+        // record EVERY star path (newline-joined) so a cyclic partner's BFS
+        // can step through this namespace's full re-export set
+        let paths: Vec<Rc<str>> = star_sources.iter().map(|src| resolve_module_path(cx, &fname, src)).collect();
+        let joined: Rc<str> = Rc::from(paths.join("\n").as_str());
+        cx.define_value(o, PropKey::Atom(Atom::from("$starPath")), JSValue::Str(JsStr::new(joined)), PropFlags::HIDDEN);
         let mut visited: std::collections::HashSet<Rc<str>> = std::collections::HashSet::new();
         visited.insert(cx.filename.clone());
-        let mut queue: std::collections::VecDeque<Rc<str>> = std::collections::VecDeque::new();
-        queue.push_back(star_path.clone());
+        let mut queue: std::collections::VecDeque<Rc<str>> = paths.iter().rev().cloned().collect();
         while let Some(path) = queue.pop_front() {
             if !visited.insert(path.clone()) {
                 continue;
@@ -534,13 +579,13 @@ fn populate_namespace(cx: &mut Context, ns: &JSValue, program: &Program, env: &R
             let src_ns = match link_namespace(cx, &path) {
                 Ok(v) => v,
                 Err(e) => {
-                    eprintln!("warning: export * from \"{}\": {}", src, e);
+                    eprintln!("warning: export * from \"{}\": {}", path, e);
                     continue;
                 }
             };
             let Some(so) = src_ns.as_object() else { continue };
             // transitively re-exported star sources queued by that module
-            if let Some(inner) = ns_star_src(cx, so) {
+            for inner in ns_star_src(cx, so) {
                 queue.push_back(inner);
             }
             let keys = cx.own_keys(so);
@@ -710,9 +755,27 @@ fn eval_module_body(cx: &mut Context, filename: &str, owned: bool) -> JsResult<(
     cx.strict = true;
     cx.module_stack.push(Rc::from(filename));
     let r = (|cx: &mut Context| -> JsResult<()> {
+        // dependencies: static imports AND `export … from` re-export sources
+        // — both are ModuleRequests (spec 16.2.1.7); a re-export's source
+        // body MUST run before its accessors can read initialized bindings
         for imp in &prog.imports {
             let path = resolve_module_path(cx, filename, &imp.source);
             eval_module_body(cx, &path, true)?;
+        }
+        for ex in &prog.exports {
+            let src = match ex {
+                ExportDecl::Named { source: Some(s), .. } => Some(s),
+                ExportDecl::All { source, .. } => Some(source),
+                _ => None,
+            };
+            if let Some(s) = src {
+                let path = resolve_module_path(cx, filename, s);
+                // export-from sources are ModuleRequests too; they may never
+                // have been instantiated (no import pointed at them) — link
+                // before evaluating so the env exists
+                link_namespace(cx, &path)?;
+                eval_module_body(cx, &path, true)?;
+            }
         }
         let mut ec = ExecCtx::new(env.clone(), JSValue::Object(cx.realm().global));
         ec.in_strict = true;
@@ -812,6 +875,30 @@ pub fn hoist_var_scope(cx: &mut Context, stmts: &[Stmt], env: &Rc<Environment>) 
                     env.declare(cx, n, fv, SlotKind::FnDecl);
                 }
             }
+            Stmt::Export { decl, .. } => match decl {
+                // module `export var x = v`: the binding is INSTANTIATED at
+                // link time as `undefined` (spec 16.2.1.4 InitializeEnvironment);
+                // self-imports observe exactly that before the body runs.
+                // let/const export the same, as uninitialized TDZ slots
+                ExportDecl::Var { decls, kind } => {
+                    for d in decls {
+                        for n in bind_names(&d.target) {
+                            if *kind == VarKind::Var {
+                                env.declare(cx, &n, JSValue::Undefined, SlotKind::Var);
+                            } else {
+                                env.define(&n, VarSlot { value: JSValue::Undefined, kind: SlotKind::Let, initialized: false });
+                            }
+                        }
+                    }
+                }
+                ExportDecl::Func(f) => {
+                    if let Some(n) = &f.name {
+                        let fv = make_function(cx, f, env.clone());
+                        env.define(n, VarSlot { value: fv, kind: SlotKind::FnDecl, initialized: true });
+                    }
+                }
+                _ => {}
+            },
             Stmt::Block(_) | Stmt::If { .. } | Stmt::For(_) | Stmt::While { .. } | Stmt::DoWhile { .. } | Stmt::Labeled { .. } | Stmt::Try { .. } | Stmt::Switch { .. } => {
                 // nested blocks have their own let scopes; only var/fn hoist up.
                 nested_var_hoist(cx, st, env);

@@ -38,9 +38,13 @@ pub enum Expr {
     /// `new.target`
     NewTarget(Loc),
     /// [a, , ...b]
-    Array { items: Vec<ArrayItem>, loc: Loc },
+    Array { items: Vec<ArrayItem>, loc: Loc,
+        /// TRUE when a `...rest` is followed by a comma or any element
+        /// (e.g. `[...a,]`, `[...a, b]`) — legal as a literal spread,
+        /// illegal as a destructuring target (ng-pinned cover re-check)
+        rest_comma: bool },
     /// { a: 1, ...b, get x(){}, m(){} }
-    Object { props: Vec<ObjectProp>, loc: Loc },
+    Object { props: Vec<ObjectProp>, loc: Loc, rest_comma: bool },
     /// `a, b`
     Seq(Vec<Expr>, Loc),
     Unary { op: UnaryOp, arg: Box<Expr>, loc: Loc },
@@ -391,8 +395,12 @@ pub enum ExportDecl {
     DefaultExpr(Expr),
     DefaultFunc(Rc<FunctionDef>),
     DefaultClass(Rc<ClassDecl>),
-    Named { names: Vec<(Atom, Atom)> }, // (local, exported)
-    All { source: Rc<str> },
+    /// (local, exported); `source: Some` marks a re-export (`export {a as b}
+    /// from "./m"`) — the names resolve against the SOURCE module namespace,
+    /// never this module's own bindings
+    Named { names: Vec<(Atom, Atom)>, source: Option<Rc<str>> },
+    /// `export * from "./m"` — `alias: Some` marks `export * as ns from`
+    All { source: Rc<str>, alias: Option<Atom> },
     Var { decls: Vec<VarDeclarator>, kind: VarKind },
     Func(Rc<FunctionDef>),
     Class(Rc<ClassDecl>),

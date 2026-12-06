@@ -266,6 +266,17 @@ impl<'a> Parser<'a> {
     fn at_kw_lit(&self, kw: Keyword) -> bool {
         matches!(self.cur(), Token { kind: TokenKind::Keyword(k), escaped: false, .. } if *k == kw)
     }
+    /// the `of` enumerate marker: ONLY an unescaped spelling (spec
+    /// ForOfStatement: `of` is a RESERVED WORD in the head position, so an
+    /// escaped `o\u0066` is a plain IdentifierName — ng-pinned)
+    fn at_of(&self) -> bool {
+        match self.cur() {
+            Token { kind: TokenKind::Keyword(Keyword::Of), escaped: false, .. } => true,
+            Token { kind: TokenKind::Ident(a), escaped: false, .. } => a.as_str() == "of",
+            _ => false,
+        }
+    }
+
     /// contextual keyword token with this exact spelling (ident or contextual kw)
     fn at_word(&self, w: &str) -> bool {
         match &self.cur().kind {
@@ -296,6 +307,15 @@ impl<'a> Parser<'a> {
         }
     }
     #[inline]
+    fn eat_kw_lit(&mut self, kw: Keyword) -> bool {
+        if self.at_kw_lit(kw) {
+            self.p += 1;
+            true
+        } else {
+            false
+        }
+    }
+
     fn eat_kw(&mut self, kw: Keyword) -> bool {
         if self.at_kw(kw) {
             self.p += 1;
@@ -305,8 +325,16 @@ impl<'a> Parser<'a> {
         }
     }
     #[inline]
-    fn eat_word(&mut self, w: &str) -> bool {
-        if self.at_word(w) {
+    /// `as`/`from` are keyword MARKERS in module specs: ONLY the unescaped
+    /// spelling matches (an escaped `a\u0073` is an IdentifierName — ng-pinned)
+    fn at_word_lit(&self, w: &str) -> bool {
+        if self.cur().escaped {
+            return false;
+        }
+        self.at_word(w)
+    }
+    fn eat_word_lit(&mut self, w: &str) -> bool {
+        if self.at_word_lit(w) {
             self.p += 1;
             true
         } else {
@@ -579,13 +607,19 @@ impl<'a> Parser<'a> {
     /// `let` opens a declaration when a declarator follows (not `let = x`,
     /// not `let.foo`, not `let(...)` as calls/assignments on the binding).
     fn let_is_decl(&self) -> bool {
-        let n = self.ahead(1);
-        if n.lf {
+        // an escaped `l\u0065t` is an IdentifierName, never the keyword
+        if self.cur().escaped {
             return false;
         }
+        let n = self.ahead(1);
         match &n.kind {
-            TokenKind::Ident(_) | TokenKind::LBracket | TokenKind::LBrace => true,
-            TokenKind::Keyword(kw) => contextual(*kw).is_some(),
+            // `let [` opens a declaration across ANY newline: the
+            // ExpressionStatement lookahead restriction (ng-pinned:
+            // `if (0) let\n[a] = 0` is a SyntaxError, while `let\nx` and
+            // `let\n{}` ASI into an expression statement)
+            TokenKind::LBracket => true,
+            TokenKind::Ident(_) | TokenKind::LBrace => !n.lf,
+            TokenKind::Keyword(kw) => contextual(*kw).is_some() && !n.lf,
             _ => false,
         }
     }
@@ -802,6 +836,32 @@ impl<'a> Parser<'a> {
             // lexical enumerate head (`for (let x of y)`) makes a loop scope
             enum_kind = if matches!(kind, VarKind::Var) { None } else { Some(kind) };
             let decls = self.for_declarators()?;
+            let of_head = self.at_of();
+            let in_head = self.at_kw(Keyword::In);
+            if of_head || in_head {
+                // spec 14.7.5/14.7.6 ForInOfHead: a LexicalDeclaration in
+                // the head NEVER carries an initializer; `var` loses its
+                // Annex-B init too under `of` (sloppy `for (k = 0 in it)`
+                // with a single var-decl remains the wrapped exception)
+                let has_init = decls.iter().any(|d| d.init.is_some());
+                if has_init {
+                    if of_head {
+                        return Err(self.syn_at("a declaration in the head of a for-of loop can't have an initializer", loc));
+                    }
+                    if kind != VarKind::Var || self.strict {
+                        return Err(self.syn_at("a declaration in the head of a for-in loop can't have an initializer", loc));
+                    }
+                }
+                // the head is a RestrictedProduction: ONE binding, no commas
+                if decls.len() > 1 {
+                    return Err(self.syn_at("invalid for-in/of head", loc));
+                }
+                // lexical head: `let` is not a valid binding identifier, and
+                // its bound names must be unique (no redefinition in one head)
+                if kind != VarKind::Var {
+                    self.check_lex_head_names(&decls, loc)?;
+                }
+            }
             if self.eat_kw(Keyword::In) {
                 // sloppy `for (var k = init in it)`: bind init first, iterate k
                 if decls.len() == 1 && decls[0].init.is_some() {
@@ -813,23 +873,27 @@ impl<'a> Parser<'a> {
                     return self.wrap_var_init_decl(decls, kind, target, iter, body, false, is_await, loc);
                 }
                 enumerate = Some((head_target(&decls)?, self.expression()?));
-            } else if self.at_word("of") {
+            } else if of_head {
                 self.p += 1;
                 is_of = true;
                 if decls.len() == 1 && decls[0].init.is_some() {
                     let target = AssignTarget::Ident(atom_of_target(&decls[0].target)?, loc);
-                    let iter = self.expression()?;
+                    let iter = self.assign()?;
                     self.no_in = saved_no_in;
                     self.expect(TokenKind::RParen)?;
                     let body = self.parse_statement()?;
                     return self.wrap_var_init_decl(decls, kind, target, iter, body, true, is_await, loc);
                 }
-                enumerate = Some((head_target(&decls)?, self.expression()?));
+                enumerate = Some((head_target(&decls)?, self.assign()?));
             } else {
                 self.require_initializers(&decls, kind)?;
                 init = Some(ForInit::Var { decls, kind });
             }
         } else {
+            // plain (unescaped) `async` at the head: RESERVED before `of`;
+            // the head is `async` followed by `of` directly
+            let head_of = matches!(self.ahead(1).kind, TokenKind::Keyword(Keyword::Of));
+            let head_async = matches!(self.cur(), Token { kind: TokenKind::Keyword(Keyword::Async), escaped: false, .. }) && head_of;
             let e = self.assign()?;
             if self.at(TokenKind::Comma) {
                 // spec 14.6.5.2: the expression init is a full Expression —
@@ -840,14 +904,27 @@ impl<'a> Parser<'a> {
                     parts.push(self.assign()?);
                 }
                 init = Some(ForInit::Expr(Expr::Seq(parts, loc)));
-            } else if self.at_kw(Keyword::In) || self.at_word("of") {
+            } else if self.at_kw(Keyword::In) || self.at_of() {
                 // for-in/of loop targets are binding patterns: strict rejects
                 // eval/arguments (spec 14.7.5 + 13.2.4)
-                is_of = self.at_word("of");
+                is_of = self.at_of();
+                if is_of && head_async && matches!(&e, Expr::Ident(a, _) if a.as_str() == "async") {
+                    // `async of`: `async` is RESERVED in the ForOf head (ng-pinned)
+                    return Err(self.syn_at("'for of' expression cannot start with 'async'", loc));
+                }
+                // BOTH heads take a CoverLeftHandSideExpression: the same
+                // assignment-pattern re-check applies to for-IN (`for
+                // ([...x, y] in …)` rejects, ng-pinned)
+                self.check_cover_target(&e, loc)?;
                 self.p += 1;
                 let at = to_assign_target(e)?;
                 self.check_restricted_assign(&at, loc)?;
-                enumerate = Some((at, self.expression()?));
+                // spec 14.7.4/14.7.5: the for-IN iterable is a full
+                // Expression (commas legal, `for (x in a, b)`), the for-OF
+                // iterable is an AssignmentExpression (`for (x of a, b)`
+                // rejects)
+                let iter = if is_of { self.assign()? } else { self.expression()? };
+                enumerate = Some((at, iter));
             } else {
                 init = Some(ForInit::Expr(e));
             }
@@ -1029,7 +1106,7 @@ impl<'a> Parser<'a> {
             if self.at(TokenKind::Bin(BinOpTok::Mul)) {
                 // import * as ns from
                 self.p += 1;
-                if !self.eat_word("as") {
+                if !self.eat_word_lit("as") {
                     return Err(self.syn("expected `as` after `*` in import"));
                 }
                 let (a, _) = self.ident_req()?;
@@ -1038,7 +1115,7 @@ impl<'a> Parser<'a> {
                 self.p += 1;
                 while !self.at(TokenKind::RBrace) && !self.at_eof() {
                     let imported = self.module_export_name()?;
-                    let local = if self.eat_word("as") {
+                    let local = if self.eat_word_lit("as") {
                         let (a, _) = self.ident_req()?;
                         a
                     } else {
@@ -1051,7 +1128,7 @@ impl<'a> Parser<'a> {
                 }
                 self.expect(TokenKind::RBrace)?;
             }
-            if !self.eat_word("from") {
+            if !self.eat_word_lit("from") {
                 return Err(self.syn("expected `from` in import declaration"));
             }
         }
@@ -1085,7 +1162,9 @@ impl<'a> Parser<'a> {
     fn export_stmt(&mut self, loc: Loc) -> JsResult<Stmt> {
         self.expect_kw(Keyword::Export)?;
         let decl;
-        if self.eat_kw(Keyword::Default) {
+        // `default` is a MARKER: only the unescaped spelling opens a default
+        // export (ng-pinned: `export d\u0065fault 0` is a SyntaxError)
+        if self.eat_kw_lit(Keyword::Default) {
             decl = if self.at_kw(Keyword::Function) {
                 ExportDecl::DefaultFunc(Rc::new(self.function(Some(false), false, self.start_at(self.p))?))
             } else if self.at_kw_lit(Keyword::Async) && self.ahead(1).kind == TokenKind::Keyword(Keyword::Function) && !self.ahead(1).lf {
@@ -1100,31 +1179,29 @@ impl<'a> Parser<'a> {
             self.semi()?;
         } else if self.at(TokenKind::Bin(BinOpTok::Mul)) {
             self.p += 1;
-            let alias = if self.eat_word("as") { Some(self.module_export_name()?) } else { None };
-            if !self.eat_word("from") {
+            let alias = if self.eat_word_lit("as") { Some(self.module_export_name()?) } else { None };
+            if !self.eat_word_lit("from") {
                 return Err(self.syn("expected `from` in export"));
             }
             let source = self.str_specifier()?;
-            let _ = alias;
             self.semi()?;
-            decl = ExportDecl::All { source };
+            decl = ExportDecl::All { source, alias };
         } else if self.at(TokenKind::LBrace) {
             self.p += 1;
             let mut names: Vec<(Atom, Atom)> = Vec::new();
             while !self.at(TokenKind::RBrace) && !self.at_eof() {
                 let local = self.module_export_name()?;
-                let exported = if self.eat_word("as") { self.module_export_name()? } else { local.clone() };
+                let exported = if self.eat_word_lit("as") { self.module_export_name()? } else { local.clone() };
                 names.push((local, exported));
                 if !self.eat(TokenKind::Comma) {
                     break;
                 }
             }
             self.expect(TokenKind::RBrace)?;
-            if self.eat_word("from") {
-                let _ = self.str_specifier()?;
-            }
+            // `export {a} from "./m"` — names resolve against the source ns
+            let source = if self.eat_word_lit("from") { Some(self.str_specifier()?) } else { None };
             self.semi()?;
-            decl = ExportDecl::Named { names };
+            decl = ExportDecl::Named { names, source };
         } else if matches!(self.cur().kind, TokenKind::Keyword(Keyword::Var) | TokenKind::Keyword(Keyword::Const)) || (self.at_kw(Keyword::Let) && self.let_is_decl()) {
             let kind = decl_kind(&self.cur().kind);
             self.p += 1;
@@ -1953,22 +2030,34 @@ impl<'a> Parser<'a> {
             TokenKind::LBracket => {
                 self.p += 1;
                 let mut items: Vec<ArrayItem> = Vec::new();
+                // rest element must be last: set the flag when a spread is
+                // followed by a comma / element / elision (cover re-check)
+                let mut rest_comma = false;
+                let mut seen_rest = false;
                 while !self.at(TokenKind::RBracket) && !self.at_eof() {
                     if self.eat(TokenKind::Comma) {
+                        if seen_rest {
+                            rest_comma = true;
+                        }
                         items.push(ArrayItem::Hole);
                         continue;
                     }
                     if self.eat(TokenKind::Ellipsis) {
+                        seen_rest = true;
                         items.push(ArrayItem::Spread(self.assign()?));
                     } else {
                         items.push(ArrayItem::Expr(self.assign()?));
                     }
-                    if !self.eat(TokenKind::Comma) {
-                        break;
+                    if self.eat(TokenKind::Comma) {
+                        if seen_rest {
+                            rest_comma = true;
+                        }
+                        continue;
                     }
+                    break;
                 }
                 self.expect(TokenKind::RBracket)?;
-                Ok(Expr::Array { items, loc: tk.loc })
+                Ok(Expr::Array { items, loc: tk.loc, rest_comma })
             }
             TokenKind::LBrace => self.object_literal(),
             TokenKind::Keyword(Keyword::Function) => Ok(Expr::Function(Rc::new(self.function(None, false, tk.start)?), tk.loc)),
@@ -2016,11 +2105,19 @@ impl<'a> Parser<'a> {
     fn object_literal(&mut self) -> JsResult<Expr> {
         let loc = self.expect(TokenKind::LBrace)?;
         let mut props: Vec<ObjectProp> = Vec::new();
+        // rest property must be last: `,` or another prop after `...r`
+        // flags the literal rest-target-invalid (cover re-check)
+        let mut rest_comma = false;
+        let mut seen_spread = false;
         while !self.at(TokenKind::RBrace) && !self.at_eof() {
             if self.eat(TokenKind::Comma) {
+                if seen_spread {
+                    rest_comma = true;
+                }
                 continue;
             }
             if self.eat(TokenKind::Ellipsis) {
+                seen_spread = true;
                 props.push(ObjectProp { key: PropKey::Ident(self.intern("__spread")), kind: ObjectPropKind::Spread(self.assign()?) });
                 if !self.at(TokenKind::Comma) {
                     break;
@@ -2093,12 +2190,15 @@ impl<'a> Parser<'a> {
                     _ => return Err(self.syn_at("invalid shorthand property", tk.loc)),
                 }
             }
+            if seen_spread {
+                rest_comma = true;
+            }
             if !self.at(TokenKind::Comma) {
                 break;
             }
         }
         self.expect(TokenKind::RBrace)?;
-        Ok(Expr::Object { props, loc })
+        Ok(Expr::Object { props, loc, rest_comma })
     }
 
     /// a property-name token follows at offset n (get/set/accessor probe)
@@ -2566,6 +2666,97 @@ impl<'a> Parser<'a> {
                 Self::check_single_stmt(body, loc, inner, strict)
             }
             _ => Ok(()),
+        }
+    }
+
+    /// spec 14.7.5 ForBinding: a lexical enumerate head may not bind `let`,
+    /// and its bound names must be pairwise distinct.
+    fn check_lex_head_names(&self, decls: &[VarDeclarator], loc: Loc) -> JsResult<()> {
+        let mut seen: Vec<String> = Vec::new();
+        for d in decls {
+            for n in crate::runtime::bind_names(&d.target) {
+                if n.as_str() == "let" {
+                    return Err(self.syn_at("'let' is not a valid lexical identifier", loc));
+                }
+                if seen.iter().any(|s| *s == n.as_str()) {
+                    return Err(self.syn_at("invalid redefinition of lexical identifier", loc));
+                }
+                seen.push(n.as_str().to_string());
+            }
+        }
+        Ok(())
+    }
+
+    /// Cover grammar re-check for a bare enumerate head (`for ([...] of x)`):
+    /// shapes the expression parse accepted but no binding target allows —
+    /// a rest not in last position (or followed by a comma/another element),
+    /// a rest carrying an initializer, comma sequences / calls / method
+    /// definitions nested inside the pattern (ng-pinned).
+    fn check_cover_target(&self, e: &Expr, loc: Loc) -> JsResult<()> {
+        match e {
+            Expr::Array { items, loc, rest_comma } => {
+                // a rest must be the LAST element: the literal loop flags a
+                // rest followed by a comma/element (cover path keeps commas
+                // invisible in the AST otherwise)
+                if *rest_comma {
+                    return Err(self.syn_at("rest element must be the last one", *loc));
+                }
+                for it in items {
+                    match it {
+                        ArrayItem::Spread(inner) => match inner {
+                            Expr::Ident(..) | Expr::Member { .. } => {}
+                            Expr::Array { .. } | Expr::Object { .. } => self.check_cover_target(inner, *loc)?,
+                            _ => return Err(self.syn_at("invalid destructuring target", *loc)),
+                        },
+                        ArrayItem::Expr(inner) => self.check_cover_elem(inner, *loc)?,
+                        ArrayItem::Hole => {}
+                    }
+                }
+                Ok(())
+            }
+            Expr::Object { props, loc, rest_comma } => {
+                // a rest property must be the LAST property
+                if *rest_comma {
+                    return Err(self.syn_at("assignment rest property must be last", *loc));
+                }
+                for op in props {
+                    match &op.kind {
+                        ObjectPropKind::Value(v) => self.check_cover_elem(v, *loc)?,
+                        ObjectPropKind::Shorthand(_) => {}
+                        ObjectPropKind::Spread(inner) => match inner {
+                            Expr::Ident(..) | Expr::Member { .. } => {}
+                            _ => return Err(self.syn_at("invalid destructuring target", *loc)),
+                        },
+                        ObjectPropKind::Getter(_) | ObjectPropKind::Setter(_) | ObjectPropKind::Method(_) => {
+                            return Err(self.syn_at("invalid destructuring target", *loc));
+                        }
+                    }
+                }
+                Ok(())
+            }
+            Expr::Assign { target, .. } => match &**target {
+                AssignTarget::Ident(..) | AssignTarget::Member { .. } => Ok(()),
+                AssignTarget::Pattern(_, _) => Ok(()),
+            },
+            // a bare identifier / member is the common legal target
+            Expr::Ident(..) | Expr::Member { .. } => Ok(()),
+            // anything else (literals, calls, sequences, arrows…) never binds
+            other => Err(self.syn_at("invalid for-in/of left hand-side", first_loc(other))),
+        }
+    }
+
+    /// One element of a cover pattern: assignment targets nest; defaults are
+    /// free expressions but their TARGET must itself nest; sequences, calls
+    /// and literals never bind.
+    fn check_cover_elem(&self, e: &Expr, loc: Loc) -> JsResult<()> {
+        match e {
+            Expr::Ident(..) | Expr::Member { .. } => Ok(()),
+            Expr::Array { .. } | Expr::Object { .. } => self.check_cover_target(e, loc),
+            Expr::Assign { target, .. } => match &**target {
+                AssignTarget::Ident(..) | AssignTarget::Member { .. } => Ok(()),
+                AssignTarget::Pattern(..) => Ok(()),
+            },
+            _ => Err(self.syn_at("invalid destructuring target", loc)),
         }
     }
 
@@ -3066,7 +3257,7 @@ fn pattern_as_expr(p: &Pattern, loc: Loc) -> Expr {
             if let Some(r) = rest {
                 out.push(ArrayItem::Spread(pattern_as_expr(r, loc)));
             }
-            Expr::Array { items: out, loc }
+            Expr::Array { items: out, loc, rest_comma: false }
         }
         Pattern::Object { props, rest } => {
             let mut out: Vec<ObjectProp> = Vec::new();
@@ -3105,7 +3296,7 @@ fn pattern_as_expr(p: &Pattern, loc: Loc) -> Expr {
             if let Some(r) = rest {
                 out.push(ObjectProp { key: PropKey::Ident(Atom::from("__rest")), kind: ObjectPropKind::Spread(pattern_as_expr(r, loc)) });
             }
-            Expr::Object { props: out, loc }
+            Expr::Object { props: out, loc, rest_comma: false }
         }
     }
 }
@@ -4379,7 +4570,7 @@ mod tests {
         assert!(matches!(p.exports[3], ExportDecl::Var { kind: VarKind::Const, .. }));
         assert!(matches!(p.exports[4], ExportDecl::Func(_)));
         assert!(matches!(p.exports[5], ExportDecl::Class(_)));
-        assert!(matches!(&p.exports[6], ExportDecl::Named { names } if names.len() == 2));
+        assert!(matches!(&p.exports[6], ExportDecl::Named { names, .. } if names.len() == 2));
         assert!(matches!(&p.exports[7], ExportDecl::All { .. }));
         // dynamic import is an expression statement
         assert!(matches!(last("import('m')"), Stmt::Expr { expr: Expr::ImportCall(..), .. }));

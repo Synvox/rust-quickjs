@@ -2016,7 +2016,7 @@ fn eval_import_call(cx: &mut Context, ec: &mut ExecCtx, spec: &Expr) -> JsResult
                         .exports
                         .iter()
                         .flat_map(|ex| match ex {
-                            ExportDecl::Named { names } => names.clone(),
+                            ExportDecl::Named { names, .. } => names.clone(),
                             ExportDecl::DefaultFunc(f) => f.name.clone().map(|n| (n, Atom::from("default"))).into_iter().collect(),
                             ExportDecl::DefaultClass(c) => c.name.clone().map(|n| (n, Atom::from("default"))).into_iter().collect(),
                             ExportDecl::Var { decls, .. } => decls.iter().flat_map(|d| crate::runtime::bind_names(&d.target)).map(|n| (n.clone(), n)).collect(),
@@ -2038,6 +2038,24 @@ fn eval_import_call(cx: &mut Context, ec: &mut ExecCtx, spec: &Expr) -> JsResult
                             let ek = exported.0.clone();
                             let hk = cx.to_property_key(JSValue::Str(JsStr::new(ek)))?;
                             cx.define(nso, hk, Prop::data(v, PropFlags::DEFAULT));
+                        }
+                        // re-exports: accessors reading through the source ns
+                        let mut reexports: Vec<(Atom, Rc<str>, Atom)> = Vec::new();
+                        for ex in &prog.exports {
+                            if let ExportDecl::Named { names, source: Some(src) } = ex {
+                                for (local, exported) in names {
+                                    reexports.push((exported.clone(), src.clone(), local.clone()));
+                                }
+                            }
+                        }
+                        let fname = cx.filename.clone();
+                        for (exported, src, local) in reexports {
+                            let path = crate::runtime::resolve_module_path(cx, &fname, &src);
+                            let Ok(v) = crate::runtime::link_namespace(cx, &path) else { continue };
+                            let Some(so) = v.as_object() else { continue };
+                            let g = cx.new_native_fn_with_home("get", 0, crate::runtime::ns_star_getter, JSValue::Str(JsStr::new(local.0.clone())), so);
+                            let hk = cx.to_property_key(JSValue::Str(JsStr::new(exported.0.clone())))?;
+                            cx.define_accessor(nso, hk, g, JSValue::Undefined, PropFlags { writable: false, enumerable: true, configurable: false });
                         }
                     }
                     Ok(ns)
@@ -2622,7 +2640,7 @@ mod tests {
         Expr::Assign { target: Box::new(AssignTarget::Pattern(p, L)), op: AssignOp::Set, value: Box::new(v), loc: L, lhs_paren: false }
     }
     fn arr(items: Vec<ArrayItem>) -> Expr {
-        Expr::Array { items, loc: L }
+        Expr::Array { items, loc: L, rest_comma: false }
     }
     fn e_(e: Expr) -> ArrayItem {
         ArrayItem::Expr(e)
@@ -2631,7 +2649,7 @@ mod tests {
         ArrayItem::Spread(e)
     }
     fn obj(props: Vec<ObjectProp>) -> Expr {
-        Expr::Object { props, loc: L }
+        Expr::Object { props, loc: L, rest_comma: false }
     }
     fn kv(k: &str, v: Expr) -> ObjectProp {
         ObjectProp { key: PropKey::Ident(Atom::from(k)), kind: ObjectPropKind::Value(v) }
