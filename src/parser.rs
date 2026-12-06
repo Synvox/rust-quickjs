@@ -90,7 +90,7 @@ impl Drop for DepthGuard {
 
 /// Parse a whole script (sloppy unless a `"use strict"` prologue appears).
 pub fn parse_script(cx: &mut Context, src: &str) -> JsResult<Program> {
-    parse_script_seeded(cx, src, false, false, false)
+    parse_script_seeded(cx, src, false, false, false, false)
 }
 
 /// Direct-eval parse: the code runs inside the CALLER's function frame, so
@@ -100,17 +100,18 @@ pub fn parse_script(cx: &mut Context, src: &str) -> JsResult<Program> {
 /// stacks are pre-seeded with the caller's actual permission: `home` = the
 /// caller has a [[HomeObject]] (method / field initializer / static block),
 /// `ctor` = the caller is a derived constructor body.
-pub fn parse_script_eval(cx: &mut Context, src: &str, home: bool, ctor: bool, inherit_strict: bool) -> JsResult<Program> {
-    parse_script_seeded(cx, src, home, ctor, inherit_strict)
+pub fn parse_script_eval(cx: &mut Context, src: &str, home: bool, ctor: bool, nt: bool, inherit_strict: bool) -> JsResult<Program> {
+    parse_script_seeded(cx, src, home, ctor, nt, inherit_strict)
 }
 
-fn parse_script_seeded(cx: &mut Context, src: &str, home: bool, ctor: bool, inherit_strict: bool) -> JsResult<Program> {
+fn parse_script_seeded(cx: &mut Context, src: &str, home: bool, ctor: bool, nt: bool, inherit_strict: bool) -> JsResult<Program> {
     let toks = tokenize(src)?;
     let cx_strict = cx.strict;
     let mut p = Parser::new(cx, toks);
     p.strict = cx_strict || inherit_strict || p.prologue_strict_here();
     p.home.push(home);
     p.ctor.push(ctor);
+    p.nt_ok = nt;
     let mut stmts: Vec<Stmt> = Vec::new();
     let mut imports: Vec<ImportDecl> = Vec::new();
     let mut exports: Vec<ExportDecl> = Vec::new();
@@ -219,6 +220,12 @@ struct Parser<'a> {
     is_module: bool,
     /// inside ANY function body (incl. arrows/methods): module-goal
     /// top-level `return` is an early SyntaxError only OUTSIDE functions
+    /// `new.target` legality (spec 19.2.1.1 IN_FUNC/IN_GLOBAL goals):
+    /// plain functions, methods, field initializers and static blocks open
+    /// it; arrows and blocks INHERIT it; module/script top level and
+    /// indirect eval close it (ng-pinned: `() => new.target` at top level
+    /// is a SyntaxError, `function f(){ eval("new.target") }` is legal)
+    nt_ok: bool,
     in_fnc: bool,
     /// parse position is a ModuleItem (module goal, top of ModuleBody):
     /// `import`/`export` ONLY appear there (spec 16.2 ModuleItem) — the
@@ -238,7 +245,7 @@ impl<'a> Parser<'a> {
         if t.is_empty() {
             t.push(Token { kind: TokenKind::EOF, loc: Loc::UNKNOWN, lf: false, escaped: false, octal: false, str_strict_bad: false, start: 0, end: 0 });
         }
-        Parser { cx, t, p: 0, strict: false, depth: Rc::new(std::cell::Cell::new(0)), no_in: false, has_with: false, priv_scopes: Vec::new(), home: Vec::new(), ctor: Vec::new(), cur_derived: false, in_gen: false, is_module: false, in_fnc: false, mod_item: false }
+        Parser { cx, t, p: 0, strict: false, depth: Rc::new(std::cell::Cell::new(0)), no_in: false, has_with: false, priv_scopes: Vec::new(), home: Vec::new(), ctor: Vec::new(), cur_derived: false, in_gen: false, is_module: false, in_fnc: false, mod_item: false, nt_ok: false }
     }
 
     // ——— token primitives ———
@@ -1916,6 +1923,11 @@ impl<'a> Parser<'a> {
                 if let Token { kind: TokenKind::Ident(a), escaped: false, .. } = self.ahead(1) {
                     if a.as_str() == "target" {
                         self.p += 2;
+                        // new.target ONLY inside a non-arrow function body
+                        // (spec 15.1.1.1; ng-pinned at module/script top)
+                        if !self.nt_ok {
+                            return Err(self.syn_at("new.target only allowed within functions", loc));
+                        }
                         return Ok(Expr::NewTarget(loc));
                     }
                 }
@@ -2072,6 +2084,16 @@ impl<'a> Parser<'a> {
             }
             TokenKind::Keyword(Keyword::Super) => {
                 self.p += 1;
+                // a bare `super` is legal ONLY as a super() callee or the base
+                // of a member access, and both need a [[HomeObject]] context
+                // (spec 12.3.7)
+                if self.at(TokenKind::LParen) {
+                    self.require_super_call(tk.loc)?;
+                } else if self.at(TokenKind::Dot) || self.at(TokenKind::LBracket) {
+                    self.require_super_member(tk.loc)?;
+                } else {
+                    return Err(self.syn_at("invalid use of 'super'", tk.loc));
+                }
                 Ok(Expr::Super(tk.loc))
             }
             TokenKind::Keyword(Keyword::Import) => {
@@ -2341,6 +2363,9 @@ impl<'a> Parser<'a> {
         // (arrows are the only lexical scope that re-exposes it)
         self.home.push(false);
         self.ctor.push(false);
+        // a plain function OPENS `new.target` legality for its body (and
+        // for direct eval inside it); restored so outer code stays closed
+        let saved_nt = std::mem::replace(&mut self.nt_ok, true);
         // generator body: `yield` becomes the YieldExpression operator
         let saved_in_gen = std::mem::replace(&mut self.in_gen, is_gen);
         let saved_in_fnc = std::mem::replace(&mut self.in_fnc, true);
@@ -2349,6 +2374,7 @@ impl<'a> Parser<'a> {
         self.in_fnc = saved_in_fnc;
         self.home.pop();
         self.ctor.pop();
+        self.nt_ok = saved_nt;
         let strict = self.strict;
         self.strict = saved_strict;
         check_strict_body_params(&params, body_strict_here, loc)?;
@@ -2376,9 +2402,11 @@ impl<'a> Parser<'a> {
         let saved_in_gen = std::mem::replace(&mut self.in_gen, is_gen);
         let saved_in_fnc = std::mem::replace(&mut self.in_fnc, true);
         self.home.push(true);
+        let saved_nt = std::mem::replace(&mut self.nt_ok, true);
         let params = self.formals()?;
         let body = self.block_body()?;
         self.home.pop();
+        self.nt_ok = saved_nt;
         self.in_gen = saved_in_gen;
         self.in_fnc = saved_in_fnc;
         let body_strict = prologue_strict(&body);
@@ -2460,6 +2488,9 @@ impl<'a> Parser<'a> {
         // private-name chain: frame pushed here, closed after `}`
         self.priv_scopes.push(PrivFrame { bounds: Vec::new(), refs: Vec::new() });
         let saved_cur_derived = std::mem::replace(&mut self.cur_derived, has_super_class);
+        // field initializers and static blocks are function code: `new.target`
+        // parses legally there (ng-pinned), regardless of the outer position
+        let saved_nt_class = std::mem::replace(&mut self.nt_ok, true);
         let mut elements: Vec<ClassElement> = Vec::new();
         while !self.at(TokenKind::RBrace) && !self.at_eof() {
             if self.eat(TokenKind::Semi) {
@@ -2471,6 +2502,7 @@ impl<'a> Parser<'a> {
             }
             elements.push(el);
         }
+        self.nt_ok = saved_nt_class;
         self.cur_derived = saved_cur_derived;
         self.strict = saved_strict_class;
         self.expect(TokenKind::RBrace)?;
@@ -4335,7 +4367,9 @@ mod tests {
         assert!(matches!(last("new Foo(1)"), Stmt::Expr { expr: Expr::New { .. }, .. }));
         assert!(matches!(last("new Foo"), Stmt::Expr { expr: Expr::New { args, .. }, .. } if args.is_empty()));
         assert!(matches!(last("new new Foo()()"), Stmt::Expr { expr: Expr::New { callee, .. }, .. } if matches!(*callee, Expr::New { .. })));
-        assert!(matches!(last("new.target"), Stmt::Expr { expr: Expr::NewTarget(_), .. }));
+        // new.target parses only inside function code (spec 19.2.1.1)
+        assert!(matches!(last("function f(){ new.target; }"), Stmt::FunctionDef(_)));
+        bad("new.target");
         assert!(matches!(last("f(...xs)"), Stmt::Expr { expr: Expr::Call { args, .. }, .. } if matches!(args[0], CallArg::Spread(_))));
     }
 

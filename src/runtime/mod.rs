@@ -91,6 +91,10 @@ pub struct Environment {
     pub with_obj: Option<JSObject>,
     /// marks the function/global var scope: `var` and hoisted fns land here
     pub is_var_scope: bool,
+    /// `new.target` legality of direct eval parsed at this frame: TRUE in
+    /// a non-arrow function/method frame, inherited by blocks and arrows,
+    /// FALSE at module/script top level and under indirect eval
+    pub nt_ok: std::cell::Cell<bool>,
     /// the global var scope: `var`/function bindings are global-object
     /// properties, not private slots (spec 18.2.1.3: the global environment
     /// record's DeclarativeRecord is empty — it delegates to the object);
@@ -100,17 +104,19 @@ pub struct Environment {
 
 impl Environment {
     pub fn new(parent: Option<Rc<Environment>>, is_var_scope: bool) -> Rc<Environment> {
-        Rc::new(Environment { vars: RefCell::new(Vec::new()), fwd: RefCell::new(Vec::new()), parent, with_obj: None, is_var_scope, is_global: false })
+        let nt_ok = std::cell::Cell::new(parent.as_ref().map(|p| p.nt_ok.get()).unwrap_or(false));
+        Rc::new(Environment { vars: RefCell::new(Vec::new()), fwd: RefCell::new(Vec::new()), parent, with_obj: None, is_var_scope, is_global: false, nt_ok })
     }
 
     /// The program's root var scope (spec 19.2: var-scoped globals live on
     /// the global object as non-configurable properties).
     pub fn new_global() -> Rc<Environment> {
-        Rc::new(Environment { vars: RefCell::new(Vec::new()), fwd: RefCell::new(Vec::new()), parent: None, with_obj: None, is_var_scope: true, is_global: true })
+        Rc::new(Environment { vars: RefCell::new(Vec::new()), fwd: RefCell::new(Vec::new()), parent: None, with_obj: None, is_var_scope: true, is_global: true, nt_ok: std::cell::Cell::new(false) })
     }
 
     pub fn with_scope(parent: Option<Rc<Environment>>, obj: JSObject) -> Rc<Environment> {
-        Rc::new(Environment { vars: RefCell::new(Vec::new()), fwd: RefCell::new(Vec::new()), parent, with_obj: Some(obj), is_var_scope: false, is_global: false })
+        let nt_ok = std::cell::Cell::new(parent.as_ref().map(|p| p.nt_ok.get()).unwrap_or(false));
+        Rc::new(Environment { vars: RefCell::new(Vec::new()), fwd: RefCell::new(Vec::new()), parent, with_obj: Some(obj), is_var_scope: false, is_global: false, nt_ok })
     }
 
     /// GC: push every object reachable through this env's bindings onto

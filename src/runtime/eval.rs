@@ -1804,7 +1804,7 @@ fn direct_eval_inner(cx: &mut Context, ec: &mut ExecCtx, src: &str) -> JsResult<
     // direct eval inherits the caller's strictness (spec 19.2.1.1): a
     // zero-led octal in the eval'd source is a SyntaxError there already
     let inherit = ec.in_strict || cx.strict;
-    let program = crate::parser::parse_script_eval(cx, src, home, ctor, inherit)?;
+    let program = crate::parser::parse_script_eval(cx, src, home, ctor, ec.env.nt_ok.get(), inherit)?;
     let strict = program.strict || ec.in_strict;
     // sloppy: child of caller, non-var-scope so `var` finds the caller scope;
     // strict: isolated fresh var scope
@@ -2448,6 +2448,9 @@ pub fn eval_function(
     }
     let captured = env.unwrap_or_else(|| Environment::new(None, true));
     let var_env = Environment::new(Some(captured.clone()), true);
+    // a NON-arrow function body opens `new.target` legality (direct eval
+    // inside it parses under that permission); arrows keep the captured flag
+    var_env.nt_ok.set(captured.nt_ok.get() || !body.is_arrow);
     // strictness is LEXICAL (spec 10.2.1.3): the function's own parsed flag
     // — `cx.strict` alone would miss "use strict" scripts and method bodies
     let strict = body.is_strict || cx.strict;
