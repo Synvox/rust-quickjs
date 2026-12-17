@@ -678,6 +678,13 @@ fn parse_elem(s: &str) -> Option<ElementType> {
     })
 }
 
+/// `%TypedArray%` — the abstract intrinsic: a function, never constructible
+/// (spec 23.2.1; ng parity).
+fn ta_intrinsic_ctor(cx: &mut Context, _this_new: JSObject, _args: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
+    let _ = cx;
+    Err(JsError::type_err("%TypedArray% is not a constructor"))
+}
+
 fn ta_ctor(cx: &mut Context, _this_new: JSObject, args: &[JSValue], f: JSObject) -> JsResult<JSValue> {
     let elem = match cx.fn_data(f) {
         JSValue::Str(s) => match parse_elem(&s) {
@@ -826,7 +833,7 @@ fn g_bytes_per_element(cx: &mut Context, this: JSValue, _args: &[JSValue], _f: J
 // ——————————————————————————————————— mutating methods ———
 
 fn ta_fill(cx: &mut Context, this: JSValue, args: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
-    let o = this.as_object().unwrap();
+    let o = this.as_object().ok_or_else(|| JsError::type_err("not an object"))?;
     let v0 = ta_raw_view(cx, &this)?;
     if view_oob(cx, &v0) {
         return Err(JsError::type_err("ArrayBuffer is detached or resized"));
@@ -891,7 +898,7 @@ fn ta_copy_within(cx: &mut Context, this: JSValue, args: &[JSValue], _f: JSObjec
 }
 
 fn ta_set(cx: &mut Context, this: JSValue, args: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
-    let o = this.as_object().unwrap();
+    let o = this.as_object().ok_or_else(|| JsError::type_err("not an object"))?;
     let len = ta_len(cx, &this)?;
     let offset = rel_index(cx, arg(args, 1), len, 0)?;
     let vals = read_source(cx, arg(args, 0))?;
@@ -905,7 +912,7 @@ fn ta_set(cx: &mut Context, this: JSValue, args: &[JSValue], _f: JSObject) -> Js
 }
 
 fn ta_reverse(cx: &mut Context, this: JSValue, _args: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
-    let o = this.as_object().unwrap();
+    let o = this.as_object().ok_or_else(|| JsError::type_err("not an object"))?;
     let len = ta_len(cx, &this)?;
     let mut vals = ta_elems(cx, o, len)?;
     vals.reverse();
@@ -916,7 +923,7 @@ fn ta_reverse(cx: &mut Context, this: JSValue, _args: &[JSValue], _f: JSObject) 
 }
 
 fn ta_sort(cx: &mut Context, this: JSValue, args: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
-    let o = this.as_object().unwrap();
+    let o = this.as_object().ok_or_else(|| JsError::type_err("not an object"))?;
     let len = ta_len(cx, &this)?;
     let mut vals: Vec<f64> = ta_elems(cx, o, len)?.into_iter().map(|v| v.as_number().unwrap_or(f64::NAN)).collect();
     let cb = arg(args, 0);
@@ -1109,7 +1116,7 @@ fn ta_subarray(cx: &mut Context, this: JSValue, args: &[JSValue], _f: JSObject) 
 /// is coerced; the value comes from the *live* window, so an evil `valueOf`
 /// that grows the buffer makes the index readable again.
 fn ta_at(cx: &mut Context, this: JSValue, args: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
-    let o = this.as_object().unwrap();
+    let o = this.as_object().ok_or_else(|| JsError::type_err("not an object"))?;
     let v = ta_raw_view(cx, &this)?;
     if view_oob(cx, &v) {
         return Err(JsError::type_err("ArrayBuffer is detached or resized"));
@@ -1131,7 +1138,7 @@ fn ta_at(cx: &mut Context, this: JSValue, args: &[JSValue], _f: JSObject) -> JsR
 /// or detach the buffer, so the index is re-validated afterwards; the result
 /// keeps the original length and copies only what still exists.
 fn ta_with(cx: &mut Context, this: JSValue, args: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
-    let o = this.as_object().unwrap();
+    let o = this.as_object().ok_or_else(|| JsError::type_err("not an object"))?;
     let v = ta_raw_view(cx, &this)?;
     if view_oob(cx, &v) {
         return Err(JsError::type_err("ArrayBuffer is detached or resized"));
@@ -1155,8 +1162,30 @@ fn ta_with(cx: &mut Context, this: JSValue, args: &[JSValue], _f: JSObject) -> J
     let idx = idx as usize;
     let proto = recv_proto(cx, &this);
     let out = new_ta(cx, proto, v.elem, len);
-    // copy min(len, live) elements from the source window; anything the
-    // buffer no longer holds stays zero in the result.
+    // copy min(len, live) elements from the source window; elements the
+    // buffer no longer holds read back undefined; after the ToNumber-style
+    // element conversion those holes land as NaN for float kinds and 0 for
+    // integer kinds (ng-pinned, resizable-buffer-shrink tests)
+    if newlen < len {
+        let obuf = ta_raw_view(cx, &out)?.buffer;
+        if let Some(ObjectData::ArrayBuffer { data, .. }) = cx.heap.get_mut(obuf) {
+            let nan: [u8; 8] = match v.elem {
+                ElementType::Float32 => {
+                    let mut b = [0u8; 8];
+                    b[..4].copy_from_slice(&f32::NAN.to_le_bytes());
+                    b
+                }
+                ElementType::Float64 => f64::NAN.to_le_bytes(),
+                _ => [0; 8],
+            };
+            for i in newlen..len {
+                let s = i * es;
+                if s + es <= data.bytes.len() {
+                    data.bytes[s..s + es].copy_from_slice(&nan[..es]);
+                }
+            }
+        }
+    }
     let copy_len = len.min(newlen);
     let chunk: Vec<u8> = if copy_len > 0 {
         match cx.heap.get(v2.buffer) {
@@ -1194,7 +1223,7 @@ fn callback_arg(cx: &mut Context, args: &[JSValue]) -> JsResult<JSValue> {
 
 fn ta_map(cx: &mut Context, this: JSValue, args: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
     let cb = callback_arg(cx, args)?;
-    let o = this.as_object().unwrap();
+    let o = this.as_object().ok_or_else(|| JsError::type_err("not an object"))?;
     let len = ta_len(cx, &this)?;
     let elem = ta_view(cx, &this)?.3;
     let proto = recv_proto(cx, &this);
@@ -1210,7 +1239,7 @@ fn ta_map(cx: &mut Context, this: JSValue, args: &[JSValue], _f: JSObject) -> Js
 
 fn ta_filter(cx: &mut Context, this: JSValue, args: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
     let cb = callback_arg(cx, args)?;
-    let o = this.as_object().unwrap();
+    let o = this.as_object().ok_or_else(|| JsError::type_err("not an object"))?;
     let len = ta_len(cx, &this)?;
     let elem = ta_view(cx, &this)?.3;
     let proto = recv_proto(cx, &this);
@@ -1229,7 +1258,7 @@ fn ta_filter(cx: &mut Context, this: JSValue, args: &[JSValue], _f: JSObject) ->
 
 fn ta_every(cx: &mut Context, this: JSValue, args: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
     let cb = callback_arg(cx, args)?;
-    let o = this.as_object().unwrap();
+    let o = this.as_object().ok_or_else(|| JsError::type_err("not an object"))?;
     let len = ta_len(cx, &this)?;
     for (i, v) in ta_elems(cx, o, len)?.iter().enumerate() {
         let r = cx.call(cb.clone(), this.clone(), &[v.clone(), num(i as f64), this.clone()])?;
@@ -1242,7 +1271,7 @@ fn ta_every(cx: &mut Context, this: JSValue, args: &[JSValue], _f: JSObject) -> 
 
 fn ta_some(cx: &mut Context, this: JSValue, args: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
     let cb = callback_arg(cx, args)?;
-    let o = this.as_object().unwrap();
+    let o = this.as_object().ok_or_else(|| JsError::type_err("not an object"))?;
     let len = ta_len(cx, &this)?;
     for (i, v) in ta_elems(cx, o, len)?.iter().enumerate() {
         let r = cx.call(cb.clone(), this.clone(), &[v.clone(), num(i as f64), this.clone()])?;
@@ -1255,7 +1284,7 @@ fn ta_some(cx: &mut Context, this: JSValue, args: &[JSValue], _f: JSObject) -> J
 
 fn ta_for_each(cx: &mut Context, this: JSValue, args: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
     let cb = callback_arg(cx, args)?;
-    let o = this.as_object().unwrap();
+    let o = this.as_object().ok_or_else(|| JsError::type_err("not an object"))?;
     let len = ta_len(cx, &this)?;
     for (i, v) in ta_elems(cx, o, len)?.iter().enumerate() {
         cx.call(cb.clone(), this.clone(), &[v.clone(), num(i as f64), this.clone()])?;
@@ -1265,7 +1294,7 @@ fn ta_for_each(cx: &mut Context, this: JSValue, args: &[JSValue], _f: JSObject) 
 
 fn ta_reduce(cx: &mut Context, this: JSValue, args: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
     let cb = callback_arg(cx, args)?;
-    let o = this.as_object().unwrap();
+    let o = this.as_object().ok_or_else(|| JsError::type_err("not an object"))?;
     let len = ta_len(cx, &this)?;
     let vals = ta_elems(cx, o, len)?;
     let mut idx = 0usize;
@@ -1288,7 +1317,7 @@ fn ta_reduce(cx: &mut Context, this: JSValue, args: &[JSValue], _f: JSObject) ->
 
 fn ta_reduce_right(cx: &mut Context, this: JSValue, args: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
     let cb = callback_arg(cx, args)?;
-    let o = this.as_object().unwrap();
+    let o = this.as_object().ok_or_else(|| JsError::type_err("not an object"))?;
     let len = ta_len(cx, &this)?;
     let vals = ta_elems(cx, o, len)?;
     let n = vals.len();
@@ -1309,7 +1338,7 @@ fn ta_reduce_right(cx: &mut Context, this: JSValue, args: &[JSValue], _f: JSObje
 
 fn ta_find(cx: &mut Context, this: JSValue, args: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
     let cb = callback_arg(cx, args)?;
-    let o = this.as_object().unwrap();
+    let o = this.as_object().ok_or_else(|| JsError::type_err("not an object"))?;
     let len = ta_len(cx, &this)?;
     for (i, v) in ta_elems(cx, o, len)?.iter().enumerate() {
         if Context::to_boolean(cx.call(cb.clone(), this.clone(), &[v.clone(), num(i as f64), this.clone()])?) {
@@ -1321,7 +1350,7 @@ fn ta_find(cx: &mut Context, this: JSValue, args: &[JSValue], _f: JSObject) -> J
 
 fn ta_find_index(cx: &mut Context, this: JSValue, args: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
     let cb = callback_arg(cx, args)?;
-    let o = this.as_object().unwrap();
+    let o = this.as_object().ok_or_else(|| JsError::type_err("not an object"))?;
     let len = ta_len(cx, &this)?;
     for (i, v) in ta_elems(cx, o, len)?.iter().enumerate() {
         if Context::to_boolean(cx.call(cb.clone(), this.clone(), &[v.clone(), num(i as f64), this.clone()])?) {
@@ -1332,7 +1361,7 @@ fn ta_find_index(cx: &mut Context, this: JSValue, args: &[JSValue], _f: JSObject
 }
 
 fn ta_includes(cx: &mut Context, this: JSValue, args: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
-    let o = this.as_object().unwrap();
+    let o = this.as_object().ok_or_else(|| JsError::type_err("not an object"))?;
     let v0 = ta_raw_view(cx, &this)?;
     if view_oob(cx, &v0) {
         return Err(JsError::type_err("ArrayBuffer is detached or resized"));
@@ -1352,7 +1381,7 @@ fn ta_includes(cx: &mut Context, this: JSValue, args: &[JSValue], _f: JSObject) 
 }
 
 fn ta_index_of(cx: &mut Context, this: JSValue, args: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
-    let o = this.as_object().unwrap();
+    let o = this.as_object().ok_or_else(|| JsError::type_err("not an object"))?;
     let v0 = ta_raw_view(cx, &this)?;
     if view_oob(cx, &v0) {
         return Err(JsError::type_err("ArrayBuffer is detached or resized"));
@@ -1376,7 +1405,7 @@ fn ta_index_of(cx: &mut Context, this: JSValue, args: &[JSValue], _f: JSObject) 
 /// leaves the scan start where it was — the vanished indices simply cannot
 /// match and the scan continues in the still-valid range.
 fn ta_last_index_of(cx: &mut Context, this: JSValue, args: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
-    let o = this.as_object().unwrap();
+    let o = this.as_object().ok_or_else(|| JsError::type_err("not an object"))?;
     let v0 = ta_raw_view(cx, &this)?;
     if view_oob(cx, &v0) {
         return Err(JsError::type_err("ArrayBuffer is detached or resized"));
@@ -1420,7 +1449,7 @@ fn ta_join(cx: &mut Context, this: JSValue, args: &[JSValue], _f: JSObject) -> J
         JSValue::Undefined => Rc::from(","),
         v => cx.to_string(v)?,
     };
-    let o = this.as_object().unwrap();
+    let o = this.as_object().ok_or_else(|| JsError::type_err("not an object"))?;
     let len = ta_len(cx, &this)?;
     let vals = ta_elems(cx, o, len)?;
     let mut out = String::new();
@@ -1793,6 +1822,18 @@ pub fn install(cx: &mut Context, realm: &mut Realm) {
     let ttk = tt_key(cx);
     cx.define_value(ta_proto, ttk, JSValue::from("TypedArray"), PropFlags { writable: false, enumerable: false, configurable: true });
 
+    // ---- %TypedArray% intrinsic ctor ----
+    // the abstract base every concrete typed-array ctor inherits from: a
+    // function (name "TypedArray", length 0) whose [[Prototype]] is
+    // %Function.prototype% and whose `prototype` IS the shared ta_proto;
+    // calling it is a TypeError (spec 23.2.1)
+    let ta_intr = cx.new_native_ctor("TypedArray", 0, ta_intrinsic_ctor, JSValue::Undefined, None);
+    let tio = ta_intr.as_object().unwrap();
+    let k_proto = PropKey::from_atom(cx.intern("prototype"));
+    cx.define(tio, k_proto, Prop::data(JSValue::Object(ta_proto), PropFlags { writable: true, enumerable: false, configurable: false }));
+    let ck = PropKey::from_atom(cx.intern("constructor"));
+    cx.define_value(ta_proto, ck, ta_intr.clone(), PropFlags::HIDDEN_CONSTRUCTOR_FOR_PROTO);
+
     // ---- concrete typed-array ctors (9 kinds) ----
     const ELEMS: [(&str, ElementType); 9] = [
         ("Int8Array", ElementType::Int8),
@@ -1816,6 +1857,10 @@ pub fn install(cx: &mut Context, realm: &mut Realm) {
         if let Some(ObjectData::Ordinary { proto, .. }) = cx.heap.get_mut(po) {
             *proto = Some(ta_proto);
         }
+        // the CONSTRUCTOR inherits %TypedArray% (spec 23.2.2)
+        if let Some(ObjectData::Function { proto, .. }) = cx.heap.get_mut(co) {
+            *proto = Some(tio);
+        }
         let bpe = num(elem.size() as f64);
         let k_BYTES_PER_ELEMENT = PropKey::from_atom(cx.intern("BYTES_PER_ELEMENT"));
         cx.define_value(co, k_BYTES_PER_ELEMENT, bpe, PropFlags::READ_ONLY);
@@ -1829,6 +1874,11 @@ pub fn install(cx: &mut Context, realm: &mut Realm) {
     // ---- BigInt views (installed, always throw) ----
     for name in ["BigInt64Array", "BigUint64Array"] {
         let ctor = cx.new_native_ctor(name, 3, big_int_ctor, JSValue::Undefined, Some((ObjKind::Ordinary, name)));
+        if let Some(co) = ctor.as_object() {
+            if let Some(ObjectData::Function { proto, .. }) = cx.heap.get_mut(co) {
+                *proto = Some(tio);
+            }
+        }
         attach_ctor(cx, realm, name, ctor);
     }
 

@@ -3810,7 +3810,9 @@ pub fn read_typed(elem: ElementType, b: &[u8]) -> JSValue {
 pub fn write_typed(elem: ElementType, b: &mut [u8], n: f64) {
     macro_rules! st {
         ($t:ty, $v:expr) => {{
-            b.copy_from_slice(&$v.to_le_bytes());
+            // cast FIRST: the wrap helpers return u64/i64 (8 bytes) and the
+            // 32-bit slots are 4 bytes wide
+            b.copy_from_slice(&($v as $t).to_le_bytes());
         }};
     }
     match elem {

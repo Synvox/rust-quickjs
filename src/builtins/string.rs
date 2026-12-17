@@ -82,9 +82,11 @@ fn advance_index(u: &[u16], i: usize, unicode: bool) -> usize {
 
 // ——— this-value / argument coercion ———
 
-/// Require a string-like `this`: the primitive, or a String wrapper carrying
-/// the hidden `$prim` installed at construction.
-fn this_string(cx: &Context, this: JSValue) -> JsResult<JsStr> {
+/// spec ToString(this): every String.prototype method starts here, so any
+/// value coerces (numbers, booleans, objects via `toString`); only
+/// undefined, null, and symbols are rejected. String objects take the
+/// fast path through their hidden `$prim`.
+fn this_string(cx: &mut Context, this: JSValue) -> JsResult<JsStr> {
     match &this {
         JSValue::Str(s) => Ok(s.clone()),
         JSValue::Object(o) => {
@@ -96,12 +98,12 @@ fn this_string(cx: &Context, this: JSValue) -> JsResult<JsStr> {
             {
                 return Ok(s.clone());
             }
-            Err(JsError::type_err("this is not a String"))
+            Ok(JsStr::new(cx.to_string(this)?))
         }
         JSValue::Symbol(_) => Err(JsError::type_err("Cannot convert a Symbol value to a string")),
         JSValue::Undefined => Err(JsError::type_err("Cannot convert undefined to a string")),
         JSValue::Null => Err(JsError::type_err("Cannot convert null to a string")),
-        _ => Err(JsError::type_err("this is not a String")),
+        _ => Ok(JsStr::new(cx.to_string(this)?)),
     }
 }
 
@@ -715,7 +717,23 @@ fn get_length(cx: &mut Context, this: JSValue, _a: &[JSValue], _f: JSObject) -> 
 }
 
 fn m_to_string(cx: &mut Context, this: JSValue, _a: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
-    Ok(JSValue::Str(this_string(cx, this)?))
+    // spec thisStringValue: strictly the primitive or a String wrapper —
+    // never ToString coercion (unlike every other method here)
+    match &this {
+        JSValue::Str(s) => return Ok(JSValue::Str(s.clone())),
+        JSValue::Object(o) => {
+            if let Some(ObjectData::Wrapper { prim: JSValue::Str(s), .. }) = cx.heap.get(*o) {
+                return Ok(JSValue::Str(s.clone()));
+            }
+            if let Some(Prop::Data { value: JSValue::Str(s), .. }) =
+                cx.heap.own_prop(*o, &PropKey::Atom(Atom::from("$prim")))
+            {
+                return Ok(JSValue::Str(s.clone()));
+            }
+        }
+        _ => {}
+    }
+    Err(JsError::type_err("not a String"))
 }
 
 fn m_value_of(cx: &mut Context, this: JSValue, _a: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
@@ -1226,33 +1244,41 @@ fn m_replace(cx: &mut Context, this: JSValue, a: &[JSValue], _f: JSObject) -> Js
 }
 
 fn m_replace_all(cx: &mut Context, this: JSValue, a: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
-    let sa = this_string(cx, this)?;
     let search = a.first().cloned().unwrap_or(JSValue::Undefined);
     let rf = a.get(1).cloned().unwrap_or(JSValue::Undefined);
-    if let Some(so_o) = search.as_object() {
-        // spec 22.1.3.18: IsRegExp(searchValue) → read flags → a missing
-        // "g" is a TypeError BEFORE @@replace is ever consulted
-        let is_rx = matches!(cx.heap.get(so_o), Some(ObjectData::RegExp { .. }));
+    // spec 22.1.3.18: RequireObjectCoercible(this), then IsRegExp ->
+    // Get("flags") -> the missing-"g" TypeError lands BEFORE ToString(this)
+    // (a poisoned receiver's toString must not run on this path)
+    if this.is_nullish() {
+        return Err(JsError::type_err("Cannot convert undefined or null to object"));
+    }
+    let so_o = search.as_object();
+    let is_rx = so_o.map_or(false, |o| matches!(cx.heap.get(o), Some(ObjectData::RegExp { .. })));
+    if let Some(o) = so_o {
         if is_rx {
-            let flags = match cx.heap.get(so_o) {
-                Some(ObjectData::RegExp { flags, .. }) => flags.clone(),
-                _ => Rc::from(""),
-            };
-            let fl = LreFlags::parse(&flags);
+            let flags = cx.get(JSValue::Object(o), JSValue::from("flags"))?;
+            let fl = LreFlags::parse(&cx.to_string(flags)?);
             if !fl.global {
                 return Err(JsError::type_err("String.prototype.replaceAll called with a non-global RegExp argument"));
             }
+            // @@replace receives the UNCOERCED receiver (spec step 2b)
+            let mr = cx.realm().wks.replace.clone();
+            if let Some(mo) = cx.get(search.clone(), mr)?.as_object() {
+                if cx.is_callable(mo) {
+                    return cx.call(JSValue::Object(mo), search, &[this.clone(), rf]);
+                }
+            }
+            let sa = this_string(cx, this)?;
+            return replace_regexp(cx, o, &JSValue::Str(sa), rf, true);
         }
         let mr = cx.realm().wks.replace.clone();
         if let Some(mo) = cx.get(search.clone(), mr)?.as_object() {
             if cx.is_callable(mo) {
-                return cx.call(JSValue::Object(mo), search, &[JSValue::Str(sa.clone()), rf]);
+                return cx.call(JSValue::Object(mo), search, &[this.clone(), rf]);
             }
         }
-        if is_rx {
-            return replace_regexp(cx, so_o, &JSValue::Str(sa.clone()), rf, true);
-        }
     }
+    let sa = this_string(cx, this)?;
     let su = units(sa.as_ref());
     let nu = units(&cx.to_string(search)?);
     let sav = JSValue::Str(sa.clone());
@@ -1287,7 +1313,6 @@ fn m_replace_all(cx: &mut Context, this: JSValue, a: &[JSValue], _f: JSObject) -
     out.push_str(&String::from_utf16_lossy(&su[p..]));
     Ok(JSValue::Str(JsStr::new(Rc::from(out.as_str()))))
 }
-
 fn m_search(cx: &mut Context, this: JSValue, a: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
     let sa = this_string(cx, this)?;
     if let Some(rx_o) = a.first().cloned().unwrap_or(JSValue::Undefined).as_object() {
