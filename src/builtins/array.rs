@@ -44,12 +44,51 @@ fn len_of(cx: &mut Context, o: JSObject) -> JsResult<usize> {
     cx.to_len(l)
 }
 
-/// Element `i` (holes read `undefined`).
+/// Element `i`. A non-hole dense slot answers directly; a punched slot
+/// (accessor or redefined index — `define` moves those to `props` and
+/// holes the dense buffer, spec 10.4.4.6) reads through the shadow, and a
+/// plain hole reads `undefined` (mirrors `Context::get_key_rx` on the
+/// array branch; the chain walk stays with the non-dense fallback).
 fn get_at(cx: &mut Context, o: JSObject, i: usize) -> JsResult<JSValue> {
-    if let Some(ObjectData::Array { data, .. }) = cx.heap.get(o) {
-        return Ok(data.elems.get(i).cloned().unwrap_or(JSValue::Undefined));
+    enum R {
+        Val(JSValue),
+        Getter(JSValue),
+        Spine,
     }
-    cx.get(JSValue::Object(o), idx_val(i))
+    // the heap borrow ends at `r` — the getter call must not hold it
+    let r = match cx.heap.get(o) {
+        Some(ObjectData::Array { data, props, .. }) => {
+            if let Some(v) = data.elems.get(i) {
+                if !data.is_hole(i) {
+                    R::Val(v.clone())
+                } else {
+                    match props.get(&PropKey::Index(i as u32)) {
+                        Some(Prop::Data { value, .. }) => R::Val(value.clone()),
+                        Some(Prop::Accessor { get, .. }) => R::Getter(get.clone()),
+                        None => R::Val(JSValue::Undefined),
+                    }
+                }
+            } else {
+                match props.get(&PropKey::Index(i as u32)) {
+                    Some(Prop::Data { value, .. }) => R::Val(value.clone()),
+                    Some(Prop::Accessor { get, .. }) => R::Getter(get.clone()),
+                    None => R::Val(JSValue::Undefined),
+                }
+            }
+        }
+        _ => R::Spine,
+    };
+    match r {
+        R::Val(v) => Ok(v),
+        R::Getter(g) => {
+            if g.is_undefined() {
+                Ok(JSValue::Undefined)
+            } else {
+                cx.call(g, JSValue::Object(o), &[])
+            }
+        }
+        R::Spine => cx.get(JSValue::Object(o), idx_val(i)),
+    }
 }
 
 /// Numeric index as a JS string key value.
@@ -771,49 +810,41 @@ fn array_reduce(cx: &mut Context, this: JSValue, args: &[JSValue], _f: JSObject)
     let o = recv(cx, this)?;
     let cb = callback_arg(cx, args)?;
     let len = len_of(cx, o)?;
-    let mut acc: JSValue;
-    let mut k = 0usize;
     // present-but-undefined initialValue is still "given" (spec): only an
-    // *absent* second argument makes the first element the seed.
-    if args.len() >= 2 {
-        acc = args[1].clone();
-    } else {
-        if len == 0 {
-            return Err(type_err(cx, "Reduce of empty array with no initial value"));
-        }
-        acc = get_at(cx, o, 0)?;
-        k = 1;
-    }
+    // *absent* second argument makes the first PRESENT element the seed;
+    // the walk skips holes (HasProperty gate) and `None` marks "no seed yet"
+    let mut acc: Option<JSValue> = if args.len() >= 2 { Some(args[1].clone()) } else { None };
+    let mut k = 0usize;
     while k < len {
-        let v = get_at(cx, o, k)?;
-        acc = cx.call(cb.clone(), JSValue::Undefined, &[acc, v, JSValue::from(k as f64), JSValue::Object(o)])?;
+        if cx.has(JSValue::Object(o), idx_val(k))? {
+            let v = get_at(cx, o, k)?;
+            acc = Some(match acc.take() {
+                Some(a) => cx.call(cb.clone(), JSValue::Undefined, &[a, v, JSValue::from(k as f64), JSValue::Object(o)])?,
+                None => v,
+            });
+        }
         k += 1;
     }
-    Ok(acc)
+    acc.ok_or_else(|| type_err(cx, "Reduce of empty array with no initial value"))
 }
 
 fn array_reduce_right(cx: &mut Context, this: JSValue, args: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
     let o = recv(cx, this)?;
     let cb = callback_arg(cx, args)?;
     let len = len_of(cx, o)?;
-    let mut acc: JSValue;
-    let mut k: i64;
-    if args.len() >= 2 {
-        acc = args[1].clone();
-        k = len as i64 - 1;
-    } else {
-        if len == 0 {
-            return Err(type_err(cx, "Reduce of empty array with no initial value"));
-        }
-        acc = get_at(cx, o, len - 1)?;
-        k = len as i64 - 2;
-    }
+    let mut acc: Option<JSValue> = if args.len() >= 2 { Some(args[1].clone()) } else { None };
+    let mut k = len as i64 - 1;
     while k >= 0 {
-        let v = get_at(cx, o, k as usize)?;
-        acc = cx.call(cb.clone(), JSValue::Undefined, &[acc, v, JSValue::from(k as f64), JSValue::Object(o)])?;
+        if cx.has(JSValue::Object(o), idx_val(k as usize))? {
+            let v = get_at(cx, o, k as usize)?;
+            acc = Some(match acc.take() {
+                Some(a) => cx.call(cb.clone(), JSValue::Undefined, &[a, v, JSValue::from(k as f64), JSValue::Object(o)])?,
+                None => v,
+            });
+        }
         k -= 1;
     }
-    Ok(acc)
+    acc.ok_or_else(|| type_err(cx, "Reduce of empty array with no initial value"))
 }
 
 // ——————————————————————————————————————————————————————————— strings out ———
