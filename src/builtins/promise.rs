@@ -402,7 +402,15 @@ fn promise_ctor(cx: &mut Context, _inst: JSObject, args: &[JSValue], _f: JSObjec
     if !is_callable(cx, &executor) {
         return Err(cx.throw_err("TypeError", "Promise resolver is not a function"));
     }
+    let nt = cx.ctor_new_target.clone();
     let (po, resolve, reject) = cx.new_promise();
+    // OrdinaryCreateFromConstructor: a subclass instance takes new.target's
+    // prototype when it is an object
+    if let JSValue::Object(_) = nt {
+        if let Some(p) = cx.get(nt.clone(), JSValue::from("prototype"))?.as_object() {
+            cx.set_prototype_of(po, Some(p))?;
+        }
+    }
     if let Err(e) = cx.call(executor, JSValue::Null, &[resolve, reject]) {
         let thrown = to_thrown(cx, e);
         cx.settle(po, false, thrown)?;

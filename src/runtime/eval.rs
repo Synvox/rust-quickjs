@@ -1915,22 +1915,26 @@ fn eval_super_call(cx: &mut Context, ec: &mut ExecCtx, args: &[CallArg], call_lo
         cx.pending_frame = None;
         unstage_new_target(bo);
         r?;
+        // a native super() deeper in the base chain adopted a `this` — the
+        // adopt propagates up the JS super chain (InitializeThisValue)
+        if cx.pending_adopts.last().map(|(f, _)| *f == bo).unwrap_or(false) {
+            if let Some((_, v)) = cx.pending_adopts.pop() {
+                let f = ec.cur_func.ok_or_else(|| JsError::type_err("super() outside a constructor"))?;
+                cx.pending_adopts.push((f, v.clone()));
+                ec.this = v;
+            }
+        }
         return Ok(JSValue::Undefined);
     }
-    // native base: construct, then adopt own properties onto `this`
+    // native base: spec InitializeThisValue — exotic base state cannot be
+    // copied onto the allocated `this`, so the constructed object IS adopted:
+    // record it against this frame's constructor and [[Construct]] hands it
+    // back when the body completes normally (ng: JS_CallInternal this_val)
     let nt = ec.new_target.clone();
     let made = cx.construct(base, &argv, if nt.is_undefined() { None } else { Some(nt) })?;
-    let mo = made.as_object().unwrap();
-    let this_o = cx.to_object(ec.this.clone())?;
-    let names = cx.own_property_names(mo);
-    let mv = JSValue::Object(mo);
-    for k in names {
-        let hk = cx.to_property_key(k.clone())?;
-        if let Some(p) = cx.heap.own_prop(mo, &hk).cloned() {
-            cx.define(this_o, hk, p);
-        }
-        let _ = mv.clone();
-    }
+    let f = ec.cur_func.ok_or_else(|| JsError::type_err("super() outside a constructor"))?;
+    cx.pending_adopts.push((f, made.clone()));
+    ec.this = made;
     Ok(JSValue::Undefined)
 }
 
@@ -2212,7 +2216,9 @@ fn eval_class(cx: &mut Context, ec: &mut ExecCtx, c: &ClassDecl) -> JsResult<JSV
             loc,
         });
     }
-    // gap: fields run before an explicit constructor body, not after its super()
+    // fields run ahead of the body (ng order); a super() adopt re-points
+    // `this`, so field writes land on the adopted object (this.o re-reads
+    // ec.this at assignment time)
     ctor_body.extend(field_stmts);
     if let Some(el) = ctor_def {
         if let ClassElementKind::Method(m) = &el.kind {

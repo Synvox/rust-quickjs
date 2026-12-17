@@ -176,6 +176,8 @@ fn target_len(cx: &mut Context, f: JSObject) -> usize {
 /// `crate::parser`; anything the parser can't turn into a plain function
 /// declaration (generators, arrows, `await`, syntax errors) is rejected.
 fn function_ctor(cx: &mut Context, _this_obj: JSObject, args: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
+    // new.target before arg coercions run user valueOfs
+    let nt = cx.ctor_new_target.clone();
     let mut params: Vec<String> = Vec::new();
     for a in args.iter().take(args.len().saturating_sub(1)) {
         params.push(cx.to_string(a.clone())?.trim().to_string());
@@ -230,6 +232,13 @@ fn function_ctor(cx: &mut Context, _this_obj: JSObject, args: &[JSValue], _f: JS
     let anon = cx.intern("anonymous");
     let fv = cx.new_function_js(body_ast, Some(env), Some(anon), None);
     let fo = fv.as_object().unwrap();
+    // OrdinaryCreateFromConstructor: a subclass instance is a function whose
+    // [[Prototype]] is new.target's prototype (when an object)
+    if let JSValue::Object(_) = nt {
+        if let Some(p) = cx.get(nt.clone(), JSValue::from("prototype"))?.as_object() {
+            cx.set_prototype_of(fo, Some(p))?;
+        }
+    }
     cx.define_value(fo, pk("$src"), JSValue::from(Rc::<str>::from(src.as_str())), PropFlags::HIDDEN);
     Ok(fv)
 }

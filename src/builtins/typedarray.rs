@@ -686,6 +686,7 @@ fn ta_intrinsic_ctor(cx: &mut Context, _this_new: JSObject, _args: &[JSValue], _
 }
 
 fn ta_ctor(cx: &mut Context, _this_new: JSObject, args: &[JSValue], f: JSObject) -> JsResult<JSValue> {
+    let nt = cx.ctor_new_target.clone();
     let elem = match cx.fn_data(f) {
         JSValue::Str(s) => match parse_elem(&s) {
             Some(e) => e,
@@ -693,9 +694,15 @@ fn ta_ctor(cx: &mut Context, _this_new: JSObject, args: &[JSValue], f: JSObject)
         },
         _ => return Err(JsError::type_err("BigInt unsupported")),
     };
-    let proto = match cx.get(JSValue::Object(f), JSValue::from("prototype"))? {
+    // OrdinaryCreateFromConstructor (spec 10.4.18): the instance takes
+    // new.target's prototype when it is an object, else the concrete
+    // ctor's own prototype, else %TypedArray%.prototype
+    let proto = match cx.get(nt.clone(), JSValue::from("prototype"))? {
         JSValue::Object(p) => Some(p),
-        _ => Some(cx.realm().typed_array_proto),
+        _ => match cx.get(JSValue::Object(f), JSValue::from("prototype"))? {
+            JSValue::Object(p) => Some(p),
+            _ => Some(cx.realm().typed_array_proto),
+        },
     };
     let a0 = arg(args, 0);
 
@@ -1573,6 +1580,9 @@ fn dv_view(cx: &Context, this: &JSValue) -> JsResult<View> {
 }
 
 fn dv_ctor(cx: &mut Context, this_new: JSObject, args: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
+    // new.target is captured before coercions run user valueOfs (a nested
+    // construct would overwrite the context slot)
+    let nt = cx.ctor_new_target.clone();
     let b = arg(args, 0).as_object().ok_or_else(|| JsError::type_err("First argument to DataView constructor must be an ArrayBuffer"))?;
     if !matches!(cx.heap.get(b), Some(ObjectData::ArrayBuffer { .. })) {
         return Err(JsError::type_err("First argument to DataView constructor must be an ArrayBuffer"));
@@ -1624,11 +1634,17 @@ fn dv_ctor(cx: &mut Context, this_new: JSObject, args: &[JSValue], _f: JSObject)
         Some(ObjectData::Ordinary { props, .. }) => std::mem::take(props),
         _ => PropMap::new(),
     };
-    let dv_proto = cx.realm().data_view_proto;
+    // OrdinaryCreateFromConstructor: new.target's prototype when an object,
+    // else %DataView.prototype% (subclass instances keep their prototype;
+    // `Reflect.construct(DataView, args, {prototype:null}-ish)` falls back)
+    let proto = match cx.get(nt, JSValue::from("prototype"))? {
+        JSValue::Object(p) => Some(p),
+        _ => Some(cx.realm().data_view_proto),
+    };
     if let Some(od) = cx.heap.get_mut(this_new) {
         *od = ObjectData::DataView {
             shape: Shape::new(ObjKind::DataView, Atom::from("DataView")),
-            proto: Some(dv_proto),
+            proto,
             props,
             view: View { buffer: b, byte_offset: off, length, declared: length, elem: ElementType::Uint8, auto },
         };

@@ -200,6 +200,12 @@ pub struct Context {
     pub(crate) expr_depth: u32,
     /// collect triggers after this many allocations since the last one
     gc_growth: usize,
+    /// objects adopted by native-base `super(...)` calls in derived
+    /// constructors (spec InitializeThisValue): exotic base state cannot be
+    /// copied, so [[Construct]] hands the base's object back instead of the
+    /// allocated `this`. (ctor, adopted) pairs, innermost last — the frame
+    /// whose [[Construct]] finishes first consumes its own entry first
+    pub(crate) pending_adopts: Vec<(JSObject, JSValue)>,
 }
 
 /// RAII sticky-pin: keeps one object slot reachable until the guard drops.
@@ -249,6 +255,7 @@ impl Context {
     pub fn new() -> Context {
         let mut cx = Context {
             ctor_new_target: JSValue::Undefined,
+            pending_adopts: Vec::new(),
             heap: Heap::default(),
             atoms: std::collections::HashSet::new(),
             symbol_registry: std::collections::HashMap::new(),
@@ -2653,9 +2660,40 @@ impl Context {
             let this_arg = self.new_object(Some(proto));
             let r = self.call_obj(o, this_arg.clone(), args);
             match r {
-                Ok(ret) if ret.is_object() => Ok(ret),
-                Ok(_) => Ok(this_arg),
-                Err(e) => Err(e),
+                Ok(ret) if ret.is_object() => {
+                    // an explicit object return wins; a native-base super()
+                    // adopt on this frame's stack becomes garbage — drain
+                    // this frame's entries to keep the stack honest
+                    Self::drain_adopts(&mut self.pending_adopts, o);
+                    // a native plain-callable ctor that built a DEFAULT
+                    // instance (its own prototype) is re-targeted to the
+                    // new-target-derived instance's prototype when subclassed
+                    // (ng subclass-builtins parity); `Object(1)` returns a
+                    // Number wrapper — NOT the ctor's own prototype — so it
+                    // keeps that prototype, and a JS ctor's object return is
+                    // explicit and stands
+                    if let Some(ro) = ret.as_object() {
+                        let own_proto = match self.get(JSValue::Object(o), JSValue::from("prototype"))? {
+                            JSValue::Object(p) => Some(p),
+                            _ => None,
+                        };
+                        let is_default_instance = self.heap.proto_of(ro).flatten() == own_proto;
+                        if is_default_instance {
+                            let expect = self.heap.proto_of(this_arg.as_object().unwrap()).flatten();
+                            if self.heap.proto_of(ro).flatten() != expect {
+                                self.set_prototype_of(ro, expect)?;
+                            }
+                        }
+                    }
+                    Ok(ret)
+                }
+                // a native-base super() deep in the body adopted its
+                // constructed object as `this` — that object IS the instance
+                Ok(_) => Ok(Self::take_adopt(&mut self.pending_adopts, o).unwrap_or(this_arg)),
+                Err(e) => {
+                    Self::drain_adopts(&mut self.pending_adopts, o);
+                    Err(e)
+                }
             }
         }
     }
@@ -2678,6 +2716,20 @@ impl Context {
         let live = self.heap.live;
         if live > 50_000 && live.saturating_sub(self.gc_last_live) > self.gc_growth {
             self.gc_collect();
+        }
+    }
+
+    /// Pop this ctor frame's adopted-`this` entries (innermost first,
+    /// while the recorded ctor matches `o`).
+    fn take_adopt(stack: &mut Vec<(JSObject, JSValue)>, o: JSObject) -> Option<JSValue> {
+        if stack.last().map(|(f, _)| *f == o).unwrap_or(false) {
+            return stack.pop().map(|(_, v)| v);
+        }
+        None
+    }
+    fn drain_adopts(stack: &mut Vec<(JSObject, JSValue)>, o: JSObject) {
+        while stack.last().map(|(f, _)| *f == o).unwrap_or(false) {
+            stack.pop();
         }
     }
 
@@ -2733,6 +2785,9 @@ impl Context {
             self.root_push(&mut work, &s);
         }
         self.root_push(&mut work, &self.ctor_new_target);
+        for (_, v) in self.pending_adopts.iter() {
+            self.root_push(&mut work, v);
+        }
         self.root_push(&mut work, &self.error_prepare_stack);
         self.root_push(&mut work, &self.error_stack_trace_limit);
         if let Some(o) = self.callsite_proto {
