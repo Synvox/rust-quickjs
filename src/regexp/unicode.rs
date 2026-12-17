@@ -13,6 +13,8 @@
 //!   fold table.
 //! - The context-sensitive final-sigma rule is not applied.
 
+use std::sync::LazyLock;
+
 /// ECMA-262 LineTerminator.
 #[inline]
 pub fn is_line_terminator(c: u32) -> bool {
@@ -195,94 +197,48 @@ pub fn in_ranges(ranges: &[(u32, u32)], c: u32) -> bool {
 }
 
 /// Property tables for `\p{...}` / `\P{...}` / `\p{Script=...}`.
-/// `None` => unsupported name (=> CompileError).
+/// `None` => unsupported name (=> SyntaxError).
+///
+/// spec 22.2.1.5 (+ ng parity): property names match EXACTLY — no loose
+/// case/space/underscore folding (`\p{ANY}`, `\p{gc=lu}`, bare script
+/// names are all SyntaxErrors). `table_for` is the generated exact-name
+/// table covering every canonical name, alias, and `Name=Value` form the
+/// spec defines.
 pub fn unicode_property(name: &str) -> Option<&'static [(u32, u32)]> {
-    // canonical name matching: strip '_'/'-'/' ', lowercase.
-    let norm: String = name
-        .chars()
-        .filter(|c| *c != '_' && *c != ' ' && *c != '-')
-        .flat_map(|c| c.to_lowercase())
-        .collect();
-    match norm.as_str() {
-        "l" | "letter" | "alpha" => return Some(PROP_L_RANGES),
-        "lu" | "uppercaseletter" => return Some(PROP_LU_RANGES),
-        "ll" | "lowercaseletter" => return Some(PROP_LL_RANGES),
-        "lt" | "titlecaseletter" => return Some(PROP_LT_RANGES),
-        "lm" | "modifierletter" => return Some(PROP_LM_RANGES),
-        "lo" | "otherletter" => return Some(PROP_LO_RANGES),
-        "lc" => {
-            // Lc is a derived set (Lu|Ll minus Lt-ish); approximate union.
-            return Some(PROP_L_RANGES);
-        }
-        "n" | "number" => return Some(PROP_N_RANGES),
-        "nd" | "decimalnumber" | "decimal" | "digit" => return Some(PROP_ND_RANGES),
-        "nl" | "letternumber" => return Some(PROP_NL_RANGES),
-        "no" | "othernumber" => return Some(PROP_NO_RANGES),
-        "s" | "symbol" => return Some(PROP_S_RANGES),
-        "sm" | "mathsymbol" | "math" => return Some(PROP_SM_RANGES),
-        "sc" | "currencysymbol" | "currency" => return Some(PROP_SC_RANGES),
-        "sk" | "modifiersymbol" => return Some(PROP_SK_RANGES),
-        "so" | "othersymbol" => return Some(PROP_SO_RANGES),
-        "p" | "punctuation" | "punct" => return Some(PROP_P_RANGES),
-        "z" | "separator" => return Some(PROP_Z_RANGES),
-        "zs" | "spaceseparator" => return Some(PROP_ZS_RANGES),
-        "m" | "mark" | "combiningmark" => return Some(PROP_M_RANGES),
-        "mc" | "spacingmark" => return Some(PROP_MC_RANGES),
-        "me" | "enclosingmark" => return Some(PROP_ME_RANGES),
-        "mn" | "nonspacingmark" => return Some(PROP_MN_RANGES),
-        "pc" | "connectorpunctuation" => return Some(PROP_PC_RANGES),
-        "pd" | "dashpunctuation" => return Some(PROP_PD_RANGES),
-        "ps" | "openpunctuation" => return Some(PROP_PS_RANGES),
-        "pe" | "closepunctuation" => return Some(PROP_PE_RANGES),
-        "pi" | "initialpunctuation" => return Some(PROP_PI_RANGES),
-        "pf" | "finalpunctuation" => return Some(PROP_PF_RANGES),
-        "po" | "otherpunctuation" => return Some(PROP_PO_RANGES),
-        "whitespace" | "wspace" | "space" => return Some(PROP_WHITE_SPACE_RANGES),
-        "word" => return Some(PROP_WORD_RANGES),
-        "any" => return Some(ANY_RANGES),
-        _ => {}
-    }
-    let sname = norm
-        .strip_prefix("script=")
-        .or_else(|| norm.strip_prefix("sc="))
-        .unwrap_or(&norm);
-    script_table(sname)
+    table_for(name)
 }
 
-fn script_table(s: &str) -> Option<&'static [(u32, u32)]> {
-    match s {
-        "common" => Some(SCRIPT_COMMON_RANGES),
-        "inherited" => Some(SCRIPT_INHERITED_RANGES),
-        "latin" => Some(SCRIPT_LATIN_RANGES),
-        "greek" => Some(SCRIPT_GREEK_RANGES),
-        "cyrillic" => Some(SCRIPT_CYRILLIC_RANGES),
-        "armenian" => Some(SCRIPT_ARMENIAN_RANGES),
-        "georgian" => Some(SCRIPT_GEORGIAN_RANGES),
-        "han" => Some(SCRIPT_HAN_RANGES),
-        "hiragana" => Some(SCRIPT_HIRAGANA_RANGES),
-        "katakana" => Some(SCRIPT_KATAKANA_RANGES),
-        "hangul" => Some(SCRIPT_HANGUL_RANGES),
-        "arabic" => Some(SCRIPT_ARABIC_RANGES),
-        "hebrew" => Some(SCRIPT_HEBREW_RANGES),
-        "thai" => Some(SCRIPT_THAI_RANGES),
-        "devanagari" => Some(SCRIPT_DEVANAGARI_RANGES),
-        "bengali" => Some(SCRIPT_BENGALI_RANGES),
-        "tamil" => Some(SCRIPT_TAMIL_RANGES),
-        "telugu" => Some(SCRIPT_TELUGU_RANGES),
-        "kannada" => Some(SCRIPT_KANNADA_RANGES),
-        "malayalam" => Some(SCRIPT_MALAYALAM_RANGES),
-        "lao" => Some(SCRIPT_LAO_RANGES),
-        "tibetan" => Some(SCRIPT_TIBETAN_RANGES),
-        "myanmar" => Some(SCRIPT_MYANMAR_RANGES),
-        "cherokee" => Some(SCRIPT_CHEROKEE_RANGES),
-        "ethiopic" => Some(SCRIPT_ETHIOPIC_RANGES),
-        "syriac" => Some(SCRIPT_SYRIAC_RANGES),
-        "bopomofo" => Some(SCRIPT_BOPOMOFO_RANGES),
-        _ => None,
+/// `\w` in unicode mode = Alphabetic ∪ M ∪ Nd ∪ Pc (spec Table 65; `Word`
+/// is NOT a property name users can write — ng parity).
+pub fn word_ranges() -> &'static [(u32, u32)] {
+    static W: LazyLock<&'static [(u32, u32)]> = LazyLock::new(|| {
+        merge_all(&[table_for("Alphabetic").unwrap(), table_for("M").unwrap(), table_for("Nd").unwrap(), table_for("Pc").unwrap()])
+    });
+    *W
+}
+
+fn merge_all(list: &[&[(u32, u32)]]) -> &'static [(u32, u32)] {
+    let mut all: Vec<(u32, u32)> = Vec::new();
+    for t in list {
+        all.extend_from_slice(t);
     }
+    all.sort_unstable();
+    let mut out: Vec<(u32, u32)> = Vec::new();
+    for (lo, hi) in all {
+        match out.last_mut() {
+            Some(last) if lo <= last.1.saturating_add(1) => {
+                if hi > last.1 {
+                    last.1 = hi;
+                }
+            }
+            _ => out.push((lo, hi)),
+        }
+    }
+    Box::leak(out.into_boxed_slice())
 }
 
 include!("unicode_tables.rs");
+include!("property_tables.rs");
 
 /// Unicode `v`-mode "double punctuators" (Binary_Property Punct).
 #[inline]

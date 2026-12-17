@@ -848,7 +848,9 @@ impl<'a> Parser<'a> {
     fn parse_prop_name(&mut self) -> Result<String, CompileError> {
         let start = self.i;
         while let Some(c) = self.peek() {
-            if c.is_alphanumeric() || c == '_' || c == '-' {
+            // `=` is the structural name/value separator (spec
+            // PropertyNamespacedName); loose-matching strips the rest
+            if c.is_alphanumeric() || c == '_' || c == '-' || c == '=' {
                 self.i += 1;
             } else {
                 break;
@@ -1099,7 +1101,7 @@ impl ClassBuilder {
             }
             'w' => {
                 if flags.unicode {
-                    self.push_ranges(uni::unicode_property("Word").unwrap_or(&[]));
+                    self.push_ranges(uni::word_ranges());
                 } else {
                     self.push_range('0' as u32, '9' as u32);
                     self.push_range('A' as u32, 'Z' as u32);
