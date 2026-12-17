@@ -47,8 +47,9 @@ fn len_of(cx: &mut Context, o: JSObject) -> JsResult<usize> {
 /// Element `i`. A non-hole dense slot answers directly; a punched slot
 /// (accessor or redefined index — `define` moves those to `props` and
 /// holes the dense buffer, spec 10.4.4.6) reads through the shadow, and a
-/// plain hole reads `undefined` (mirrors `Context::get_key_rx` on the
-/// array branch; the chain walk stays with the non-dense fallback).
+/// HOLE is an ABSENT index: the spine answers (prototype chain consulted,
+/// ng JS_TryGetPropertyInt64 — `Array.prototype[1]` accessors fire during
+/// the spec visitation loops; a bare hole reads `undefined`).
 fn get_at(cx: &mut Context, o: JSObject, i: usize) -> JsResult<JSValue> {
     enum R {
         Val(JSValue),
@@ -65,14 +66,14 @@ fn get_at(cx: &mut Context, o: JSObject, i: usize) -> JsResult<JSValue> {
                     match props.get(&PropKey::Index(i as u32)) {
                         Some(Prop::Data { value, .. }) => R::Val(value.clone()),
                         Some(Prop::Accessor { get, .. }) => R::Getter(get.clone()),
-                        None => R::Val(JSValue::Undefined),
+                        None => R::Spine,
                     }
                 }
             } else {
                 match props.get(&PropKey::Index(i as u32)) {
                     Some(Prop::Data { value, .. }) => R::Val(value.clone()),
                     Some(Prop::Accessor { get, .. }) => R::Getter(get.clone()),
-                    None => R::Val(JSValue::Undefined),
+                    None => R::Spine,
                 }
             }
         }
@@ -393,6 +394,8 @@ fn array_includes(cx: &mut Context, this: JSValue, args: &[JSValue], _f: JSObjec
     let search = args.first().cloned().unwrap_or(JSValue::Undefined);
     let start = rel(cx, args.get(1).cloned(), len, 0)?;
     for i in start..len {
+        // `includes` reads EVERY index with [[Get]] (spec 22.1.3.11 has no
+        // HasProperty gate): holes answer undefined through the chain
         if get_at(cx, o, i)?.same_value_zero(&search) {
             return Ok(JSValue::Bool(true));
         }
@@ -409,7 +412,8 @@ fn array_index_of(cx: &mut Context, this: JSValue, args: &[JSValue], _f: JSObjec
     let search = args.first().cloned().unwrap_or(JSValue::Undefined);
     let from = rel(cx, args.get(1).cloned(), len, 0)?;
     for i in from..len {
-        if seq(&get_at(cx, o, i)?, &search) {
+        // spec step 8: HasProperty gates the Get
+        if cx.has(JSValue::Object(o), idx_val(i))? && seq(&get_at(cx, o, i)?, &search) {
             return Ok(JSValue::from(i as f64));
         }
     }
@@ -440,7 +444,8 @@ fn array_last_index_of(cx: &mut Context, this: JSValue, args: &[JSValue], _f: JS
     };
     let mut i = k;
     while i >= 0 {
-        if seq(&get_at(cx, o, i as usize)?, &search) {
+        // spec step 8: HasProperty gates the Get
+        if cx.has(JSValue::Object(o), idx_val(i as usize))? && seq(&get_at(cx, o, i as usize)?, &search) {
             return Ok(JSValue::from(i as f64));
         }
         i -= 1;
