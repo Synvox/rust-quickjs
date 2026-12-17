@@ -350,20 +350,44 @@ fn declare_let(stmts: &[Stmt], env: &Environment) {
 }
 
 fn eval_var(cx: &mut Context, ec: &mut ExecCtx, decls: &[VarDeclarator], kind: VarKind) -> JsResult<()> {
-    let mode = if kind == VarKind::Var { BindMode::Var } else { BindMode::Declare(kind_slot(kind)) };
-    let scope = if kind == VarKind::Var { var_scope(&ec.env) } else { ec.env.clone() };
+    if kind != VarKind::Var {
+        let scope = ec.env.clone();
+        for d in decls {
+            let v = match &d.init {
+                Some(e) => eval_expr(cx, ec, e)?,
+                None => JSValue::Undefined,
+            };
+            // NamedEvaluation (spec 10.2.1.3, quickjs-ng OP_set_name): an
+            // anonymous function/class/arrow assigned to a bare Identifier
+            // adopts that name
+            if let (Some(e), AssignTarget::Ident(a, _)) = (&d.init, &d.target) {
+                name_init(cx, e, &v, a.as_str());
+            }
+            bind_target(cx, ec, &d.target, v, &scope, BindMode::Declare(kind_slot(kind)))?;
+        }
+        return Ok(());
+    }
+    let vscope = var_scope(&ec.env);
+    let inside_with = crate::runtime::destructure::chain_has_with(&ec.env);
     for d in decls {
-        let v = match &d.init {
-            Some(e) => eval_expr(cx, ec, e)?,
-            None => JSValue::Undefined,
+        let Some(e) = &d.init else {
+            // uninitialized `var x`: ensure the binding exists; an existing
+            // value (param, outer var, hoist-initialized) is never clobbered
+            if let AssignTarget::Ident(a, _) = &d.target {
+                vscope.ensure_binding(cx, a, false, JSValue::Undefined);
+            }
+            continue;
         };
-        // NamedEvaluation (spec 10.2.1.3, quickjs-ng OP_set_name): an
-        // anonymous function/class/arrow assigned to a bare Identifier
-        // adopts that name
-        if let (Some(e), AssignTarget::Ident(a, _)) = (&d.init, &d.target) {
+        let v = eval_expr(cx, ec, e)?;
+        if let AssignTarget::Ident(a, _) = &d.target {
             name_init(cx, e, &v, a.as_str());
         }
-        bind_target(cx, ec, &d.target, v, &scope, mode)?;
+        // spec 13.3.2.2 / 13.11: inside `with` the initializer is a PutValue
+        // resolved on the LIVE chain — a with object owning the name takes
+        // the write, and the hoisted var binding stays undefined. Without
+        // `with` it binds at the var scope (the normal var-declaration path)
+        let mode = if inside_with { BindMode::Assign } else { BindMode::Var };
+        bind_target(cx, ec, &d.target, v, &vscope, mode)?;
     }
     Ok(())
 }

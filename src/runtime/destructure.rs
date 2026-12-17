@@ -242,6 +242,34 @@ fn set_leaf(cx: &mut Context, ec: &mut ExecCtx, a: &Atom, v: JSValue, env: &Rc<E
 /// writable+enumerable, NOT configurable). Only for global root envs with
 /// var/fn kinds — let/const stay declarative (never reflected on the
 /// global object).
+/// `var x;` hoist at the global root: create the non-configurable binding
+/// only when the name is absent; an existing property keeps its value.
+pub(crate) fn declare_global_var(cx: &mut Context, a: &Atom) {
+    let g = cx.realm().global;
+    let key = HeapKey::Atom(a.clone());
+    if cx.heap.own_prop(g, &key).is_none() {
+        cx.define_value(g, key, JSValue::Undefined, PropFlags { writable: true, enumerable: true, configurable: false });
+    }
+}
+
+/// True when any environment between `env` (inclusive) and the var scope is
+/// a `with` scope: a var initializer then PutValues through the live chain.
+pub fn chain_has_with(env: &Rc<Environment>) -> bool {
+    let mut cur = env;
+    loop {
+        if cur.with_obj.is_some() {
+            return true;
+        }
+        if cur.is_var_scope {
+            return false;
+        }
+        match cur.parent.as_ref() {
+            Some(p) => cur = p,
+            None => return false,
+        }
+    }
+}
+
 pub(crate) fn bind_global_var(cx: &mut Context, a: &Atom, v: JSValue) {
     let g = cx.realm().global;
     let key = HeapKey::Atom(a.clone());

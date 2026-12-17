@@ -164,6 +164,44 @@ impl Environment {
     /// properties (spec 18.2.1.3 CreateGlobalVarBinding — `delete x`,
     /// `this.x`, `Object.keys(globalThis)` observe them); let/const stay
     /// declarative slots even at global scope.
+    /// Hoist-time var/function ensure: create the binding if absent, never
+    /// touch an existing value (ng-pinned: `function f(x){ var x; return x }`
+    /// ⇒ 7, `var x=1; { var x; }` ⇒ 1). A function declaration SETS the
+    /// name; TDZ init and initialized-var writes go through declare(),
+    /// which overwrites.
+    pub fn ensure_binding(&self, cx: &mut Context, name: &Atom, is_fn: bool, v: JSValue) {
+        if self.is_global {
+            if self.vars.borrow().iter().any(|(n, _)| n == name) {
+                if is_fn {
+                    crate::runtime::destructure::bind_global_var(cx, name, v);
+                }
+                return;
+            }
+            if cx.has(JSValue::Object(cx.realm().global), JSValue::from(name.as_str())).unwrap_or(false) {
+                // existing global property: `var` keeps its value; a function
+                // declaration overwrites per the var/fn merge
+                if is_fn {
+                    let _ = cx.set(JSValue::Object(cx.realm().global), JSValue::from(name.as_str()), v, false);
+                }
+                return;
+            }
+            if is_fn {
+                crate::runtime::destructure::bind_global_var(cx, name, v);
+            } else {
+                crate::runtime::destructure::declare_global_var(cx, name);
+            }
+            return;
+        }
+        if let Some((_, s)) = self.vars.borrow_mut().iter_mut().find(|(n, _)| n == name) {
+            if is_fn && s.kind != SlotKind::Const && s.kind != SlotKind::Let {
+                s.value = v.clone();
+                s.kind = SlotKind::FnDecl;
+            }
+            return;
+        }
+        self.define(name, VarSlot { value: v, kind: if is_fn { SlotKind::FnDecl } else { SlotKind::Var }, initialized: true });
+    }
+
     pub fn declare(&self, cx: &mut Context, name: &Atom, v: JSValue, kind: SlotKind) {
         if self.is_global && (kind == SlotKind::Var || kind == SlotKind::FnDecl) {
             crate::runtime::destructure::bind_global_var(cx, name, v);
@@ -184,12 +222,14 @@ impl Environment {
             return Ok(slot.value.clone());
         }
         if let Some(with) = self.with_obj {
-            if cx.has(JSValue::Object(with), JSValue::from(name.as_str()))? {
-                // spec 13.11.1.1 GetBindingValue step 4-8: @@unscopables can
-                // block the binding, falling through to the outer scope
-                if !with_unscoped(cx, with, name)? {
-                    return cx.get(JSValue::Object(with), JSValue::from(name.as_str()));
-                }
+            // Resolve (spec 13.1): HasBinding = HasProperty then @@unscopables.
+            // Once resolved, GetBindingValue re-runs HasProperty and reads
+            // the property — the second check is DISCARDED as a gate: a name
+            // deleted meanwhile reads back `undefined`, never falls back to
+            // the outer scope (ng-pinned, observable via Proxy/unscopables)
+            if cx.has(JSValue::Object(with), JSValue::from(name.as_str()))? && !with_unscoped(cx, with, name)? {
+                cx.has(JSValue::Object(with), JSValue::from(name.as_str()))?;
+                return cx.get(JSValue::Object(with), JSValue::from(name.as_str()));
             }
         }
         match &self.parent {
@@ -260,7 +300,10 @@ impl Environment {
             return Ok(());
         }
         if let Some(with) = self.with_obj {
+            // resolve, then the PutValue re-observation of HasBinding
+            // (ng-pinned trap order: has, unscopables, has, set)
             if cx.has(JSValue::Object(with), JSValue::from(name.as_str()))? && !with_unscoped(cx, with, name)? {
+                cx.has(JSValue::Object(with), JSValue::from(name.as_str()))?;
                 return cx.set(JSValue::Object(with), JSValue::from(name.as_str()), v, strict);
             }
         }
@@ -878,7 +921,7 @@ pub fn hoist_var_scope(cx: &mut Context, stmts: &[Stmt], env: &Rc<Environment>) 
                 if *kind == VarKind::Var {
                     for d in decls {
                         bind_names(&d.target).iter().for_each(|n| {
-                            env.declare(cx, n, JSValue::Undefined, SlotKind::Var);
+                            env.ensure_binding(cx, n, false, JSValue::Undefined);
                         });
                     }
                 }
@@ -886,7 +929,7 @@ pub fn hoist_var_scope(cx: &mut Context, stmts: &[Stmt], env: &Rc<Environment>) 
             Stmt::FunctionDef(f) => {
                 if let Some(n) = &f.name {
                     let fv = make_function(cx, f, env.clone());
-                    env.declare(cx, n, fv, SlotKind::FnDecl);
+                    env.ensure_binding(cx, n, true, fv);
                 }
             }
             Stmt::Export { decl, .. } => match decl {
@@ -913,7 +956,7 @@ pub fn hoist_var_scope(cx: &mut Context, stmts: &[Stmt], env: &Rc<Environment>) 
                 }
                 _ => {}
             },
-            Stmt::Block(_) | Stmt::If { .. } | Stmt::For(_) | Stmt::While { .. } | Stmt::DoWhile { .. } | Stmt::Labeled { .. } | Stmt::Try { .. } | Stmt::Switch { .. } => {
+            Stmt::Block(_) | Stmt::If { .. } | Stmt::For(_) | Stmt::While { .. } | Stmt::DoWhile { .. } | Stmt::Labeled { .. } | Stmt::Try { .. } | Stmt::Switch { .. } | Stmt::With { .. } => {
                 // nested blocks have their own let scopes; only var/fn hoist up.
                 nested_var_hoist(cx, st, env);
             }
@@ -934,12 +977,12 @@ fn nested_var_hoist(cx: &mut Context, st: &Stmt, env: &Rc<Environment>) {
         Stmt::For(f) => {
             if let Some(crate::ast::ForInit::Var { decls, .. }) = &f.init {
                 for d in decls {
-                    bind_names(&d.target).iter().for_each(|n| env.declare(cx, n, JSValue::Undefined, SlotKind::Var));
+                    bind_names(&d.target).iter().for_each(|n| env.ensure_binding(cx, n, false, JSValue::Undefined));
                 }
             }
             nested_stmt_hoist(cx, &f.body, env);
         }
-        Stmt::While { body, .. } | Stmt::DoWhile { body, .. } | Stmt::Labeled { body, .. } => nested_stmt_hoist(cx, body, env),
+        Stmt::While { body, .. } | Stmt::DoWhile { body, .. } | Stmt::Labeled { body, .. } | Stmt::With { body, .. } => nested_stmt_hoist(cx, body, env),
         Stmt::Try { body, catch, finally, .. } => {
             hoist_var_scope(cx, &body.stmts, env);
             if let Some(c) = catch {
