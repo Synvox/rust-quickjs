@@ -120,6 +120,9 @@ fn parse_script_seeded(cx: &mut Context, src: &str, home: bool, ctor: bool, nt: 
     p.home.push(home);
     p.ctor.push(ctor);
     p.nt_ok = nt;
+    // eval/script goal: a top-level `return` is an early SyntaxError (ng:
+    // "return not in a function"); function-like bodies clear the flag
+    p.no_return = true;
     let mut stmts: Vec<Stmt> = Vec::new();
     let mut imports: Vec<ImportDecl> = Vec::new();
     let mut exports: Vec<ExportDecl> = Vec::new();
@@ -298,15 +301,31 @@ struct Parser<'a> {
     /// top-level `return` is an early SyntaxError (script goal allows it,
     /// AnnexB-style, and `yield`/`await` stay contextual)
     is_module: bool,
+    /// script-goal `return` ban: function-like bodies (function/method/
+    /// arrow/static block/field initializer) push a body frame; a `return`
+    /// at depth 0 (script/module top level, incl. eval bodies) is illegal
+    /// (ng: "return not in a function")
+    no_return: bool,
+    /// a static block is being parsed (innermost): `return` is banned at its
+    /// own statement level (spec ClassStaticBlock: body is StatementList
+    /// [~Return]); arrows inherit the ban (ng), functions clear it
+    st_ret: bool,
+    /// class field initializer / static block analysis is active: a bare
+    /// `arguments` reference (spec 15.7.7 + ng messages) is a
+    /// SyntaxError while armed; arrows inherit the arm, a non-arrow function
+    /// body disarms, and a nested field initializer or static block RE-arms
+    /// (ng: `static { (function(){ class D { m(a=arguments){} } }); }` is
+    /// legal, `… { x=arguments; }` and `static { arguments; }` are not)
+    field_track: bool,
     /// inside ANY function body (incl. arrows/methods): module-goal
     /// top-level `return` is an early SyntaxError only OUTSIDE functions
+    in_fnc: bool,
     /// `new.target` legality (spec 19.2.1.1 IN_FUNC/IN_GLOBAL goals):
     /// plain functions, methods, field initializers and static blocks open
     /// it; arrows and blocks INHERIT it; module/script top level and
     /// indirect eval close it (ng-pinned: `() => new.target` at top level
     /// is a SyntaxError, `function f(){ eval("new.target") }` is legal)
     nt_ok: bool,
-    in_fnc: bool,
     /// jump-target stack for break/continue early errors (spec 14.13 +
     /// 16.2): Loop/Switch/Block frames carry their label (a `L: loop` binds
     /// the label to the LOOP frame); Func closes the context (a function
@@ -333,7 +352,7 @@ impl<'a> Parser<'a> {
         if t.is_empty() {
             t.push(Token { kind: TokenKind::EOF, loc: Loc::UNKNOWN, lf: false, escaped: false, octal: false, str_strict_bad: false, start: 0, end: 0 });
         }
-        Parser { cx, t, p: 0, strict: false, depth: Rc::new(std::cell::Cell::new(0)), no_in: false, has_with: false, priv_scopes: Vec::new(), home: Vec::new(), ctor: Vec::new(), cur_derived: false, in_gen: false, is_module: false, in_fnc: false, mod_item: false, nt_ok: false, jctx: Vec::new(), pending_label: None }
+        Parser { cx, t, p: 0, strict: false, depth: Rc::new(std::cell::Cell::new(0)), no_in: false, has_with: false, priv_scopes: Vec::new(), home: Vec::new(), ctor: Vec::new(), cur_derived: false, in_gen: false, is_module: false, in_fnc: false, mod_item: false, nt_ok: false, jctx: Vec::new(), pending_label: None, no_return: true, st_ret: false, field_track: false }
     }
 
     // ——— token primitives ———
@@ -1175,10 +1194,14 @@ impl<'a> Parser<'a> {
 
     fn return_stmt(&mut self) -> JsResult<Stmt> {
         let loc = self.expect_kw(Keyword::Return)?;
-        // spec 16.0 (StatementList[~Return]): top-level `return` is illegal
-        // under the module goal (sloppy script tolerates it, ng-pinned)
-        if self.is_module && !self.in_fnc {
-            return Err(self.syn_at("'return' outside of function is not allowed in modules", loc));
+        // spec 16.0 (StatementList[~Return]): a static block bans `return`
+        // at its own statement level (arrows inherit the ban, functions
+        // clear it); script/eval top level bans it outright (ng-pinned)
+        if self.st_ret {
+            return Err(self.syn_at("return in a static initializer block", loc));
+        }
+        if self.no_return {
+            return Err(self.syn_at("return not in a function", loc));
         }
         let arg = if self.at(TokenKind::Semi) || self.at_eof() || self.at(TokenKind::RBrace) || self.cur().lf {
             None
@@ -1575,6 +1598,10 @@ impl<'a> Parser<'a> {
         // an arrow is never a generator: `yield` closes to an identifier/error
         let saved_in_gen = std::mem::replace(&mut self.in_gen, false);
         let saved_in_fnc = std::mem::replace(&mut self.in_fnc, true);
+        let saved_nr = std::mem::replace(&mut self.no_return, false);
+        // an arrow owns its `return` (clears the static-block ban, ng);
+        // `field_track` is INHERITED — an arrow is not an `arguments` scope
+        let saved_sr = std::mem::replace(&mut self.st_ret, false);
         let (body, is_expr_body) = if self.at(TokenKind::LBrace) {
             (self.block_body()?, false)
         } else {
@@ -1588,6 +1615,8 @@ impl<'a> Parser<'a> {
         self.strict = saved_strict;
         self.no_in = saved_no_in;
         self.depth.set(saved_depth);
+        self.st_ret = saved_sr;
+        self.no_return = saved_nr;
         self.in_gen = saved_in_gen;
         self.in_fnc = saved_in_fnc;
         check_strict_body_params(&params, body_strict, loc)?;
@@ -2190,6 +2219,12 @@ impl<'a> Parser<'a> {
             }
             TokenKind::Ident(_) => {
                 let (a, l) = self.ident_req()?;
+                // class field initializer / static block: these bodies are
+                // anonymous functions with NO `arguments` (spec 15.7.7);
+                // plain functions disarm the flag, arrows inherit it
+                if self.field_track && a.as_str() == "arguments" {
+                    return Err(self.syn_at("'arguments' identifier is not allowed in class field initializer", l));
+                }
                 Ok(Expr::Ident(a, l))
             }
             TokenKind::Keyword(Keyword::True) => {
@@ -2566,7 +2601,15 @@ impl<'a> Parser<'a> {
         // generator body: `yield` becomes the YieldExpression operator
         let saved_in_gen = std::mem::replace(&mut self.in_gen, is_gen);
         let saved_in_fnc = std::mem::replace(&mut self.in_fnc, true);
+        // function goal: `return` legal; the field/static early-error
+        // contexts close (a plain function owns its `arguments`)
+        let saved_nr = std::mem::replace(&mut self.no_return, false);
+        let saved_sr = std::mem::replace(&mut self.st_ret, false);
+        let saved_ft = std::mem::replace(&mut self.field_track, false);
         let body = self.block_body()?;
+        self.field_track = saved_ft;
+        self.st_ret = saved_sr;
+        self.no_return = saved_nr;
         self.in_gen = saved_in_gen;
         self.in_fnc = saved_in_fnc;
         self.home.pop();
@@ -2605,10 +2648,16 @@ impl<'a> Parser<'a> {
         // generator body: `yield` becomes the YieldExpression operator
         let saved_in_gen = std::mem::replace(&mut self.in_gen, is_gen);
         let saved_in_fnc = std::mem::replace(&mut self.in_fnc, true);
+        let saved_nr = std::mem::replace(&mut self.no_return, false);
+        let saved_sr = std::mem::replace(&mut self.st_ret, false);
+        let saved_ft = std::mem::replace(&mut self.field_track, false);
         self.home.push(true);
         let saved_nt = std::mem::replace(&mut self.nt_ok, true);
         let params = self.formals()?;
         let body = self.block_body()?;
+        self.field_track = saved_ft;
+        self.st_ret = saved_sr;
+        self.no_return = saved_nr;
         self.home.pop();
         self.nt_ok = saved_nt;
         self.in_gen = saved_in_gen;
@@ -3158,7 +3207,18 @@ impl<'a> Parser<'a> {
                 self.ctor.push(false);
                 self.jctx.push(JC::Func);
                 let saved_in_fnc = std::mem::replace(&mut self.in_fnc, true);
+                // static block: `return` is banned at its own level (arrows
+                // inherit, functions clear); the field-initializer
+                // early-error analysis is armed (a bare `arguments` is a
+                // SyntaxError; plain functions disarm, nested class field
+                // initializers re-arm)
+                let saved_nr = std::mem::replace(&mut self.no_return, false);
+                let saved_sr = std::mem::replace(&mut self.st_ret, true);
+                let saved_ft = std::mem::replace(&mut self.field_track, true);
                 let block = self.block_body();
+                self.field_track = saved_ft;
+                self.st_ret = saved_sr;
+                self.no_return = saved_nr;
                 self.home.pop();
                 self.ctor.pop();
                 self.jctx.pop();
@@ -3238,7 +3298,14 @@ impl<'a> Parser<'a> {
         // constructor's fields, plain functions below it close both.
         self.home.push(true);
         self.ctor.push(is_ctor_field && self.cur_derived);
+        // arm the field-initializer early-error analysis while parsing the
+        // init expression (bare `arguments` is a SyntaxError there; a
+        // nested plain function disarms, a nested class re-arms)
+        let saved_ft = std::mem::replace(&mut self.field_track, true);
+        let saved_nr = std::mem::replace(&mut self.no_return, false);
         let init = if self.eat(TokenKind::Assign) { Some(self.assign()?) } else { None };
+        self.no_return = saved_nr;
+        self.field_track = saved_ft;
         self.home.pop();
         self.ctor.pop();
         if let Some(e) = &init {
@@ -3395,10 +3462,11 @@ fn mentions_forbidden_field(e: &Expr, in_fn: bool) -> bool {
         }
         Expr::Template { exprs, tag, .. } => exprs.iter().any(|x| mentions_forbidden_field(x, in_fn)) || tag.as_ref().map_or(false, |t| mentions_forbidden_field(t, in_fn)),
         Expr::ImportCall(spec, opts, _) => mentions_forbidden_field(spec, in_fn) || opts.as_ref().map_or(false, |o| mentions_forbidden_field(o, in_fn)),
-        // arrow keeps the enclosing scope (arguments still forbidden); a
-        // non-arrow function binds its own `arguments` but has no home for
-        // `super`, so bare `super` stays illegal inside it
-        Expr::Arrow(f, _) => fn_forbidden(f, false),
+        // arrow keeps the enclosing scope (arguments flag INHERITS through
+        // it — an arrow owns no `arguments`); a non-arrow function binds its
+        // own `arguments` but has no home for `super`, so bare `super`
+        // stays illegal inside it
+        Expr::Arrow(f, _) => fn_forbidden(f, in_fn),
         Expr::Function(f, _) => fn_forbidden(f, true),
         // a nested class has its own element scoping: not descended (deep)
         Expr::Class(_, _) => false,
@@ -4690,7 +4758,14 @@ mod tests {
         assert_eq!(ok("a\n").stmts.len(), 1);
         assert_eq!(ok("{ a }").stmts.len(), 1); // block containing a
         assert_eq!(ok("let x = 1\nlet y = 2").stmts.len(), 2);
-        assert_eq!(ok("return\n5").stmts.len(), 2); // return;  5; (in a fn not tested at top)
+        // ASI inside a function body: `return` takes no operand across the
+        // newline, `5;` is a separate statement. Top level bans `return`
+        // outright (ng-pinned, test262 S12.9_A1_*).
+        assert_eq!(ok("function f(){ return\n5 }").stmts.len(), 1);
+        assert!(matches!(
+            &ok("function f(){ return\n5 }").stmts[0],
+            Stmt::FunctionDef(f) if f.body.stmts.len() == 2
+        ));
     }
 
     // ——— statements ———
