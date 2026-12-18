@@ -19,6 +19,22 @@ pub fn tokenize(src: &str) -> JsResult<Vec<Token>> {
             str_strict_bad: false, tmpl_head: true, interp: 0, brace_depth: 0, brace_stack: Vec::new() }.run()
 }
 
+/// Blank out a leading shebang (`#!…`, spec A.1): the whole rest of the
+/// first line becomes spaces — length-preserving, so spans, line numbers
+/// and the active-source text stay byte-exact. Only position 0 qualifies;
+/// `; #!` later stays a private-name syntax error, and `Function("#!\n…")`
+/// bodies (wrapped off position 0 upstream) keep throwing.
+pub fn blank_hashbang(src: &str) -> Option<String> {
+    if !src.starts_with("#!") {
+        return None;
+    }
+    let end = src.find(['\n', '\r', '\u{2028}', '\u{2029}']).unwrap_or(src.len());
+    let mut b = String::with_capacity(src.len());
+    b.push_str(&" ".repeat(end));
+    b.push_str(&src[end..]);
+    Some(b)
+}
+
 pub fn keyword_of(s: &str) -> Option<Keyword> {
     Keyword::from_ident(s)
 }

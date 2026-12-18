@@ -1853,6 +1853,10 @@ fn direct_eval_inner(cx: &mut Context, ec: &mut ExecCtx, src: &str) -> JsResult<
     // direct eval inherits the caller's strictness (spec 19.2.1.1): a
     // zero-led octal in the eval'd source is a SyntaxError there already
     let inherit = ec.in_strict || cx.strict;
+    // a `#!` at the START of eval text is a comment (spec A.1.1); blank it
+    // out (length-preserving) so spans/line numbers stay untouched
+    let sb = crate::lexer::blank_hashbang(src);
+    let src = sb.as_deref().unwrap_or(src);
     let program = crate::parser::parse_script_eval(cx, src, home, ctor, ec.env.nt_ok.get(), inherit)?;
     let strict = program.strict || ec.in_strict;
     // sloppy: child of caller, non-var-scope so `var` finds the caller scope;

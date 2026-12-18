@@ -424,6 +424,14 @@ pub fn eval_script_as_module(cx: &mut Context, src: &str, filename: &str) -> JsR
 }
 
 fn eval_script_at(cx: &mut Context, src: &str, filename: &str, as_module: bool) -> JsResult<JSValue> {
+    // a leading `#!` shebang comments its line out (spec A.1: Scripts,
+    // Modules, and every script-level eval); blank it in place so the span
+    // source keeps byte offsets. `Function("#!\n…")` bodies are wrapped off
+    // position 0 upstream and stay SyntaxErrors (test262 function-
+    // constructor.js), which is why the strip lives HERE and not in the
+    // tokenizer.
+    let blanked = crate::lexer::blank_hashbang(src);
+    let src: &str = blanked.as_deref().unwrap_or(src);
     let rc_src: Rc<str> = Rc::from(src);
     cx.begin_src(rc_src.clone(), Rc::from(filename));
     let r = match if as_module { eval_module_inner(cx, &rc_src, filename) } else { eval_script_inner(cx, &rc_src, filename) } {
