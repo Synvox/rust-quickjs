@@ -1,60 +1,44 @@
-# HANDOFF — rust-quickjs port (2026-11-29)
+# HANDOFF — quickjs-rust-port parity drive
 
-Working dir: `/Users/ryanallred/Projects/quickjs-rust-port/rust-quickjs` (git root, remote origin=github.com:Synvox/rust-quickjs, branch main)
-Upstream C reference (READ ONLY, never copy code): `../quickjs/`
-Corpus: `../quickjs/tests/*.js` via `./run_corpus.sh`.
+## Goal
+Drive the pure-Rust QuickJS port (`/Users/ryanallred/Projects/quickjs-rust-port/rust-quickjs`) to test262 parity-or-better vs quickjs-ng (`/Users/ryanallred/Projects/quickjs-rust-port/quickjs/build-ng/qjs`). Each batch: pick remaining fail cluster, ng-arbitrate semantics, fix root cause, gate (dir → units → corpus → full), commit via eval `commit`, push.
 
-## Mission
-Clean-room pure-Rust QuickJS port. std-only, no crates, no `unsafe` (except `setrlimit` extern in `bin/qjs.rs` — keep). Tree-walking evaluator, no FFI. rustc 1.93 macOS arm64. `rquickjs/` in parent dir is reference-only too.
+## State RIGHT NOW
+- **HEAD `8669197` pushed, tree CLEAN**: "spec-shaped RegExp @@-methods + ng-order exec" — the big RegExp rewrite is DONE and committed (files: src/builtins/regexp.rs, src/builtins/string.rs, src/context.rs, src/regexp/mod.rs).
+- **Full gate v46 RUNNING** in background (proc `grep-test262-5`): `./target/release/test262 --workers 4 language built-ins > /tmp/full_v46.log`. Cap currently bumped to 9000 in `src/bin/test262.rs` (take(9000)/> 9000/- 9000) — MUST REVERT (9000→2000 same three idioms) + rebuild once the gate result lands.
+- When v46 done: names via `grep -a "^FAIL" /tmp/full_v46.log | sed 's/^FAIL //;s/ ::.*//' | sort -u > /tmp/fv46.txt`; `comm -13 /tmp/fvBASE.txt /tmp/fv46.txt` MUST be empty modulo property-escapes/generated flakes + occasional replaceAll TIMEOUT flakes at workers=4 (contention; serial arbiter all-pass — do NOT bump timeouts). NOTE: /tmp/fvBASE.txt = fv45 (pass=25509, fail≈3830). Then (only if clean) eval-commit the cap REVERT? No — cap revert is an uncommitted churn; the gate changes test262.rs; REVERT IT and verify `git status --short` CLEAN after revert+rebuild (no commit needed for the revert since committed state is cap=2000). Then `cp /tmp/fv46.txt /tmp/fvBASE.txt`.
+- Verified gates for the rewrite: ng-target sweep 157/164 (`bash /tmp/sweep.sh ./rust-quickjs/target/release/qjs`; the 7 residual = engine-feature backlog: v-flag `\q{}` sets, duplicate named groups exec, u-flag `\p` v-compat exec, lone-surrogate `[0]` indexing, BigInt); scoped dir gate (`test262 --workers 4 built-ins/RegExp built-ins/String/prototype/{split,replace,replaceAll,match,matchAll,search}`): 223 fixed vs /tmp/re_base.txt, zero real regressions (3 search "new" pre-exist in fvBASE: cstm-search-on-bigint-primitive, regexp-prototype-search-v-flag, v-u-flag); units 539 ok; corpus fail=0 (incl. regexp-delete-lastindex-recompile.js fixed via post-coercion program fetch).
 
-## Baseline RIGHT NOW (verified)
-- `cargo check --message-format=short 2>&1 | grep -cE "^src.*error"` → **0**
-- Corpus: **pass=19+3(neg) fail=60 skip=38**
-- HEAD `29f6466` pushed, working tree clean.
-- Recently green: `test_loop.js`, `atom-string-concat.js`, `bug567.js` (module live bindings), regexp whole-match protocol, direct-eval scoping.
+## Constraints & Preferences
+- Pure Rust std; zero `unsafe`/`extern` in `src/`. JSValue 24 bytes NOT Clone. JSObject={idx,gen} arena handles. `Rc<Environment>`.
+- **Machine safety (NEVER violate)**: heavy jobs STRICTLY SERIAL — cargo build/test, run_corpus.sh, full gates, same-engine qjs probes NEVER overlap. Full gates `--workers 4` MAX. ng-vs-ours concurrent qjs probes fine (different binaries).
+- Commits ONLY via eval `commit` namespace (`language:'py'`): `d=await commit.draft(repo=R)`; `await d.take(path)` per path; `await d.commit(subject,[bullets])`; then `subprocess.run(['git','-C',R,'push','-q','origin','main'],check=True)`; verify `git log --oneline origin/main -1` + `git status --short` empty. NOTE: `d.status()` does NOT exist; the draft auto-prints. Parser path is `src/parser.rs` (not runtime/parser.rs).
+- bash `cd` does NOT persist across tool calls — every command starts at `/Users/ryanallred/Projects/quickjs-rust-port`; use `cd X && ...` in one call. `/tmp` files persist.
+- ng source `quickjs/quickjs.c` = algorithm reference; ng BINARY = arbiter for observable read-order. For test262 sweeps the ng verdict = pass unless harness missing (ng is silent on assert failure? NO — assert.js throws → nonzero exit; silent+exit0 = pass). `./quickjs/build-ng/qjs file.js` exit code decides.
+- NEVER write another handoff unless user asks.
 
-## Verification workflow
-```
-cargo build --release 2>&1 | tail -1
-./target/release/qjs ../quickjs/tests/<t>.js        # exit 0 = pass
-./target/release/qjs -e '<expr>'                      # probe
-./run_corpus.sh > /tmp/c.txt 2>&1; tail -n +2 /tmp/c.txt   # NEVER pipe summary through head — SIGPIPE eats FAIL lines
-```
-38 skips are INTENTIONAL (std/os imports, BigInt, WeakRef/FinalizationRegistry, async/await, generators, regexp lookbehind/v-mode — engine reports honest TypeErrors/SyntaxErrors for these). QuickJS libregexp also lacks lookbehind/possessive/v-mode — matches upstream, leave as is.
+## Key semantics now implemented (don't regress these)
+- exec_one(cx,o,input): ToString by caller → Get(lastIndex)+ToLength → THEN clone (re,flags) from heap (valueOf may compile() in place; ng in-place bytecode) → execute → lastIndex end/0.
+- get flags: generic Get chain dgimsuvy (internal flag getters read bytecode bits; non-regexp → TypeError; bare RegExp.prototype → undefined). acc_source: proto→"(?:)" checked BEFORE slot; native verbatim w/ ng slash/newline escaping (outside classes); non-regexp → TypeError.
+- species_ctor spec-exact: undefined ctor→%RegExp%; non-object ctor→TypeError; nullish species→%RegExp%; non-ctor species→TypeError. Realm default: `cx.realm().ctors.get("RegExp")`.
+- @@split forces `y` on species clone (flags+'y'); @@matchAll: species matcher, lastIndex copied, live iterator ($rsi bit0=global bit1=unicode bit2=done; ng never resets lastIndex in next; done sticky).
+- ng GetSubstitution: `$n` bounds `k<=nCaptures` (nCaptures=length); two-digit first, `k1<len`?? — pinned by subst-capture-idx-2 (uses length 4 vs ng: k<=len). namedCaptures ToObject up front (null→TypeError even w/o `$<`).
+- ctor: IsRegExp via Get @@match (ng js_is_regexp); pattern regexp: source verbatim/copy props; flags validated `validate_flags` (dgimsuvy, dup→SyntaxError, u+v→SyntaxError; parser.rs also validates literals via regexp_flags_ok — has_indices added to LreFlags (has_indices bit)).
+- ToLength clamp FIXED to 2^53-1 (context.rs ~1935; regexp.rs last_index clamp likewise). last_index: NaN/<=0→0, >=2^53-1→2^53-1.
+- string.rs: string needles → RegExpCreate → Get(@@method) → call (observable via RegExp.prototype patches: invoke-builtin-search etc.); ABSENT needle = /(?:)/ not /undefined/ (search/match/matchAll); m_match_all delegates @@matchAll (no early global-throw here — throw lives in... actually global-throw still in m_match_all for native regexp without @@matchAll? Current code: native regexp w/o global → TypeError thrown BEFORE @@matchAll get? NO: current m_match_all checks flags !global → throw, then @@matchAll call. ng order: entry throw in string.rs IS correct per ng (isregexp entry). Leave as-is.)
+- wk method names/lengths: [Symbol.match]/[Symbol.matchAll]/[Symbol.search]=1, [Symbol.replace]/[Symbol.split]=2; flag getters named "get X"; def_acc now names getters `get {name}`.
 
-## Architecture map
-- `context.rs` — hub. `cx.get(v:JSValue,key:JSValue)`, `cx.set(v,key,val,strict)`, `cx.define_value(o,k:PropKey,value,PropFlags)`, `cx.call/construct`, `cx.new_native_fn(name,len:f,NativeFn,data)`, `cx.realm()` (Realm: Clone), `cx.heap.get/get_mut/own_prop/proto_of`, `cx.to_property_key`, `cx.for_in_keys`, `cx.get_iterator`, `cx.iter_step`, `cx.new_promise`, `cx.module_cache/module_stack/module_envs`, `cx.fn_data/fn_env/fn_home`.
-  - `own_keys_partition(o) -> (enums, nonenums)` spec-ordered — used by `for_in_keys` (first-encounter-wins shadowing).
-- `object.rs` — `JSObject{idx,gen}`; `ObjectData::{Ordinary,Array,Function,Error,RegExp,Date,Map,Set,Wrapper,TypedArray,DataView,ArrayBuffer,Proxy,Promise,Dead}`. `BufferData{bytes:Vec<u8>,detached:bool}` (NO max_byte_len — resizable needs a spine edit). `TypedArray{view:View{buffer,byte_offset,length(elem-count),elem}}`. `Proxy` variant EXISTS — read it before implementing proxy.rs.
-- `error.rs` — `JsError::{Type,Range,Reference,Syntax(msg,Loc),StackOverflow,Throw(msg,value),Flow}`; `kind_message()`, `thrown_value()`. quickjs-style messages: `"cannot read property 'x' of null"` (lowercase, quoted key) — current engine says `"Cannot read properties of null"`; parity work pending at member-access sites.
-- `runtime/mod.rs` — `Environment{vars,fwd,parent,with_obj,is_var_scope}`; live import bindings = `define_forward(local, ns, exported)` reading through namespace accessor getters (`ns_getter`/`ns_star_getter`, fn_data/fn_home carry keys); `eval_module` hoists exported fns before body (cycle fix); `make_namespace`, `load_module`.
-- `runtime/eval.rs` — `run_enumeration` (for-in/of loop), `eval_switch` (absorbs unlabeled `break` ONLY; `continue` bubbles), `carry_head`/`loop_child` (per-iteration let scoping).
-- `parser.rs` — `wrap_var_init_decl` handles sloppy `for(var k=init in it)`; `DepthGuard` Drop-guarded recursion depth; `prologue_strict_here`.
-- `regexp/engine.rs` — CPS arena backtracker; `RegExpData::execute(&[u16],start)->Option<MatchInfo>`, `caps[0]`=whole match; loop protocol fixed. `builtins/regexp.rs`: @@match/@@replace/@@search/@@split/@@matchAll.
-- `builtins/mod.rs` — installer registry; `reflect::install`/`proxy::install`/`stdlib::install` ALREADY WIRED (151-153) but stubs. `atomics.rs` EXISTS untracked-unwired? (committed 5196927; check `grep atomics builtins/mod.rs` — not wired).
-- `NativeFn = fn(&mut Context, this:JSValue, args:&[JSValue], f:JSObject)->JsResult<JSValue>`; data via `cx.fn_data(f)`; env-capable native ctors via `new_native_fn_in_env`; DataView home views via `new_native_fn_with_home`.
-- CLI `bin/qjs.rs`: program runs on 512MB worker thread → deep recursion = `RangeError: Maximum call stack size exceeded` (upstream parity, no OS abort).
+## Next Steps (in order)
+1. Check gate: read `proc://grep-test262-5` status/output (or /tmp/full_v46.log when finished). Compute fv46 names, `comm -13 /tmp/fvBASE.txt /tmp/fv46.txt`; expected: zero NEW modulo property-escapes flakes. If clean: revert cap (python replace take(9000)→take(2000)/> 9000→> 2000/- 9000→- 2000 in src/bin/test262.rs), rebuild, `git status --short` should be empty after revert (committed state = cap 2000), then `cp /tmp/fv46.txt /tmp/fvBASE.txt`. If NEW non-flake names: fix before closing.
+2. **d-flag `indices` batch** (in-flight, small): ng exec result `d` → `indices` array [[start,end],[...] per capture (unmatched → [undefined,undefined])]; `indices.groups` object {name:[s,e]} only when regexp has named groups; absent `indices` (undefined) without `d`. Implement in build_match_array (regexp.rs ~483; build_match_array(cx,&mi,&re,&utf,input) — flags param NOT currently passed; has_indices is in LreFlags — add flags param or pass has_indices bool). ng source lines ~50313-50360 is the algorithm. Gate: `test262 built-ins/RegExp/match-indices` (14 in re_base) + flags dir.
+3. Then next clusters (pick by size): v-flag engine gaps (engine.rs v-mode ~933-1131: `\q{}` sets, nested classes, class set ops `[a--b]`, unescaped '[' handling, double punctuators), duplicate named groups exec + groups object (engine + exec), lone-surrogate string layer (String indexing normalizes lone surrogates to U+FFFD — big), generators MVP (~219, eval.rs ~2502 throws eval_function on body.is_generator), BigInt-blocked resizable-buffer cluster (~105). Class-dir residue ~314 (generators vs parser early errors; ng-probe each). Perf backlog: regex class-loop ~10× ng, string_slice ~32×. README totals refresh when easy.
+4. Keep strict serial; update todos at every boundary; never run checks between edits.
 
-## Failure clusters (60 fail) — priority order, group by fix
-1. **`Iterator` ES2025 helper** (5+: bug1368 bug1552 bug1557 bug1916 iterator-tostringtag-setter iterator-filter-leak): `Iterator.from/close/consume` + `Iterator.prototype.{map,filter,take,drop,flatMap,reduce,forEach,toArray,find,some,every}`. Build on `cx.get_iterator`/`iter_step`; helper-iterator objects can be ordinary objects with `next`+`[Symbol.iterator]`+`return`. Put in stdlib.rs or new builtins/iterator.rs (wire installer).
-2. **`Reflect`** (bug1730 + prerequisite of Proxy tests): 11 static methods delegating to cx ops. Stub + install wiring exist — fill in only.
-3. **`Proxy`** (bug1305 bug1628): real trap dispatch; `ObjectData::Proxy` variant exists. Biggest single task; traps-first, spec invariants may degrade honestly. Reflect must route through it (`cx.get/set` must consult Proxy traps — CHECK how `ObjectData::Proxy` currently behaves in context.rs get/set — earlier note says it "transparently routes to target with zero trap hooks" → trap dispatch belongs IN cx.get/set_obj etc, spine-sensitive).
-4. **base64/hex ES2024** (test_base64 + bug492?): global `atob`/`btoa` (binary-string domain), `Uint8Array.{to,from}{Base64,Hex}`. Pure codec loops; no crates.
-5. **resizable ArrayBuffer** (bug1301 bug1302 bug1691 resize_array_buffer_index_valueOf): add `max_byte_len` to `BufferData`, `$views` bookkeeping exists, `resize/transfer/resizable/maxByteLength`; typedarray.rs has been broken twice by agents — verify compile immediately after touching, revert on breakage (`git checkout -- src/builtins/typedarray.rs`).
-6. **`new Function(src)`** (bug1732 eval-closure-var-limit wasi-stack-limit): ctor concatenates args → parse_script → closure. Tests USE it legitimately.
-7. **Function.prototype.toString source** (function_source test_closure callsite-*): thread byte offsets from lexer → `FunctionDef.src` → FnData → toString. Spine-wide; DO IT ALONE, nothing else in flight.
-8. **error parity** (null_or_undefined, parse-error-column, global-reference-column, bug1498 number-literal text): `"cannot read property 'x' of null"` at member-access sites; `.stack` lines `at <file>:<line>:<col>` (`<input>` for eval); SyntaxError cols are what parse-error-column asserts (got NaN → stack line missing col).
-9. **module fixtures** (fixture_cyclic_import `'a' not defined` — live bindings partly work, debug the value-export cycle path; fixture_failed_resolution_a/b error MESSAGE text; fixture_throwing_module thrown-value identity across import boundary).
-10. **misc one-offs**: bug1296 (redefine prototype), bug1430, bug1468 (Invalid array length), bug1498, bug1571/1572/988 (probe `typeof` first), bug1626, bug1693, bug1835 (weak-collection key msg), bug1865, bug1908, new-super (`new super()` derived ctor), json-parse-source-many-keys, regexp-delete-lastindex-recompile, test_for_of_line_numbers (`value is not iterable` — String iterator?), bug741 TIMEOUT (find quadratic loop), bug999/bug488/bug493 = generators → ADD generator/yield patterns to run_corpus.sh skip-grep so they're SKIPPED not failed.
-
-## Working rules (user-enforced)
-- **One agent at a time**, sequential, for context isolation — NOT parallelism. Never two on overlapping files. Verify any delivered file compiles (`cargo check`) before accepting; revert to HEAD on breakage.
-- Commit ONLY via eval `commit` namespace: `d=await commit.draft(repo='/Users/ryanallred/Projects/quickjs-rust-port/rust-quickjs')`, `d.show(path)` to list hunk units, `d.take(path,[units])`, `await d.commit(subject,[bullets])`, then `git push -q origin main`. Commit at every green gate.
-- Tests are SCOPED-SKIPPED vs FAILING: keep unsupported features failing honestly but SKIPPED in the runner (generators/async/BigInt/lookbehind/std). Never fake a pass.
-- Fix root causes at member/loop/module level in the spine; no per-test hacks, no message-string special-casing beyond real quickjs-format parity.
-- After edits: ONE check (build + the specific test), not the world; corpus once per gate.
-
-## Next 3 steps for new agent
-1. `cargo build --release && ./run_corpus.sh > /tmp/c.txt 2>&1; tail -n +2 /tmp/c.txt` — confirm baseline 19+3/60/38, error count 0.
-2. Implement `Reflect` in `builtins/reflect.rs` (installer already wired), green-check `../quickjs/tests/bug1730.js`, probe `qjs -e 'Reflect.ownKeys({a:1})'`; commit+push.
-3. Then cluster #1 (Iterator helper). One cluster per green gate.
+## Key Context / files
+- Repo root rust-quickjs; HEAD `8669197` pushed. /tmp/fvBASE.txt=fv45. /tmp/re_base.txt regexp baseline (487); /tmp/re_now.txt latest scoped fails (267→lower after fixes). /tmp/ng_target.txt 164 ng-pass targets. /tmp/sweep.sh = verdict sweep (takes qjs path; MUST run from /Users/ryanallred/Projects/quickjs-rust-port; harness = assert propertyHelper sta compareArray compareIterator regExpUtils; writes /tmp/sweep_fails.txt). /tmp/ngprobe.sh ngprobe2.sh ngcmp.sh (from repo parent).
+- full-gate cap edit idiom: python replace take↔num / `> num` / `- num` in src/bin/test262.rs.
+- regexp.rs: helpers last_index/set_last_index(STRICT)/set_last_index_quiet/species_ctor/as_regexp/exec_one(cx,o,input)/build_match_array/strv(Rc<str>→JSValue)/use_string? (check)/validate_flags/internal_flag/flag accessors acc_flag_*(bytecode), acc_flags_generic(Get-chain), regexp_exec_generic(callable exec duck), get_substitution, new_regexp_string_iter(cx,matcher,Rc<str>,global,full_unicode), regexp_string_iter_next (k_re/k_str/k_st atoms), iter_result(cx,val,done). realm().iterator_proto, realm().ctors["RegExp"], realm().wks.*.
+- Context: to_string→Rc<str>, to_len (2^53-1 clamp), to_boolean(v) STATIC fn, same_value(&JSValue,&JSValue) METHOD on JSValue, construct(func,args,new_target), get(v,key), set(v,key,val,strict), get_obj(o,key), define_value(o,PropKey,JSValue,PropFlags), new_object, new_plain, new_array_of, is_callable, is_native_fn, array_len(u32), heap.get/own_prop/alloc, new_symbol, intern/intern_rc; JsStr::new(Rc<str>), JsStr::from(String/&str); JSValue::from(&str) exists; JSValue::Str(JsStr).
+- string.rs: m_match/m_match_all/m_search/m_split/m_replace delegate @@-symbols; regexp_from_string(cx,p,f) via realm RegExp ctor; match_all_regexp + string_iterator_next still used for native fast paths ($re/$str/$idx iterator).
+- eval.rs private-name infra (committed 1f88b22): priv_sym/private_lookup/add_priv, PropMap.privs hidden side-map, per-eval class_env brands.
+- Lessons from this batch (read before editing): nested `cx.get(...)` inside `cx.to_string(...)` = E0499 double borrow — split to lets; `"$flag"` in macro never interpolated (write `{}` capture or explicit fns); NEVER assume — probe ng binary first; python replace count asserts MUST match file state (rerun lenient if aborted); sweep.sh cwd must be repo parent.

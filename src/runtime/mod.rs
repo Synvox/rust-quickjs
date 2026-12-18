@@ -214,7 +214,11 @@ impl Environment {
                 }
                 return;
             }
-            if cx.has(JSValue::Object(cx.realm().global), JSValue::from(name.as_str())).unwrap_or(false) {
+            // only OWN globals count as existing bindings (spec checks
+            // GetOwnProperty on the global object): an inherited
+            // Object.prototype accessor must NOT shadow the new binding
+            let gk = crate::object::PropKey::from_atom(name.clone());
+            if cx.find_own(cx.realm().global, &gk).is_some() {
                 // existing global property: `var` keeps its value; a function
                 // declaration overwrites per the var/fn merge
                 if is_fn {

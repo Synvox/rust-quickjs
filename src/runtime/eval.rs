@@ -477,7 +477,7 @@ fn eval_for(cx: &mut Context, ec: &mut ExecCtx, f: &ForStmt) -> JsResult<JSValue
             // pattern opens iterators while binding, then OP_iterator_close
             // (behind OP_source_loc at the loop position) closes them
             let destructure = matches!(target, AssignTarget::Pattern(Pattern::Array { .. }, _));
-            run_enumeration(cx, ec, target, &f.body, Some(rec), None, f.loc, destructure)
+            run_enumeration(cx, ec, target, &f.body, Some(rec), None, f.loc, destructure, f.enum_kind)
         } else {
             let v = eval_expr(cx, ec, iter_expr)?;
             if v.is_undefined() || v.is_null() {
@@ -485,7 +485,7 @@ fn eval_for(cx: &mut Context, ec: &mut ExecCtx, f: &ForStmt) -> JsResult<JSValue
             }
             let o = cx.to_object(v)?;
             let keys = cx.for_in_keys_trap(o)?;
-            run_enumeration(cx, ec, target, &f.body, None, Some(keys), f.loc, false)
+            run_enumeration(cx, ec, target, &f.body, None, Some(keys), f.loc, false, f.enum_kind)
         };
     }
     let lexical = match &f.init {
@@ -602,9 +602,22 @@ fn carry_head(cx: &mut Context, base: &Rc<Environment>, prev: &Rc<Environment>, 
 /// Shared for-in / for-of driver. The AST carries no `VarKind` on
 /// enumeration heads, so an unbound head name is treated as a fresh `let`
 /// (per-iteration copies); otherwise the head assigns to what exists.
-fn run_enumeration(cx: &mut Context, ec: &mut ExecCtx, target: &AssignTarget, body: &Stmt, it: Option<(JSObject, JSValue)>, keys: Option<Vec<JSValue>>, loop_loc: crate::ast::Loc, destructure: bool) -> JsResult<JSValue> {
+fn run_enumeration(cx: &mut Context, ec: &mut ExecCtx, target: &AssignTarget, body: &Stmt, it: Option<(JSObject, JSValue)>, keys: Option<Vec<JSValue>>, loop_loc: crate::ast::Loc, destructure: bool, ek: Option<crate::ast::VarKind>) -> JsResult<JSValue> {
     let names = crate::runtime::bind_names(target);
-    let lexical = !matches!(target, AssignTarget::Member { .. }) && names.iter().any(|n| !ec.env.has(cx, n));
+    let lexical = match ek {
+        // an explicit head kind decides: `var` binds the var scope (must
+        // ensure the binding exists BEFORE the first assignment, else the
+        // Set walks to Object.prototype and fires a prototype accessor),
+        // `let`/`const` create per-iteration bindings even over shadows
+        Some(k) => k != crate::ast::VarKind::Var && !matches!(target, AssignTarget::Member { .. }),
+        None => !matches!(target, AssignTarget::Member { .. }) && names.iter().any(|n| !ec.env.has(cx, n)),
+    };
+    if ek == Some(crate::ast::VarKind::Var) {
+        let vscope = var_scope(&ec.env);
+        for n in &names {
+            vscope.ensure_binding(cx, n, false, JSValue::Undefined);
+        }
+    }
     // the spine installs `__proto__` enumerable on Object.prototype; the spec
     // excludes it from for-in, so drop it here.
     let keys = keys.map(|k| k.into_iter().filter(|v| !matches!(v, JSValue::Str(s) if &**s == "__proto__")).collect::<Vec<_>>());

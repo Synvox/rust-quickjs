@@ -994,8 +994,11 @@ impl<'a> Parser<'a> {
         } else if self.at_kw(Keyword::Var) || self.at_kw(Keyword::Const) || (self.at_kw(Keyword::Let) && self.let_is_decl()) {
             let kind = decl_kind(&self.cur().kind);
             self.p += 1;
-            // lexical enumerate head (`for (let x of y)`) makes a loop scope
-            enum_kind = if matches!(kind, VarKind::Var) { None } else { Some(kind) };
+            // every declaration head carries its kind: `var` needs the var
+            // binding ensured BEFORE the first per-iteration Set (else the
+            // assignment walks to Object.prototype accessors); lexical kinds
+            // get the per-iteration loop scope
+            enum_kind = Some(kind);
             let decls = self.for_declarators()?;
             let of_head = self.at_of();
             let in_head = self.at_kw(Keyword::In);

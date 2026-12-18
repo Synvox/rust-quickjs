@@ -469,7 +469,7 @@ fn exec_one(cx: &mut Context, o: JSObject, input: &str) -> JsResult<JSValue> {
                 // advances in the match loop
                 set_last_index(cx, o, end)?;
             }
-            Ok(build_match_array(cx, &mi, &re, &utf, input))
+            Ok(build_match_array(cx, &mi, &re, &utf, input, flags.has_indices))
         }
         None => {
             if flags.global || flags.sticky {
@@ -480,7 +480,7 @@ fn exec_one(cx: &mut Context, o: JSObject, input: &str) -> JsResult<JSValue> {
     }
 }
 
-fn build_match_array(cx: &mut Context, mi: &MatchInfo, re: &Rc<RegExpData>, utf: &[u16], input: &str) -> JSValue {
+fn build_match_array(cx: &mut Context, mi: &MatchInfo, re: &Rc<RegExpData>, utf: &[u16], input: &str, has_indices: bool) -> JSValue {
     let elems: Vec<JSValue> = mi
         .caps
         .iter()
@@ -494,11 +494,13 @@ fn build_match_array(cx: &mut Context, mi: &MatchInfo, re: &Rc<RegExpData>, utf:
         .collect();
     let arr = cx.new_array_of(elems);
     if let Some(ao) = arr.as_object() {
+        // ng/js_regexp_builtin_exec property layout (all CreateDataProperty,
+        // enumerable): numeric captures, then index, input, groups, indices
         let start = mi.caps.first().and_then(|c| *c).map(|c| c.start).unwrap_or(0);
         let ik = cx.intern("index");
-        cx.define_value(ao, PropKey::Atom(ik), JSValue::number(start as f64), PropFlags::HIDDEN);
+        cx.define_value(ao, PropKey::Atom(ik), JSValue::number(start as f64), PropFlags::DEFAULT);
         let inpk = cx.intern("input");
-        cx.define_value(ao, PropKey::Atom(inpk), JSValue::from(Rc::<str>::from(input)), PropFlags::HIDDEN);
+        cx.define_value(ao, PropKey::Atom(inpk), JSValue::from(Rc::<str>::from(input)), PropFlags::DEFAULT);
         // named groups sub-object when any group is named
         let mut named: Vec<(usize, String)> = Vec::new();
         for gi in 1..mi.caps.len() {
@@ -506,10 +508,13 @@ fn build_match_array(cx: &mut Context, mi: &MatchInfo, re: &Rc<RegExpData>, utf:
                 named.push((gi, name.to_string()));
             }
         }
+        // `groups`: ALWAYS own (undefined when unnamed; a null-prototype
+        // object when named — ng NewObjectProto(JS_NULL))
+        let mut go = JSValue::Undefined;
         if !named.is_empty() {
-            let go = cx.new_plain();
-            if let Some(g) = go.as_object() {
-                for (gi, name) in named {
+            let gv = cx.new_object(None);
+            if let Some(g) = gv.as_object() {
+                for &(gi, ref name) in named.iter() {
                     let val = match mi.caps.get(gi) {
                         Some(Some(cap)) => {
                             let s = String::from_utf16_lossy(&utf[cap.start.min(utf.len())..cap.end.min(utf.len())]);
@@ -517,12 +522,52 @@ fn build_match_array(cx: &mut Context, mi: &MatchInfo, re: &Rc<RegExpData>, utf:
                         }
                         _ => JSValue::Undefined,
                     };
-                    let nk = cx.intern(&name);
+                    let nk = cx.intern(name);
                     cx.define_value(g, PropKey::Atom(nk), val, PropFlags::DEFAULT);
                 }
             }
-            let gk = cx.intern("groups");
-            cx.define_value(ao, PropKey::Atom(gk), go, PropFlags::HIDDEN);
+            go = gv;
+        }
+        let gk = cx.intern("groups");
+        cx.define_value(ao, PropKey::Atom(gk), go, PropFlags::DEFAULT);
+        // `d` flag: ng emits `indices` — [start,end] array per capture,
+        // `undefined` for unmatched groups; `indices.groups` (proto-null)
+        // mirrors the named captures where the matched alternative WINS
+        // (a later undefined never clobbers)
+        if has_indices {
+            fn span_of(cx: &mut Context, mi: &MatchInfo, gi: usize) -> JSValue {
+                match mi.caps.get(gi).copied().flatten() {
+                    Some(cap) => cx.new_array_of(vec![JSValue::number(cap.start as f64), JSValue::number(cap.end as f64)]),
+                    None => JSValue::Undefined,
+                }
+            }
+            let idx_elems: Vec<JSValue> = (0..mi.caps.len()).map(|gi| span_of(cx, mi, gi)).collect();
+            let idxarr = cx.new_array_of(idx_elems);
+            let io = idxarr.as_object().unwrap();
+            let ik = cx.intern("indices");
+            cx.define_value(ao, PropKey::Atom(ik), idxarr, PropFlags::DEFAULT);
+            if !named.is_empty() {
+                // null prototype like ng (JS_NewObjectProto, JS_NULL)
+                let ig = cx.new_object(None);
+                let igo = ig.as_object().unwrap();
+                for &(gi, ref name) in named.iter() {
+                    let nk = cx.intern(name);
+                    let v = span_of(cx, mi, gi);
+                    // matched-wins: never overwrite an existing entry with
+                    // undefined via redefinition (ng checks HasProperty)
+                    if v.is_undefined() && cx.heap.own_prop(igo, &PropKey::Atom(nk.clone())).is_some() {
+                        continue;
+                    }
+                    cx.define_value(igo, PropKey::Atom(nk), v, PropFlags::DEFAULT);
+                }
+                let igk = cx.intern("groups");
+                cx.define_value(io, PropKey::Atom(igk), ig, PropFlags::DEFAULT);
+            } else {
+                // ng ALWAYS defines `indices.groups` (undefined when the
+                // regexp has no names) — own property, enumerable
+                let igk = cx.intern("groups");
+                cx.define_value(io, PropKey::Atom(igk), JSValue::Undefined, PropFlags::DEFAULT);
+            }
         }
     }
     arr
