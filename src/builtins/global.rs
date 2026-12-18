@@ -354,8 +354,9 @@ fn seq_len(lead: u8) -> usize {
     }
 }
 
-/// `decodeURI` / `decodeURIComponent`. With `keep_reserved`, escapes decoding to
-/// reserved characters stay escaped (hex normalised to uppercase).
+/// `decodeURI` / `decodeURIComponent`. With `keep_reserved`, escapes that
+/// decode to reserved characters stay escaped: the spec Decode step appends
+/// the ORIGINAL escape text (`%2f` stays `%2f`, not `%2F` — ng-pinned).
 fn decode(s: &str, keep_reserved: bool) -> Result<String, ()> {
     let b = s.as_bytes();
     let mut out = String::with_capacity(s.len());
@@ -372,6 +373,7 @@ fn decode(s: &str, keep_reserved: bool) -> Result<String, ()> {
             }
         }
         let mut group: Vec<u8> = Vec::with_capacity(4);
+        let esc_start = i;
         // read the lead escape, then consume exactly as many continuation
         // escapes as the UTF-8 sequence needs (so "%41%42" decodes to "AB")
         while i + 2 < b.len() || group.is_empty() {
@@ -396,9 +398,8 @@ fn decode(s: &str, keep_reserved: bool) -> Result<String, ()> {
         }
         let c = decode_seq(&group)?;
         if keep_reserved && is_uri_reserved(c) {
-            for byte in &group {
-                out.push_str(&format!("%{byte:02X}"));
-            }
+            // reserved: re-emit the source escape text verbatim (case kept)
+            out.push_str(&s[esc_start..i]);
         } else {
             out.push(c);
         }
@@ -925,7 +926,7 @@ mod tests {
         assert_eq!(decode("%E2%82%AC", true).unwrap(), "€");
         assert_eq!(decode("%F0%9F%98%80", false).unwrap(), "😀");
         assert_eq!(decode("%2F", true).unwrap(), "%2F", "reserved stays escaped in decodeURI");
-        assert_eq!(decode("%2f", true).unwrap(), "%2F", "hex normalised to uppercase");
+        assert_eq!(decode("%2f", true).unwrap(), "%2f", "reserved escape keeps its original case (spec Decode appends the source escape text)");
         assert_eq!(decode("%2F", false).unwrap(), "/", "decodeURIComponent unescapes reserved");
         assert_eq!(decode("%25", false).unwrap(), "%");
         assert_eq!(decode("plain", true).unwrap(), "plain");

@@ -29,6 +29,10 @@ pub fn install(cx: &mut Context, realm: &mut Realm) {
     // spec 20.2.3.1: `%Function.prototype%.name` is the empty string
     // (real functions carry their own `name`, so this is the fallback)
     cx.define_value(proto, pk("name"), JSValue::from(""), PropFlags { writable: false, enumerable: false, configurable: true });
+    // spec 20.2.3.5.1: `%Function.prototype%.length` is the data property 0
+    // (configurable) — the fallback after a function's own `length` is
+    // deleted (`delete decodeURI.length; decodeURI.length === 0`)
+    cx.define_value(proto, pk("length"), JSValue::int(0), PropFlags { writable: false, enumerable: false, configurable: true });
     def_method(cx, proto, "toString", 0, to_string);
     def_method(cx, proto, "call", 1, call);
     def_method(cx, proto, "apply", 2, apply);
