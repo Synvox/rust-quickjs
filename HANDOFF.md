@@ -1,44 +1,77 @@
 # HANDOFF — quickjs-rust-port parity drive
 
 ## Goal
-Drive the pure-Rust QuickJS port (`/Users/ryanallred/Projects/quickjs-rust-port/rust-quickjs`) to test262 parity-or-better vs quickjs-ng (`/Users/ryanallred/Projects/quickjs-rust-port/quickjs/build-ng/qjs`). Each batch: pick remaining fail cluster, ng-arbitrate semantics, fix root cause, gate (dir → units → corpus → full), commit via eval `commit`, push.
+Drive the pure-Rust QuickJS port (`/Users/ryanallred/Projects/quickjs-rust-port/rust-quickjs`) to test262 parity-or-better vs quickjs-ng (`quickjs/build-ng/qjs`). Batches: pick fail cluster → ng-arbitrate semantics → fix root cause → gate (dir → units 539 → corpus → full workers=4) → eval-commit → push.
 
-## State RIGHT NOW
-- **HEAD `8669197` pushed, tree CLEAN**: "spec-shaped RegExp @@-methods + ng-order exec" — the big RegExp rewrite is DONE and committed (files: src/builtins/regexp.rs, src/builtins/string.rs, src/context.rs, src/regexp/mod.rs).
-- **Full gate v46 RUNNING** in background (proc `grep-test262-5`): `./target/release/test262 --workers 4 language built-ins > /tmp/full_v46.log`. Cap currently bumped to 9000 in `src/bin/test262.rs` (take(9000)/> 9000/- 9000) — MUST REVERT (9000→2000 same three idioms) + rebuild once the gate result lands.
-- When v46 done: names via `grep -a "^FAIL" /tmp/full_v46.log | sed 's/^FAIL //;s/ ::.*//' | sort -u > /tmp/fv46.txt`; `comm -13 /tmp/fvBASE.txt /tmp/fv46.txt` MUST be empty modulo property-escapes/generated flakes + occasional replaceAll TIMEOUT flakes at workers=4 (contention; serial arbiter all-pass — do NOT bump timeouts). NOTE: /tmp/fvBASE.txt = fv45 (pass=25509, fail≈3830). Then (only if clean) eval-commit the cap REVERT? No — cap revert is an uncommitted churn; the gate changes test262.rs; REVERT IT and verify `git status --short` CLEAN after revert+rebuild (no commit needed for the revert since committed state is cap=2000). Then `cp /tmp/fv46.txt /tmp/fvBASE.txt`.
-- Verified gates for the rewrite: ng-target sweep 157/164 (`bash /tmp/sweep.sh ./rust-quickjs/target/release/qjs`; the 7 residual = engine-feature backlog: v-flag `\q{}` sets, duplicate named groups exec, u-flag `\p` v-compat exec, lone-surrogate `[0]` indexing, BigInt); scoped dir gate (`test262 --workers 4 built-ins/RegExp built-ins/String/prototype/{split,replace,replaceAll,match,matchAll,search}`): 223 fixed vs /tmp/re_base.txt, zero real regressions (3 search "new" pre-exist in fvBASE: cstm-search-on-bigint-primitive, regexp-prototype-search-v-flag, v-u-flag); units 539 ok; corpus fail=0 (incl. regexp-delete-lastindex-recompile.js fixed via post-coercion program fetch).
+## State NOW (verified)
+- HEAD `a6942ae` "d-flag indices + for-in var-head binding" PUSHED, tree CLEAN, compiles, cap=2000 in committed state.
+- HEAD `8669197` "spec-shaped RegExp @@-methods + ng-order exec" — the big regexp rewrite (prior session, all pushed).
+- **FULL GATE v47 CLEAN**: pass=25786 fail=3557 (+103 pass, ZERO new fails vs prior baseline; `/tmp/full_v47.log`; names `/tmp/fv47.txt` = **/tmp/fvBASE.txt now, 3595 lines**). All gates green at HEAD: units 539, corpus fail=0, ng-sweep 157/164 (residual 7 = engine-feature backlog: v-flag `\q{}` multi-char + nested sets, u-flag `\p` v-compat exec, duplicate named groups, lone-surrogate `[0]`, BigInt).
+- Working tree state: NOTHING uncommitted. All session work is pushed.
 
-## Constraints & Preferences
-- Pure Rust std; zero `unsafe`/`extern` in `src/`. JSValue 24 bytes NOT Clone. JSObject={idx,gen} arena handles. `Rc<Environment>`.
-- **Machine safety (NEVER violate)**: heavy jobs STRICTLY SERIAL — cargo build/test, run_corpus.sh, full gates, same-engine qjs probes NEVER overlap. Full gates `--workers 4` MAX. ng-vs-ours concurrent qjs probes fine (different binaries).
-- Commits ONLY via eval `commit` namespace (`language:'py'`): `d=await commit.draft(repo=R)`; `await d.take(path)` per path; `await d.commit(subject,[bullets])`; then `subprocess.run(['git','-C',R,'push','-q','origin','main'],check=True)`; verify `git log --oneline origin/main -1` + `git status --short` empty. NOTE: `d.status()` does NOT exist; the draft auto-prints. Parser path is `src/parser.rs` (not runtime/parser.rs).
-- bash `cd` does NOT persist across tool calls — every command starts at `/Users/ryanallred/Projects/quickjs-rust-port`; use `cd X && ...` in one call. `/tmp` files persist.
-- ng source `quickjs/quickjs.c` = algorithm reference; ng BINARY = arbiter for observable read-order. For test262 sweeps the ng verdict = pass unless harness missing (ng is silent on assert failure? NO — assert.js throws → nonzero exit; silent+exit0 = pass). `./quickjs/build-ng/qjs file.js` exit code decides.
-- NEVER write another handoff unless user asks.
+## Committed this session (all pushed to origin/main)
+- `8669197` spec-shaped RegExp rewrite (see prior HANDOFF notes in git log; summary in commit msg).
+- `a6942ae` d-flag indices + for-in var-head binding:
+  - exec result under `d`: `indices` [[s,e]] per capture (`undefined` unmatched), `indices.groups` null-proto named spans matched-wins; result props **enumerable** (PropFlags::DEFAULT not HIDDEN); `groups` ALWAYS own (undefined unnamed / null-proto object named); `indices.groups` always own too (ng quickjs.c ~50313-50420).
+  - **for-in/of var-head bug**: `for (var x in o)` never created the var binding — first assignment walked to Object.prototype and fired inherited accessors (broke harness `isEnumerable`/propertyHelper globally). Fix: parser `enum_kind = Some(kind)` incl. Var (was None); `run_enumeration` takes `ek: Option<VarKind>`, ensures var binding in var_scope before first bind; global `ensure_binding` existence check now `find_own` only (inherited accessors must not shadow).
+  - ng-target sweep re-verified 157/164 post-change; d-indices+flags dir 30/30.
 
-## Key semantics now implemented (don't regress these)
-- exec_one(cx,o,input): ToString by caller → Get(lastIndex)+ToLength → THEN clone (re,flags) from heap (valueOf may compile() in place; ng in-place bytecode) → execute → lastIndex end/0.
-- get flags: generic Get chain dgimsuvy (internal flag getters read bytecode bits; non-regexp → TypeError; bare RegExp.prototype → undefined). acc_source: proto→"(?:)" checked BEFORE slot; native verbatim w/ ng slash/newline escaping (outside classes); non-regexp → TypeError.
-- species_ctor spec-exact: undefined ctor→%RegExp%; non-object ctor→TypeError; nullish species→%RegExp%; non-ctor species→TypeError. Realm default: `cx.realm().ctors.get("RegExp")`.
-- @@split forces `y` on species clone (flags+'y'); @@matchAll: species matcher, lastIndex copied, live iterator ($rsi bit0=global bit1=unicode bit2=done; ng never resets lastIndex in next; done sticky).
-- ng GetSubstitution: `$n` bounds `k<=nCaptures` (nCaptures=length); two-digit first, `k1<len`?? — pinned by subst-capture-idx-2 (uses length 4 vs ng: k<=len). namedCaptures ToObject up front (null→TypeError even w/o `$<`).
-- ctor: IsRegExp via Get @@match (ng js_is_regexp); pattern regexp: source verbatim/copy props; flags validated `validate_flags` (dgimsuvy, dup→SyntaxError, u+v→SyntaxError; parser.rs also validates literals via regexp_flags_ok — has_indices added to LreFlags (has_indices bit)).
-- ToLength clamp FIXED to 2^53-1 (context.rs ~1935; regexp.rs last_index clamp likewise). last_index: NaN/<=0→0, >=2^53-1→2^53-1.
-- string.rs: string needles → RegExpCreate → Get(@@method) → call (observable via RegExp.prototype patches: invoke-builtin-search etc.); ABSENT needle = /(?:)/ not /undefined/ (search/match/matchAll); m_match_all delegates @@matchAll (no early global-throw here — throw lives in... actually global-throw still in m_match_all for native regexp without @@matchAll? Current code: native regexp w/o global → TypeError thrown BEFORE @@matchAll get? NO: current m_match_all checks flags !global → throw, then @@matchAll call. ng order: entry throw in string.rs IS correct per ng (isregexp entry). Leave as-is.)
-- wk method names/lengths: [Symbol.match]/[Symbol.matchAll]/[Symbol.search]=1, [Symbol.replace]/[Symbol.split]=2; flag getters named "get X"; def_acc now names getters `get {name}`.
+## Constraints (NEVER violate)
+- Pure Rust std, zero unsafe/extern in src/. JSValue NOT Clone (24B). Rc<Environment>.
+- **Heavy jobs STRICTLY SERIAL**: cargo build/test/corpus/full-gate/ours-qjs probes never overlap. Full gate workers=4 max. ng-vs-ours concurrent probes OK (different binaries).
+- bash cwd resets to repo parent every call; use `cd X && …`. /tmp persists.
+- Commits ONLY via eval `commit` ns (language:'py'): draft → take(path) → commit(subject,[bullets]) → subprocess git push -q origin main → verify log+status. `d.status()` doesn't exist (draft prints itself).
+- ng BINARY = observable-arbiter; ng SOURCE quickjs/quickjs.c = algorithm ref. ng silent exit-0 = pass.
+- test262 runner: `./target/release/test262 --workers 4 <dirs>`; parse output `^FAIL path :: msg`/`^PASS`; `^==` summary line ONLY at end of log — never declare a gate complete from a 0-byte log (this bit me: log buffered until process exit).
+- property-escapes/generated flakes + replaceAll TIMEOUT at workers=4 = contention; arbiter serially, don't bump timeouts.
+- Full-gate cap bump idiom in src/bin/test262.rs: take(2000)/> 2000/- 2000 ↔ 9000; revert+rebuild+verify CLEAN after gates (committed state=2000).
 
-## Next Steps (in order)
-1. Check gate: read `proc://grep-test262-5` status/output (or /tmp/full_v46.log when finished). Compute fv46 names, `comm -13 /tmp/fvBASE.txt /tmp/fv46.txt`; expected: zero NEW modulo property-escapes flakes. If clean: revert cap (python replace take(9000)→take(2000)/> 9000→> 2000/- 9000→- 2000 in src/bin/test262.rs), rebuild, `git status --short` should be empty after revert (committed state = cap 2000), then `cp /tmp/fv46.txt /tmp/fvBASE.txt`. If NEW non-flake names: fix before closing.
-2. **d-flag `indices` batch** (in-flight, small): ng exec result `d` → `indices` array [[start,end],[...] per capture (unmatched → [undefined,undefined])]; `indices.groups` object {name:[s,e]} only when regexp has named groups; absent `indices` (undefined) without `d`. Implement in build_match_array (regexp.rs ~483; build_match_array(cx,&mi,&re,&utf,input) — flags param NOT currently passed; has_indices is in LreFlags — add flags param or pass has_indices bool). ng source lines ~50313-50360 is the algorithm. Gate: `test262 built-ins/RegExp/match-indices` (14 in re_base) + flags dir.
-3. Then next clusters (pick by size): v-flag engine gaps (engine.rs v-mode ~933-1131: `\q{}` sets, nested classes, class set ops `[a--b]`, unescaped '[' handling, double punctuators), duplicate named groups exec + groups object (engine + exec), lone-surrogate string layer (String indexing normalizes lone surrogates to U+FFFD — big), generators MVP (~219, eval.rs ~2502 throws eval_function on body.is_generator), BigInt-blocked resizable-buffer cluster (~105). Class-dir residue ~314 (generators vs parser early errors; ng-probe each). Perf backlog: regex class-loop ~10× ng, string_slice ~32×. README totals refresh when easy.
-4. Keep strict serial; update todos at every boundary; never run checks between edits.
+## Cover-init ledger (UNCOMMITTED, working tree; v48 gate RUNNING)
+- Impl: `covers: Vec<(Atom,Loc)>` ledger — shorthand `=` records + parses;
+  consumption: paren primary truncates-to-mark if `)` followed by `=`/`=>`;
+  assign() LHS truncates at lhs_mark; call_args/member-brackets/for-head
+  spans check leftover → SyntaxError at cover `=`; parse_statement wrapper
+  `covers_done(0)` per statement. for-in/of head consumes head covers.
+- Matrix vs ng: 23/23 parse verdicts match incl `(({k=1})={})` reject,
+  `f({m=1})` reject, `for({h=1} of [{}])` accept-bind, wrapped binds.
+- dir gate for-of/assignment/object/for: pass=1769 fail=161 = +35 fixed,
+  0 new vs fvBASE. units 539 ok, corpus fail=0.
+- NOT done (next): ng's per-iteration lexical head promotion:
+  `for ([a] of [[7]]) print(a)` → ng ReferenceError (ForBinding LET), but
+  MIXED heads `for ([a, o.p] of …)` ng = member writes work AND bare id
+  `a` inside head evaluates… ng ERRs `a is not defined` AT the pattern
+  position: ng's SET-semantics rejects the pattern re-analysis? ng model:
+  LET promotion + member PutValue + identifier-ref-evaluation happens
+  BEFORE binding creation?? — ng ERRS reading `print(a)` line2 = `a` leaks
+  not; member writes DID happen (o.p set, proven). Simple LET promotion
+  broke member writes (28 regressed) — pattern bind pass must distinguish
+  ident-bind (lexical slot) from member-write (PutValue) — find where the
+  pattern-bind writes idents when enum_kind=Let for the enumerate run path.
+  28 regressions were: prop-ref put + obj-id-simple(-no-strict) + put-const
+  (assignment-target writes must survive LET promotion). Re-approach: Let
+  promotion ONLY for binding-identifier leaves; Member leaves always
+  PutValue; const-head writes TypeError at run.
 
-## Key Context / files
-- Repo root rust-quickjs; HEAD `8669197` pushed. /tmp/fvBASE.txt=fv45. /tmp/re_base.txt regexp baseline (487); /tmp/re_now.txt latest scoped fails (267→lower after fixes). /tmp/ng_target.txt 164 ng-pass targets. /tmp/sweep.sh = verdict sweep (takes qjs path; MUST run from /Users/ryanallred/Projects/quickjs-rust-port; harness = assert propertyHelper sta compareArray compareIterator regExpUtils; writes /tmp/sweep_fails.txt). /tmp/ngprobe.sh ngprobe2.sh ngcmp.sh (from repo parent).
-- full-gate cap edit idiom: python replace take↔num / `> num` / `- num` in src/bin/test262.rs.
-- regexp.rs: helpers last_index/set_last_index(STRICT)/set_last_index_quiet/species_ctor/as_regexp/exec_one(cx,o,input)/build_match_array/strv(Rc<str>→JSValue)/use_string? (check)/validate_flags/internal_flag/flag accessors acc_flag_*(bytecode), acc_flags_generic(Get-chain), regexp_exec_generic(callable exec duck), get_substitution, new_regexp_string_iter(cx,matcher,Rc<str>,global,full_unicode), regexp_string_iter_next (k_re/k_str/k_st atoms), iter_result(cx,val,done). realm().iterator_proto, realm().ctors["RegExp"], realm().wks.*.
-- Context: to_string→Rc<str>, to_len (2^53-1 clamp), to_boolean(v) STATIC fn, same_value(&JSValue,&JSValue) METHOD on JSValue, construct(func,args,new_target), get(v,key), set(v,key,val,strict), get_obj(o,key), define_value(o,PropKey,JSValue,PropFlags), new_object, new_plain, new_array_of, is_callable, is_native_fn, array_len(u32), heap.get/own_prop/alloc, new_symbol, intern/intern_rc; JsStr::new(Rc<str>), JsStr::from(String/&str); JSValue::from(&str) exists; JSValue::Str(JsStr).
-- string.rs: m_match/m_match_all/m_search/m_split/m_replace delegate @@-symbols; regexp_from_string(cx,p,f) via realm RegExp ctor; match_all_regexp + string_iterator_next still used for native fast paths ($re/$str/$idx iterator).
-- eval.rs private-name infra (committed 1f88b22): priv_sym/private_lookup/add_priv, PropMap.privs hidden side-map, per-eval class_env brands.
-- Lessons from this batch (read before editing): nested `cx.get(...)` inside `cx.to_string(...)` = E0499 double borrow — split to lets; `"$flag"` in macro never interpolated (write `{}` capture or explicit fns); NEVER assume — probe ng binary first; python replace count asserts MUST match file state (rerun lenient if aborted); sweep.sh cwd must be repo parent.
+## Next clusters (ranked; fvBASE=/tmp/fvBASE.txt 3595 names)
+1. **CoverInitializedName `{a=init}` (for-of dstr cluster, ~40-80 yield)** — ng-VALIDATED ACCEPTANCE MATRIX (this session's probes; /tmp/p.js single-line loop pattern):
+   - ng ACCEPTS (rc=0): `for({a=1} of [])`, `for({a=1} in {})`, `for(var {a=1} of [{}])`, `var {a=1}={}`, `let {a=1}={}`, `function f({a=1}){}`, `try{}catch({a=1}){}`, `({a=1})=>0` (arrow params!), `for({a:{b=1}} of [{}])` (runtime TypeError — parses), `for([a=1] of [[7]])print(a)`? NO — rc=1 run err… actually ng rc=1 there too but *ReferenceError at run* on `[{a=1}]` in for-of ([[[]] iterated]; treat as parse-accepted, run-dependent), `var a; ({a=1} = {}); print(a)` → **prints 1** (wrapped destructure-assignment LEGAL incl. cover init!), `({a: {b=1}}={})` rc=1 runtime (parses).
+   - ng REJECTS parse ("Unexpected token '='" at the cover `=` col): `({a=1})` standalone, `var x=({a=1})`, `x=({a=1})`, `[({a=1})]`, `f({a=1})`, `print.bind(null,{a=1})`, `x={a=1}`, `[{a=1}]` statement?, `(({a=1})={})`, `({a=1}={})` … CAREFUL: `({a=1}={})` ng = rc=1 `ReferenceError a is not defined` at :1:1 = PARSED (runtime err, `a` leaks then print fails) — ng binds a=1 then errors on later stmt? verify: run `var o={};({a=1}=o);print(a)` — ng printed 1 earlier. So wrapped assignment target: cover CONSUMED → binds. Standalone: parse error at col of `=`.
+   - RULE: shorthand-with-`= = CoverInitializedName parses ANYWHERE syntactically but the whole program must re-analyze: paren group immediately followed by `=` → destructuring (consume covers); `(...)=>` → params; for-head before in/of; DECL/param/catch positions parse as patterns directly. Standalone leftover cover → SyntaxError at the FIRST cover `=`. Our parser has NO backtracking/re-analysis → implement via token-window: object_literal records covers in a ledger ONLY when a `cover_ok` window is armed (for-in/of head lhs, expression `({...})=` where scan finds `=<non-=>` right after matching RParen — scan paren depth BEFORE parsing, arm window; arrow via existing try_arrow scan arms windows too), ledger flushed empty at expr-statement end else error at recorded Loc. **`for(({a=1}) of [])` ng REJECTS (col of cover `=` inside double-paren) — nested parens do NOT count as target.** `[{a=1}]` for-of head ng run-executes it as ARRAY pattern → array-pattern cover: `[a=1]` inside `[...]` is valid nested pattern in for-of head (binds) — head patterns parse via bind_target path natively, no cover needed.
+   - This session's earlier attempt: reverted (`git checkout parser.rs`) — tree at a6942ae does NOT parse `({a=1}={})` NOR `for({a=1} of…)` NOR `({a=1});`. The 406-test sweep `ng-pass∩ours-pass=406 ours-fail=109` snapshot is from the PARTIAL attempt (shorthand consumed `=` unconditionally): obj-id-init-in/order PASS with it but `cover-initialized-name.js` negative failed (standalone must reject). Approach: ledger + window arming per above; then gate `language/statements/for-of language/expressions/assignment/destructuring language/expressions/object` + negative dir, check comm vs fvBASE.
+   - Harness sweep script pattern: `cat harness/assert.js propertyHelper.js compareArray.js sta.js $f > /tmp/x.js; ng-rc decides target set` (from repo root).
+2. **v-mode class-sets** (engine.rs ~880-1030): multi-char `\q{}` strings (needs alternation in engine — ng supports), nested classes `[[a]b]`, ops `[a&&b] [a--b]`, per ng binary probe set (this session: ng OK `[\q{abc}] [[a]b] [a--b] [\cA] [\-a] [\q{}]`; ERR `[^&&]` `[a-\-]` `[--\-]`). unescaped `[` in v = nested class opener (NOT an error). ~42+21+21 fails in dir.
+3. **resizable ArrayBuffer** (~150-200: `RangeError: Invalid ArrayBuffer length` = ctor/`{maxByteLength}` + views + detach semantics; TypedArray 343-dir + DataView 105 + for-of 94 overlap heavily).
+4. **generators MVP** (219 "generators/async unsupported" eval.rs ~2502 + 136 Iterator + cascade) — needs resumable eval; threads impossible (Rc). Consider re-execution-resumption ("DOPPELGANGER") ONLY if a clean skip-mechanism survives; likely multi-session.
+5. lone-surrogate string layer; class-dir residue 314 (ng-probe each); BigInt-blocked ~105; perf backlog (regex class-loop ~10×, string_slice ~32×); README refresh.
+
+## Key APIs (verified present)
+- regexp.rs: exec_one(cx,o,input) fetches program AFTER lastIndex Get; build_match_array(cx,&mi,&re,&utf,input,has_indices); last_index/set_last_index(STRICT)/quiet; species_ctor; internal_flag; acc_flags_generic Get-chain; strv; validate_flags; new_regexp_string_iter/regexp_string_iter_next ($re/$str/$rsi); regexp_ctor (IsRegExp via @@match).
+- Context: to_string→Rc<str>, to_len→2^53-1 clamp, to_boolean static fn, jsvalue same_value, construct, get/set/get_obj/define_value(PropKey), new_plain/new_object(Option<JSObject>) (None=null-proto ✓), new_array_of, is_native_fn, array_len, heap.get/find_own/own_prop/alloc, new_symbol, intern/intern_rc; realm().ctors/iterator_proto/regexp_proto/wks.
+- PropFlags (src/object.rs): DEFAULT=C_W_E, HIDDEN=non-enum configurable writable.
+- Env (src/runtime/mod.rs): ensure_binding(cx,&Atom,is_fn,v) global branch = find_own only now; set walks chain→global; set_existing (no-strict walk; fires proto setters — DO NOT use for var-head binding).
+- eval.rs run_enumeration(cx,ec,target,body,it,keys,loop_loc,destructure,ek:Option<VarKind>) — ek=Some(Var) ensures var bindings; Some(Let)→per-iter scope.
+- Parser: struct fields incl. no_in, enum_kind Some(all kinds incl Var); object_literal shorthand currently plain (no cover); try_arrow scans by token loop; paren primary `((`/`([` guard rejects wrapped-pattern-as-LHS at assign() line ~1501 (KEEP for non-cover cases; ng's `({a}=o)` works via… CHECK: `({a}=o)` parses today w1 ours printed 1 — so wrapped simple destructure ALREADY works; the assign() guard must be distinguishing something else — read it before touching!).
+
+## Verification ledger
+- ng probes this session all recorded above (matrix) — re-run before implementing, ng binary is authoritative.
+- Don't trust rc alone for "reject" — read the message (SyntaxError vs ReferenceError = parse-OK-runtime-fail).

@@ -282,6 +282,15 @@ struct Parser<'a> {
     depth: Rc<std::cell::Cell<u32>>,
     /// `in` is not a relational operator inside a for-head initializer
     no_in: bool,
+    /// Cover grammar ledger (spec 13.2.5 CoverParenthesizedExpression…):
+    /// shorthand-with-initializer (`{ a = init }`) parses ANYWHERE but is
+    /// legal ONLY when the object is immediately consumed as a destructuring
+    /// target — for-in/of head, assignment LHS, params (which bind through
+    /// `bind_target`/`to_assign_target` and flush this ledger). A cover
+    /// still recorded when its statement ends is the spec's re-analysis
+    /// SyntaxError, reported at the `=` (ng-pinned: `({a=1})`, `f({a=1})`,
+    /// `var x={a=1}` reject; `({a=1}=o)` binds).
+    covers: Vec<(Atom, Loc)>,
     has_with: bool,
     /// Private-name lexical chain (spec 15.7.1 PrivateEnvironment): one frame
     /// per enclosing class. `bounds` are the class's PrivateBoundIdentifiers
@@ -364,7 +373,7 @@ impl<'a> Parser<'a> {
         if t.is_empty() {
             t.push(Token { kind: TokenKind::EOF, loc: Loc::UNKNOWN, lf: false, escaped: false, octal: false, str_strict_bad: false, start: 0, end: 0 });
         }
-        Parser { cx, t, p: 0, strict: false, depth: Rc::new(std::cell::Cell::new(0)), no_in: false, has_with: false, priv_scopes: Vec::new(), home: Vec::new(), ctor: Vec::new(), cur_derived: false, in_gen: false, is_module: false, in_fnc: false, mod_item: false, nt_ok: false, jctx: Vec::new(), pending_label: None, no_return: true, st_ret: false, field_track: false }
+        Parser { cx, t, p: 0, strict: false, depth: Rc::new(std::cell::Cell::new(0)), no_in: false, covers: Vec::new(), has_with: false, priv_scopes: Vec::new(), home: Vec::new(), ctor: Vec::new(), cur_derived: false, in_gen: false, is_module: false, in_fnc: false, mod_item: false, nt_ok: false, jctx: Vec::new(), pending_label: None, no_return: true, st_ret: false, field_track: false }
     }
 
     // ——— token primitives ———
@@ -504,6 +513,18 @@ impl<'a> Parser<'a> {
     fn syn(&self, m: &str) -> JsError {
         JsError::syntax(m, self.loc())
     }
+    /// Cover re-analysis checkpoint: every CoverInitializedName recorded
+    /// after `mark` must have been consumed by a destructuring target
+    /// (which truncates the ledger); leftovers are SyntaxErrors at the
+    /// first one's `=`.
+    fn covers_done(&mut self, mark: usize) -> JsResult<()> {
+        if self.covers.len() > mark {
+            let (_, l) = self.covers[mark];
+            self.covers.truncate(mark);
+            return Err(self.syn_at("invalid destructuring assignment target", l));
+        }
+        Ok(())
+    }
     fn syn_at(&self, m: &str, loc: Loc) -> JsError {
         JsError::syntax(m, loc)
     }
@@ -586,6 +607,17 @@ impl<'a> Parser<'a> {
     // ————————————————————— statements —————————————————————
 
     fn parse_statement(&mut self) -> JsResult<Stmt> {
+        // statement-level cover checkpoint FIRST (leftovers from a previous
+        // statement in the same parser would be stale by now)
+        let st = self.parse_statement_inner()?;
+        // spec re-analysis: a CoverInitializedName recorded by this
+        // statement that no destructuring target consumed is a SyntaxError
+        // at its `=` (ng-pinned; covers consumed by patterns truncate)
+        self.covers_done(0)?;
+        Ok(st)
+    }
+
+    fn parse_statement_inner(&mut self) -> JsResult<Stmt> {
         let _d = self.enter()?;
         let tk = self.cur().clone();
         let loc = tk.loc;
@@ -737,6 +769,10 @@ impl<'a> Parser<'a> {
         let loc = self.loc();
         let e = self.expression()?;
         self.semi()?;
+        // spec re-analysis: CoverParenthesized… must have dissolved into a
+        // destructuring target; a leftover CoverInitializedName is a
+        // SyntaxError at its `=` (ng-pinned col via the ledger loc)
+        self.covers_done(0)?;
         Ok(Stmt::Expr { expr: e, loc })
     }
 
@@ -1060,6 +1096,7 @@ impl<'a> Parser<'a> {
             // the head is `async` followed by `of` directly
             let head_of = matches!(self.ahead(1).kind, TokenKind::Keyword(Keyword::Of));
             let head_async = matches!(self.cur(), Token { kind: TokenKind::Keyword(Keyword::Async), escaped: false, .. }) && head_of;
+            let head_mark = self.covers.len();
             let e = self.assign()?;
             if self.at(TokenKind::Comma) {
                 // spec 14.6.5.2: the expression init is a full Expression —
@@ -1069,6 +1106,7 @@ impl<'a> Parser<'a> {
                 while self.eat(TokenKind::Comma) {
                     parts.push(self.assign()?);
                 }
+                self.covers_done(head_mark)?;
                 init = Some(ForInit::Expr(Expr::Seq(parts, loc)));
             } else if self.at_kw(Keyword::In) || self.at_of() {
                 // for-in/of loop targets are binding patterns: strict rejects
@@ -1089,9 +1127,15 @@ impl<'a> Parser<'a> {
                 // Expression (commas legal, `for (x in a, b)`), the for-OF
                 // iterable is an AssignmentExpression (`for (x of a, b)`
                 // rejects)
+                let iter_mark = self.covers.len();
                 let iter = if is_of { self.assign()? } else { self.expression()? };
+                // the head pattern consumed ITS covers; the iterable is a
+                // plain expression — covers inside it are illegal
+                self.covers.truncate(head_mark);
+                self.covers_done(iter_mark)?;
                 enumerate = Some((at, iter));
             } else {
+                self.covers_done(head_mark)?;
                 init = Some(ForInit::Expr(e));
             }
         }
@@ -1486,6 +1530,7 @@ impl<'a> Parser<'a> {
         }
         let saved_no_in = self.no_in;
         let lhs_start_paren = self.at(TokenKind::LParen);
+        let lhs_mark = self.covers.len();
         let lhs = self.conditional()?;
         if let Some(op) = assign_op_of(&self.cur().kind) {
             // a parenthesized LHS disables NamedEvaluation (spec 13.15.1 RS,
@@ -1503,6 +1548,8 @@ impl<'a> Parser<'a> {
             let target = to_assign_target(lhs)?;
             // strict: eval/arguments may not be assigned (spec 13.15.1)
             self.check_restricted_assign(&target, loc)?;
+            // the LHS pattern consumed every Cover of its span
+            self.covers.truncate(lhs_mark);
             let value = self.assign()?;
             self.no_in = saved_no_in;
             return Ok(Expr::Assign { target: Box::new(target), op, value: Box::new(value), loc, lhs_paren });
@@ -2060,8 +2107,10 @@ impl<'a> Parser<'a> {
                     let obj_is_super = matches!(e, Expr::Super(_));
                     self.p += 1;
                     let saved = std::mem::replace(&mut self.no_in, false);
+                    let bmark = self.covers.len();
                     let prop = self.expression()?;
                     self.no_in = saved;
+                    self.covers_done(bmark)?;
                     self.expect(TokenKind::RBracket)?;
                     if obj_is_super {
                         self.require_super_member(tk.loc)?;
@@ -2133,11 +2182,14 @@ impl<'a> Parser<'a> {
             if self.eat(TokenKind::Comma) {
                 continue;
             }
+            let arg_mark = self.covers.len();
             if self.eat(TokenKind::Ellipsis) {
                 args.push(CallArg::Spread(self.assign()?));
             } else {
                 args.push(CallArg::Expr(self.assign()?));
             }
+            // an argument is a plain AssignmentExpression: no covers survive
+            self.covers_done(arg_mark)?;
             if !self.eat(TokenKind::Comma) {
                 break;
             }
@@ -2274,10 +2326,21 @@ impl<'a> Parser<'a> {
             }
             TokenKind::LParen => {
                 self.p += 1;
+                // cover span: CoverInitializedNames recorded INSIDE this
+                // group are legal ONLY if the group is immediately followed
+                // by `=` (destructuring) or `=>` (arrow params) — spec's
+                // re-analysis, ng-pinned (`(({a=1})={})` rejects: the inner
+                // group closes before the `=`)
+                let mark = self.covers.len();
                 let saved = std::mem::replace(&mut self.no_in, false);
                 let e = self.expression()?;
                 self.no_in = saved;
                 self.expect(TokenKind::RParen)?;
+                if matches!(self.cur().kind, TokenKind::Assign) || matches!(self.cur().kind, TokenKind::Arrow) {
+                    self.covers.truncate(mark); // consumed by the target
+                } else {
+                    self.covers_done(mark)?;
+                }
                 Ok(e)
             }
             TokenKind::LBracket => {
@@ -2448,7 +2511,27 @@ impl<'a> Parser<'a> {
                         if matches!(tk.kind, TokenKind::Keyword(kw) if reserved_kw(kw, self.strict)) {
                             return Err(self.syn_at(&format!("invalid shorthand property: '{}'", a.as_str()), tk.loc));
                         }
-                        props.push(ObjectProp { key: key.clone(), kind: ObjectPropKind::Shorthand(a.clone()) })
+                        if self.eat(TokenKind::Assign) {
+                            // CoverInitializedName: legal ONLY if the object
+                            // is immediately consumed as a destructuring
+                            // target (bind_target / to_assign_target clear the
+                            // ledger); a leftover cover is rejected when the
+                            // statement completes (see Parser::covers)
+                            self.covers.push((a.clone(), tk.loc));
+                            let saved = std::mem::replace(&mut self.no_in, false);
+                            let init = self.assign()?;
+                            self.no_in = saved;
+                            let kind = ObjectPropKind::Value(Expr::Assign {
+                                target: Box::new(AssignTarget::Ident(a.clone(), tk.loc)),
+                                op: AssignOp::Set,
+                                value: Box::new(init),
+                                loc: tk.loc,
+                                lhs_paren: false,
+                            });
+                            props.push(ObjectProp { key: key.clone(), kind });
+                        } else {
+                            props.push(ObjectProp { key: key.clone(), kind: ObjectPropKind::Shorthand(a.clone()) })
+                        }
                     }
                     _ => return Err(self.syn_at("invalid shorthand property", tk.loc)),
                 }
