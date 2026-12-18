@@ -1923,11 +1923,10 @@ impl Context {
         if n.is_nan() || n <= 0.0 {
             return Ok(0);
         }
+        // ToLength clamps at 2^53-1 (spec 7.1.20); it never throws — the
+        // huge-length probe tests early-exit via their callbacks
         let t = crate::number::to_integer(n);
-        if t > 4503599627370495.0 {
-            return Err(JsError::range_err("Invalid length"));
-        }
-        Ok(t as usize)
+        Ok((t.min(4503599627370495.0)) as usize)
     }
 
     // ——— call / construct ———

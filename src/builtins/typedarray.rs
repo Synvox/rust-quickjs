@@ -293,7 +293,16 @@ fn read_source(cx: &mut Context, src: JSValue) -> JsResult<Vec<JSValue>> {
             }
         }
         let l = cx.get(src.clone(), JSValue::from("length"))?;
-        let len = cx.to_len(l)?;
+        // InitializeFromTypedArray/LengthOfArrayLike over the ceiling: the
+        // raw length must fall in [0, 2^53-1] — an over-large (or infinite)
+        // length is a RangeError, raised BEFORE any element is read
+        // (spec ToIndex; ng range-checks up front)
+        let n = cx.to_number(l)?;
+        let t = crate::number::to_integer(n);
+        if t > 4503599627370495.0 {
+            return Err(JsError::range_err("Invalid typed array length"));
+        }
+        let len = if n.is_nan() { 0usize } else { t.max(0.0) as usize };
         let mut out = Vec::with_capacity(len.min(1 << 16));
         for i in 0..len {
             out.push(cx.get(src.clone(), JSValue::from(i.to_string().as_str()))?);

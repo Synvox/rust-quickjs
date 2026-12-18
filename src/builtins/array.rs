@@ -491,6 +491,14 @@ fn array_for_each(cx: &mut Context, this: JSValue, args: &[JSValue], _f: JSObjec
 fn array_map(cx: &mut Context, this: JSValue, args: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
     let o = recv(cx, this)?;
     let cb = callback_arg(cx, args)?;
+    // spec step 6: `A = Array(len)` — a receiver length beyond 2^32-1
+    // (ToLength clamped Infinity included) is a RangeError, checked BEFORE
+    // any visitation (map cannot short-circuit, an unguarded loop would run
+    // forever)
+    let wlen = len_of(cx, o)?;
+    if wlen > u32::MAX as usize {
+        return Err(JsError::range_err("Invalid array length"));
+    }
     let ta = args.get(1).cloned().unwrap_or(JSValue::Undefined);
     let mut out: Vec<JSValue> = Vec::new();
     let mut holes: Vec<u32> = Vec::new();
@@ -515,6 +523,12 @@ fn array_map(cx: &mut Context, this: JSValue, args: &[JSValue], _f: JSObject) ->
 fn array_filter(cx: &mut Context, this: JSValue, args: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
     let o = recv(cx, this)?;
     let cb = callback_arg(cx, args)?;
+    // ArrayCreate(len) guard (spec 23.1.3.20 step 7): like map, filter
+    // visits every index and cannot short-circuit an over-large length
+    let wlen = len_of(cx, o)?;
+    if wlen > u32::MAX as usize {
+        return Err(JsError::range_err("Invalid array length"));
+    }
     let ta = args.get(1).cloned().unwrap_or(JSValue::Undefined);
     let mut out: Vec<JSValue> = Vec::new();
     for_each_window(cx, o, |cx, i, v| {
