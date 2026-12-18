@@ -98,7 +98,7 @@ impl Drop for DepthGuard {
 
 /// Parse a whole script (sloppy unless a `"use strict"` prologue appears).
 pub fn parse_script(cx: &mut Context, src: &str) -> JsResult<Program> {
-    parse_script_seeded(cx, src, false, false, false, false)
+    parse_script_seeded(cx, src, false, false, false, false, &[])
 }
 
 /// Direct-eval parse: the code runs inside the CALLER's function frame, so
@@ -108,11 +108,11 @@ pub fn parse_script(cx: &mut Context, src: &str) -> JsResult<Program> {
 /// stacks are pre-seeded with the caller's actual permission: `home` = the
 /// caller has a [[HomeObject]] (method / field initializer / static block),
 /// `ctor` = the caller is a derived constructor body.
-pub fn parse_script_eval(cx: &mut Context, src: &str, home: bool, ctor: bool, nt: bool, inherit_strict: bool) -> JsResult<Program> {
-    parse_script_seeded(cx, src, home, ctor, nt, inherit_strict)
+pub fn parse_script_eval(cx: &mut Context, src: &str, home: bool, ctor: bool, nt: bool, inherit_strict: bool, priv_seed: &[Atom]) -> JsResult<Program> {
+    parse_script_seeded(cx, src, home, ctor, nt, inherit_strict, priv_seed)
 }
 
-fn parse_script_seeded(cx: &mut Context, src: &str, home: bool, ctor: bool, nt: bool, inherit_strict: bool) -> JsResult<Program> {
+fn parse_script_seeded(cx: &mut Context, src: &str, home: bool, ctor: bool, nt: bool, inherit_strict: bool, priv_seed: &[Atom]) -> JsResult<Program> {
     let toks = tokenize(src)?;
     let cx_strict = cx.strict;
     let mut p = Parser::new(cx, toks);
@@ -123,6 +123,12 @@ fn parse_script_seeded(cx: &mut Context, src: &str, home: bool, ctor: bool, nt: 
     // eval/script goal: a top-level `return` is an early SyntaxError (ng:
     // "return not in a function"); function-like bodies clear the flag
     p.no_return = true;
+    if !priv_seed.is_empty() {
+        // private names lexically visible from the enclosing call frame:
+        // pre-bound so the eval text may reference them (spec B.9 eval;
+        // ng-pinned). An unseeded `#x` still reports `invalid private name`
+        p.priv_scopes.push(PrivFrame { bounds: priv_seed.to_vec(), refs: Vec::new() });
+    }
     let mut stmts: Vec<Stmt> = Vec::new();
     let mut imports: Vec<ImportDecl> = Vec::new();
     let mut exports: Vec<ExportDecl> = Vec::new();
@@ -134,6 +140,12 @@ fn parse_script_seeded(cx: &mut Context, src: &str, home: bool, ctor: bool, nt: 
             _ => {}
         }
         stmts.push(st);
+    }
+    if !priv_seed.is_empty() {
+        // refs that bubbled out of every class frame in the eval text were
+        // matched against the seed frame at use_private time; anything left
+        // here never bound (defensive: use_private already errors)
+        p.priv_scopes.pop();
     }
     let (strict, has_with) = (p.strict, p.has_with);
     let prog = Program { scope: scope_of(&[], &stmts, strict, has_with), stmts, strict, imports, exports };

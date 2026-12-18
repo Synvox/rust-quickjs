@@ -280,6 +280,11 @@ pub struct PropMap {
     cache_slots: [std::cell::Cell<usize>; 4],
     pins: std::cell::RefCell<[Option<Atom>; 4]>,
     rr: std::cell::Cell<usize>,
+    /// private-name slots (spec [[PrivateElements]]): keyed by per-class-
+    /// evaluation symbol, kept OUT of `entries`/`index` so they are
+    /// invisible to [[Get]]/[[Set]]/[[HasProperty]]/ownKeys and every
+    /// reflection API — `#x` is reachable only through the `priv_*` ops
+    privs: Vec<(PropKey, Prop)>,
 }
 
 /// Weak-map key liveness probe for the GC: a key counts as live only if
@@ -471,6 +476,32 @@ impl PropMap {
                     set.gc_push(out);
                 }
             }
+        }
+        for (k, p) in self.privs.iter() {
+            if let PropKey::Symbol(o) = k {
+                out.push(*o);
+            }
+            match p {
+                Prop::Data { value, .. } => value.gc_push(out),
+                Prop::Accessor { get, set, .. } => {
+                    get.gc_push(out);
+                    set.gc_push(out);
+                }
+            }
+        }
+    }
+
+    /// the private slot for a minted private-name symbol, if present
+    pub fn priv_get(&self, k: &PropKey) -> Option<&Prop> {
+        self.privs.iter().find(|(pk, _)| pk == k).map(|(_, p)| p)
+    }
+
+    /// brand-add / re-define a private slot (spec PrivateFieldAdd /
+    /// PrivateMethodOrAccessorAdd): last writer wins
+    pub fn priv_add(&mut self, k: PropKey, p: Prop) {
+        match self.privs.iter_mut().find(|(pk, _)| pk == &k) {
+            Some(slot) => slot.1 = p,
+            None => self.privs.push((k, p)),
         }
     }
 }
@@ -1194,6 +1225,25 @@ impl Heap {
     /// the object's own props map (any variant that carries one)
     pub fn props_of(&self, o: JSObject) -> Option<&PropMap> {
         match self.get(o)? {
+            ObjectData::Ordinary { props, .. }
+            | ObjectData::Array { props, .. }
+            | ObjectData::Function { props, .. }
+            | ObjectData::Error { props, .. }
+            | ObjectData::Wrapper { props, .. }
+            | ObjectData::Date { props, .. }
+            | ObjectData::RegExp { props, .. }
+            | ObjectData::TypedArray { props, .. }
+            | ObjectData::Map { props, .. }
+            | ObjectData::Set { props, .. }
+            | ObjectData::ArrayBuffer { props, .. }
+            | ObjectData::DataView { props, .. } => Some(props),
+            _ => None,
+        }
+    }
+
+    /// mutable props handle (private-slot installs)
+    pub fn props_of_mut(&mut self, o: JSObject) -> Option<&mut PropMap> {
+        match self.get_mut(o)? {
             ObjectData::Ordinary { props, .. }
             | ObjectData::Array { props, .. }
             | ObjectData::Function { props, .. }

@@ -298,6 +298,10 @@ pub fn bind_expr_pat(cx: &mut Context, ec: &mut ExecCtx, e: &Expr, value: JSValu
                 return Err(JsError::syntax("invalid destructuring target", crate::ast::Loc::UNKNOWN));
             }
             let base = ev(cx, ec, obj)?;
+            if let MemberProp::Private(a) = prop {
+                // `({a: this.#f} = o)` — a private-field write, brand-checked
+                return crate::runtime::eval::private_set_chain_pub(cx, ec, base, a, value);
+            }
             let key = member_key(cx, ec, prop)?;
             cx.set(base, key, value, ec.in_strict)
         }
@@ -311,6 +315,9 @@ pub fn bind_expr_pat(cx: &mut Context, ec: &mut ExecCtx, e: &Expr, value: JSValu
                 AssignTarget::Ident(a, _) => set_leaf(cx, ec, a, v, env, mode),
                 AssignTarget::Member { obj, prop, .. } => {
                     let base = ev(cx, ec, obj)?;
+                    if let MemberProp::Private(a) = prop {
+                        return crate::runtime::eval::private_set_chain_pub(cx, ec, base, a, v);
+                    }
                     let key = member_key(cx, ec, prop)?;
                     cx.set(base, key, v, ec.in_strict)
                 }

@@ -91,6 +91,12 @@ pub struct Environment {
     pub with_obj: Option<JSObject>,
     /// marks the function/global var scope: `var` and hoisted fns land here
     pub is_var_scope: bool,
+    /// per-class-evaluation private-name table: `#name` -> a symbol minted
+    /// when the OWNING class was evaluated. Methods/constructors close over
+    /// the declaring class's env, so `this.#x` resolves through the env
+    /// chain (nearest declaration wins) and two evaluations of the same
+    /// class source get DISJOINT brands (spec PrivateIdentifier identity)
+    privs: RefCell<Vec<(Atom, crate::value::JSValue)>>,
     /// `new.target` legality of direct eval parsed at this frame: TRUE in
     /// a non-arrow function/method frame, inherited by blocks and arrows,
     /// FALSE at module/script top level and under indirect eval
@@ -105,18 +111,18 @@ pub struct Environment {
 impl Environment {
     pub fn new(parent: Option<Rc<Environment>>, is_var_scope: bool) -> Rc<Environment> {
         let nt_ok = std::cell::Cell::new(parent.as_ref().map(|p| p.nt_ok.get()).unwrap_or(false));
-        Rc::new(Environment { vars: RefCell::new(Vec::new()), fwd: RefCell::new(Vec::new()), parent, with_obj: None, is_var_scope, is_global: false, nt_ok })
+        Rc::new(Environment { vars: RefCell::new(Vec::new()), fwd: RefCell::new(Vec::new()), parent, with_obj: None, is_var_scope, is_global: false, nt_ok, privs: RefCell::new(Vec::new()) })
     }
 
     /// The program's root var scope (spec 19.2: var-scoped globals live on
     /// the global object as non-configurable properties).
     pub fn new_global() -> Rc<Environment> {
-        Rc::new(Environment { vars: RefCell::new(Vec::new()), fwd: RefCell::new(Vec::new()), parent: None, with_obj: None, is_var_scope: true, is_global: true, nt_ok: std::cell::Cell::new(false) })
+        Rc::new(Environment { vars: RefCell::new(Vec::new()), fwd: RefCell::new(Vec::new()), parent: None, with_obj: None, is_var_scope: true, is_global: true, nt_ok: std::cell::Cell::new(false), privs: RefCell::new(Vec::new()) })
     }
 
     pub fn with_scope(parent: Option<Rc<Environment>>, obj: JSObject) -> Rc<Environment> {
         let nt_ok = std::cell::Cell::new(parent.as_ref().map(|p| p.nt_ok.get()).unwrap_or(false));
-        Rc::new(Environment { vars: RefCell::new(Vec::new()), fwd: RefCell::new(Vec::new()), parent, with_obj: Some(obj), is_var_scope: false, is_global: false, nt_ok })
+        Rc::new(Environment { vars: RefCell::new(Vec::new()), fwd: RefCell::new(Vec::new()), parent, with_obj: Some(obj), is_var_scope: false, is_global: false, nt_ok, privs: RefCell::new(Vec::new()) })
     }
 
     /// GC: push every object reachable through this env's bindings onto
@@ -128,11 +134,42 @@ impl Environment {
         for (_, ns, _) in self.fwd.borrow().iter() {
             work.push(ns.clone());
         }
+        for (_, s) in self.privs.borrow().iter() {
+            work.push(s.clone());
+        }
         if let Some(o) = self.with_obj {
             work.push(crate::value::JSValue::Object(o));
         }
         if let Some(p) = &self.parent {
             envs.push(p.clone());
+        }
+    }
+
+    /// Record a private name minted by this class's evaluation.
+    pub fn add_priv(&self, name: &Atom, sym: crate::value::JSValue) {
+        self.privs.borrow_mut().push((name.clone(), sym));
+    }
+
+    /// Resolve `#name` through the env chain: the NEAREST declaring class
+    /// wins (spec lexical PrivateIdentifier resolution).
+    pub fn priv_lookup(&self, name: &Atom) -> Option<crate::value::JSValue> {
+        if let Some((_, s)) = self.privs.borrow().iter().rev().find(|(n, _)| n == name) {
+            return Some(s.clone());
+        }
+        self.parent.as_ref().and_then(|p| p.priv_lookup(name))
+    }
+
+    /// Every private name visible from this env chain (inner-first,
+    /// deduped) — seeds the direct-eval parser so `eval("this.#x")`
+    /// accepts lexically-bound private names.
+    pub fn priv_seed(&self, out: &mut Vec<Atom>) {
+        for (n, _) in self.privs.borrow().iter().rev() {
+            if !out.iter().any(|x| x == n) {
+                out.push(n.clone());
+            }
+        }
+        if let Some(p) = &self.parent {
+            p.priv_seed(out);
         }
     }
 

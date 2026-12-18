@@ -998,7 +998,7 @@ fn eval_expr_link_inner(cx: &mut Context, ec: &mut ExecCtx, e: &Expr) -> JsResul
                 return Err(JsError::type_err(crate::context::nullish_read_msg(cx, &base, &key)));
             }
             match prop {
-                MemberProp::Private(a) => private_get(cx, base, a),
+                MemberProp::Private(a) => private_get(cx, ec, base, a),
                 _ => match member_key_fast(cx, ec, prop)? {
                     // object base + canonical key: straight to [[Get]] with
                     // the resolved PropKey (no re-canonicalization)
@@ -1037,19 +1037,8 @@ fn eval_expr_link_inner(cx: &mut Context, ec: &mut ExecCtx, e: &Expr) -> JsResul
             // object's chain must own the private name
             let ov = eval_expr(cx, ec, obj)?;
             let oo = ov.as_object().ok_or_else(|| JsError::type_err("Cannot use brand check on a non-object"))?;
-            let hk = HeapKey::Atom(private_atom(cx, a));
-            Ok(JSValue::Bool(cx.heap.own_prop(oo, &hk).is_some() || {
-                let mut cur = cx.heap.proto_of(oo).flatten();
-                let mut found = false;
-                while let Some(po) = cur {
-                    if cx.heap.own_prop(po, &hk).is_some() {
-                        found = true;
-                        break;
-                    }
-                    cur = cx.heap.proto_of(po).flatten();
-                }
-                found
-            }))
+            let hk = priv_sym(ec, a)?;
+            Ok(JSValue::Bool(private_lookup(cx, oo, &hk).is_some()))
         }
         Expr::ImportCall(spec, _opts, _) => eval_import_call(cx, ec, spec),
     }
@@ -1123,7 +1112,7 @@ fn eval_object_literal(cx: &mut Context, ec: &mut ExecCtx, props: &[ObjectProp])
     let obj = cx.new_plain();
     let oo = obj.as_object().unwrap();
     // getters + setters for one key merge into a single accessor pair
-    let mut acc: Vec<(HeapKey, JSValue, JSValue)> = Vec::new();
+    let mut acc: Vec<(HeapKey, JSValue, JSValue, bool)> = Vec::new();
     for p in props {
         match &p.kind {
             ObjectPropKind::Shorthand(a) => {
@@ -1183,7 +1172,7 @@ fn eval_object_literal(cx: &mut Context, ec: &mut ExecCtx, props: &[ObjectProp])
                 // AnonymousFunctionDefinitions: "get x" / "set x")
                 let nm = format!("get {}", key_display(cx, &key));
                 cx.set_anon_name(g.clone(), &nm);
-                acc.push((hk, g, JSValue::Undefined));
+                acc.push((hk, g, JSValue::Undefined, false));
             }
             ObjectPropKind::Setter(def) => {
                 let key = obj_key_value(cx, ec, &p.key)?;
@@ -1191,7 +1180,7 @@ fn eval_object_literal(cx: &mut Context, ec: &mut ExecCtx, props: &[ObjectProp])
                 let s = make_method(cx, ec, def, oo);
                 let nm = format!("set {}", key_display(cx, &key));
                 cx.set_anon_name(s.clone(), &nm);
-                acc.push((hk, JSValue::Undefined, s));
+                acc.push((hk, JSValue::Undefined, s, false));
             }
             ObjectPropKind::Method(def) => {
                 let key = obj_key_value(cx, ec, &p.key)?;
@@ -1207,11 +1196,11 @@ fn eval_object_literal(cx: &mut Context, ec: &mut ExecCtx, props: &[ObjectProp])
     Ok(obj)
 }
 
-fn merge_accessors(cx: &mut Context, oo: JSObject, acc: Vec<(HeapKey, JSValue, JSValue)>) {
-    let mut merged: Vec<(HeapKey, JSValue, JSValue)> = Vec::new();
-    for (hk, g, s) in acc {
-        match merged.iter_mut().find(|(k, _, _)| *k == hk) {
-            Some((_, mg, ms)) => {
+fn merge_accessors(cx: &mut Context, oo: JSObject, acc: Vec<(HeapKey, JSValue, JSValue, bool)>) {
+    let mut merged: Vec<(HeapKey, JSValue, JSValue, bool)> = Vec::new();
+    for (hk, g, s, pv) in acc {
+        match merged.iter_mut().find(|(k, _, _, _)| *k == hk) {
+            Some((_, mg, ms, _)) => {
                 if !g.is_undefined() {
                     *mg = g;
                 }
@@ -1219,11 +1208,17 @@ fn merge_accessors(cx: &mut Context, oo: JSObject, acc: Vec<(HeapKey, JSValue, J
                     *ms = s;
                 }
             }
-            None => merged.push((hk, g, s)),
+            None => merged.push((hk, g, s, pv)),
         }
     }
-    for (hk, g, s) in merged {
-        cx.define_accessor(oo, hk, g, s, PropFlags::ACCESSOR);
+    for (hk, g, s, pv) in merged {
+        if pv {
+            // private accessor: hidden brand-table entry (spec
+            // PrivateMethodOrAccessorAdd, non-writable/non-configurable)
+            add_priv(cx, oo, hk, Prop::Accessor { get: g, set: s, flags: PropFlags { writable: false, enumerable: false, configurable: false } });
+        } else {
+            cx.define_accessor(oo, hk, g, s, PropFlags::ACCESSOR);
+        }
     }
 }
 
@@ -1564,13 +1559,13 @@ fn eval_assign(cx: &mut Context, ec: &mut ExecCtx, target: &AssignTarget, op: As
                 }
             };
             let old = match &key {
-                RefKey::Private(a) => private_get(cx, base.clone(), a)?,
+                RefKey::Private(a) => private_get(cx, ec, base.clone(), a)?,
                 RefKey::Key(k) => cx.get_key(base.clone(), k)?,
             };
             let rv = eval_expr(cx, ec, value)?;
             let nv = binary_op(cx, compound_bop(op)?, old, rv)?;
             match &key {
-                RefKey::Private(a) => private_set_chain(cx, base, a, nv.clone())?,
+                RefKey::Private(a) => private_set_chain(cx, ec, base, a, nv.clone())?,
                 RefKey::Key(k) => cx.set_key(base, k, nv.clone(), ec.in_strict)?,
             }
             Ok(nv)
@@ -1615,10 +1610,15 @@ fn compound_bop(op: AssignOp) -> JsResult<BinaryOp> {
 /// Write a `#name` through the class chain (accessor ⇒ setter; writable data
 /// ⇒ define). NOT the brand-add path — field initialization has its own
 /// synthetic marker in store_target (spec PrivateFieldAdd vs [[Set]]).
-fn private_set_chain(cx: &mut Context, base: JSValue, name: &Atom, v: JSValue) -> JsResult<()> {
+/// destructure entry point for private-member writes (spec 7.18.1.d)
+pub fn private_set_chain_pub(cx: &mut Context, ec: &ExecCtx, base: JSValue, name: &Atom, v: JSValue) -> JsResult<()> {
+    private_set_chain(cx, ec, base, name, v)
+}
+
+fn private_set_chain(cx: &mut Context, ec: &ExecCtx, base: JSValue, name: &Atom, v: JSValue) -> JsResult<()> {
     let oo = cx.to_object(base)?;
-    let hk = HeapKey::Atom(private_atom(cx, name));
-    match private_lookup(cx, oo, &hk) {
+    let k = priv_sym(ec, name)?;
+    match private_lookup(cx, oo, &k) {
         Some((_, Prop::Accessor { set, .. })) => {
             if set.is_undefined() {
                 return Err(JsError::type_err(format!("Cannot write private member #{} from an object whose class did not declare a setter function", name.as_str())));
@@ -1629,7 +1629,7 @@ fn private_set_chain(cx: &mut Context, base: JSValue, name: &Atom, v: JSValue) -
             if !flags.writable {
                 return Err(JsError::type_err(format!("Cannot assign to read only private method #{}", name.as_str())));
             }
-            cx.define(oo, hk, Prop::data(v, PropFlags { writable: true, enumerable: false, configurable: true }));
+            add_priv(cx, oo, k, Prop::data(v, PropFlags { writable: true, enumerable: false, configurable: true }));
         }
         None => return Err(JsError::type_err(format!("Cannot write private member #{} from an object whose class did not declare it", name.as_str()))),
     }
@@ -1647,6 +1647,9 @@ fn load_target(cx: &mut Context, ec: &mut ExecCtx, target: &AssignTarget) -> JsR
                 }
                 let key = member_key(cx, ec, prop)?;
                 return Err(JsError::type_err(crate::context::nullish_read_msg(cx, &base, &key)));
+            }
+            if let MemberProp::Private(a) = prop {
+                return private_get(cx, ec, base, a);
             }
             match member_key_fast(cx, ec, prop)? {
                 MemberKey::Resolved(k) if matches!(base, JSValue::Object(_)) => match base {
@@ -1683,11 +1686,11 @@ fn store_target(cx: &mut Context, ec: &mut ExecCtx, target: &AssignTarget, v: JS
             // on the receiver; non-writable data (a private method) ⇒ TypeError
             if let MemberProp::Private(a) = prop {
                 let oo = cx.to_object(base)?;
-                let hk = HeapKey::Atom(private_atom(cx, a));
+                let hk = priv_sym(ec, a)?;
                 // brand-ADD (field initialization): create the own slot, no
                 // chain check, no setter (spec PrivateFieldAdd)
                 if *computed {
-                    cx.define(oo, hk, Prop::data(v, PropFlags { writable: true, enumerable: false, configurable: true }));
+                    add_priv(cx, oo, hk, Prop::data(v, PropFlags { writable: true, enumerable: false, configurable: true }));
                     return Ok(());
                 }
                 let found = private_lookup(cx, oo, &hk);
@@ -1703,7 +1706,7 @@ fn store_target(cx: &mut Context, ec: &mut ExecCtx, target: &AssignTarget, v: JS
                         if !flags.writable {
                             return Err(JsError::type_err(format!("Cannot assign to read only private method #{}", a.as_str())));
                         }
-                        cx.define(oo, hk, Prop::data(v, PropFlags { writable: true, enumerable: false, configurable: true }));
+                        add_priv(cx, oo, hk, Prop::data(v, PropFlags { writable: true, enumerable: false, configurable: true }));
                     }
                     None => {
                         // brand check fails: the receiver's class never
@@ -1776,7 +1779,7 @@ fn eval_call(cx: &mut Context, ec: &mut ExecCtx, callee: &Expr, args: &[CallArg]
                 }
                 this = base.clone();
                 match prop {
-                    MemberProp::Private(a) => private_get(cx, base, a)?,
+                    MemberProp::Private(a) => private_get(cx, ec, base, a)?,
                     _ => {
                         let key = member_key(cx, ec, prop)?;
                         cx.get(base, key)?
@@ -1857,7 +1860,12 @@ fn direct_eval_inner(cx: &mut Context, ec: &mut ExecCtx, src: &str) -> JsResult<
     // out (length-preserving) so spans/line numbers stay untouched
     let sb = crate::lexer::blank_hashbang(src);
     let src = sb.as_deref().unwrap_or(src);
-    let program = crate::parser::parse_script_eval(cx, src, home, ctor, ec.env.nt_ok.get(), inherit)?;
+    // private names lexically visible from this frame seed the eval parse
+    // (`eval("this.#m")` inside a class member is legal, spec B.evar; a
+    // name NO enclosing class declared stays a SyntaxError)
+    let mut priv_seed: Vec<Atom> = Vec::new();
+    ec.env.priv_seed(&mut priv_seed);
+    let program = crate::parser::parse_script_eval(cx, src, home, ctor, ec.env.nt_ok.get(), inherit, &priv_seed)?;
     let strict = program.strict || ec.in_strict;
     // sloppy: child of caller, non-var-scope so `var` finds the caller scope;
     // strict: isolated fresh var scope
@@ -1893,7 +1901,7 @@ fn super_member_get(cx: &mut Context, ec: &ExecCtx, prop: &MemberProp) -> JsResu
     let home = home_of(cx, ec)?;
     let proto = cx.heap.proto_of(home).flatten().ok_or_else(|| JsError::type_err("'super' has no prototype"))?;
     match prop {
-        MemberProp::Private(a) => private_get(cx, JSValue::Object(proto), a),
+        MemberProp::Private(a) => private_get(cx, ec, JSValue::Object(proto), a),
         _ => {
             let mut pec = ec.clone();
             let key = member_key(cx, &mut pec, prop)?;
@@ -1923,7 +1931,16 @@ fn eval_super_call(cx: &mut Context, ec: &mut ExecCtx, args: &[CallArg], call_lo
         cx.ctor_pending.pop();
         cx.pending_frame = None;
         unstage_new_target(bo);
-        r?;
+        let rv = r?;
+        // InitializeThisValue: the base CONSTRUCTOR completed with an
+        // object (`class Base { constructor(o){ return o } }`) — our `this`
+        // re-binds to it, and fields/`this.x` after super() land on it
+        // (ng: JS_CallInternal the_return re-points this_val)
+        if rv.is_object() {
+            let f = ec.cur_func.ok_or_else(|| JsError::type_err("super() outside a constructor"))?;
+            cx.pending_adopts.push((f, rv.clone()));
+            ec.this = rv;
+        }
         // a native super() deeper in the base chain adopted a `this` — the
         // adopt propagates up the JS super chain (InitializeThisValue)
         if cx.pending_adopts.last().map(|(f, _)| *f == bo).unwrap_or(false) {
@@ -2253,8 +2270,28 @@ fn eval_class(cx: &mut Context, ec: &mut ExecCtx, c: &ClassDecl) -> JsResult<JSV
             ctor_body.extend(m.body.stmts.clone());
         }
     }
+    // per-class-evaluation private-name scope: one FRESH symbol per
+    // declared `#name` (get/set pairs share one identity). Two evaluations
+    // of the same class source mint disjoint brands; the scope hangs off
+    // the ctor/method/static-block closure envs so every `#x` reference in
+    // this class's code resolves through the env chain (spec
+    // PrivateIdentifier identity, ng-pinned)
+    let class_env = Environment::new(Some(ec.env.clone()), false);
+    let mut _priv_syms: Vec<JSValue> = Vec::new();
+    let mut minted: Vec<Atom> = Vec::new();
+    for el in &c.elements {
+        if let PropKey::Private(a) = &el.key {
+            if minted.iter().any(|x| x == a) {
+                continue; // the legal get/set pair shares one identity
+            }
+            minted.push(a.clone());
+            let s = cx.new_symbol(Some(&format!("#{}", a.as_str())));
+            _priv_syms.push(s.clone());
+            class_env.add_priv(a, s);
+        }
+    }
     // the constructor's closure env binds `super` and the class name
-    let ctor_env = Environment::new(Some(ec.env.clone()), false);
+    let ctor_env = Environment::new(Some(class_env.clone()), false);
     if super_v.is_object() {
         ctor_env.define(&Atom::from("super"), VarSlot { value: super_v.clone(), kind: SlotKind::Const, initialized: true });
     }
@@ -2315,28 +2352,40 @@ fn eval_class(cx: &mut Context, ec: &mut ExecCtx, c: &ClassDecl) -> JsResult<JSV
     // methods / accessors
     let proto_v = cx.get(ctor.clone(), JSValue::from("prototype"))?;
     let proto_o = proto_v.as_object().unwrap();
-    let mut inst_acc: Vec<(HeapKey, JSValue, JSValue)> = Vec::new();
-    let mut stat_acc: Vec<(HeapKey, JSValue, JSValue)> = Vec::new();
+    // method closures see the class's brand table (their var scope parents
+    // through class_env; outer scope stays reachable via its parent)
+    let mut mec = ec.clone();
+    mec.env = class_env.clone();
+    let mut inst_acc: Vec<(HeapKey, JSValue, JSValue, bool)> = Vec::new();
+    let mut stat_acc: Vec<(HeapKey, JSValue, JSValue, bool)> = Vec::new();
     for el in &c.elements {
         if !el.is_static && matches!(el.kind, ClassElementKind::Method(_)) && key_is(el, "constructor") {
             continue;
         }
         let target = if el.is_static { ctor_o } else { proto_o };
         let (key, disp) = match &el.key {
-            PropKey::Private(a) => (HeapKey::Atom(private_atom(cx, a)), format!("#{}", a.as_str())),
+            PropKey::Private(a) => (priv_sym(&mec, a)?, format!("#{}", a.as_str())),
             k => {
-                let kv = obj_key_value(cx, ec, k)?;
+                // computed keys evaluate in the CLASS frame: `[self.#f]`
+                // references a private name declared by this very body
+                let kv = obj_key_value(cx, &mut mec, k)?;
                 let s = key_display(cx, &kv);
                 (cx.to_property_key(kv)?, s)
             }
         };
         match &el.kind {
             ClassElementKind::Method(m) => {
-                let f = make_method(cx, ec, m, target);
+                let f = make_method(cx, &mec, m, target);
                 // method names adopt the key (spec 10.2.1.3 RS
                 // AnonymousFunctionDefinitions): literal names are already
                 // baked by the parser, computed/private/symbol here
                 cx.set_anon_name(f.clone(), &disp);
+                if matches!(el.key, PropKey::Private(_)) {
+                    // private methods land in the hidden brand table:
+                    // non-writable/non-configurable (spec PrivateMethodAdd)
+                    add_priv(cx, target, key, Prop::data(f, PropFlags { writable: false, enumerable: false, configurable: false }));
+                    continue;
+                }
                 // private methods are non-writable, non-enumerable,
                 // non-configurable (spec 15.7.1.3 RS AddNonEnumerableProperty);
                 // public methods are writable+configurable, hidden
@@ -2348,30 +2397,32 @@ fn eval_class(cx: &mut Context, ec: &mut ExecCtx, c: &ClassDecl) -> JsResult<JSV
                 cx.define(target, key, Prop::data(f, flags));
             }
             ClassElementKind::Getter(m) => {
-                let f = make_method(cx, ec, m, target);
+                let f = make_method(cx, &mec, m, target);
                 let nm = format!("get {}", disp);
                 cx.set_anon_name(f.clone(), &nm);
                 _cls_pin.extend(cx.sticky(&f));
+                let pv = matches!(el.key, PropKey::Private(_));
                 if el.is_static {
-                    stat_acc.push((key, f, JSValue::Undefined));
+                    stat_acc.push((key, f, JSValue::Undefined, pv));
                 } else {
-                    inst_acc.push((key, f, JSValue::Undefined));
+                    inst_acc.push((key, f, JSValue::Undefined, pv));
                 }
             }
             ClassElementKind::Setter(m) => {
-                let f = make_method(cx, ec, m, target);
+                let f = make_method(cx, &mec, m, target);
                 let nm = format!("set {}", disp);
                 cx.set_anon_name(f.clone(), &nm);
                 _cls_pin.extend(cx.sticky(&f));
+                let pv = matches!(el.key, PropKey::Private(_));
                 if el.is_static {
-                    stat_acc.push((key, JSValue::Undefined, f));
+                    stat_acc.push((key, JSValue::Undefined, f, pv));
                 } else {
-                    inst_acc.push((key, JSValue::Undefined, f));
+                    inst_acc.push((key, JSValue::Undefined, f, pv));
                 }
             }
             ClassElementKind::Field(_) => {}
             ClassElementKind::StaticInit(b) => {
-                let mut child = ec.clone();
+                let mut child = mec.clone();
                 child.this = ctor.clone();
                 run_seq(cx, &mut child, &b.stmts)?;
             }
@@ -2387,16 +2438,16 @@ fn eval_class(cx: &mut Context, ec: &mut ExecCtx, c: &ClassDecl) -> JsResult<JSV
         match &el.kind {
             ClassElementKind::Field(f) => {
                 let (key, disp) = match &el.key {
-                    PropKey::Private(a) => (HeapKey::Atom(private_atom(cx, a)), format!("#{}", a.as_str())),
+                    PropKey::Private(a) => (priv_sym(&mec, a)?, format!("#{}", a.as_str())),
                     k => {
-                        let kv = obj_key_value(cx, ec, k)?;
+                        let kv = obj_key_value(cx, &mut mec, k)?;
                         let s = key_display(cx, &kv);
                         (cx.to_property_key(kv)?, s)
                     }
                 };
                 let v = match &f.init {
                     Some(e) => {
-                        let mut child = ec.clone();
+                        let mut child = mec.clone();
                         child.this = ctor.clone();
                         let vv = eval_expr(cx, &mut child, e)?;
                         // field NamedEvaluation (spec 10.2.1.3): the anonymous
@@ -2406,10 +2457,14 @@ fn eval_class(cx: &mut Context, ec: &mut ExecCtx, c: &ClassDecl) -> JsResult<JSV
                     }
                     None => JSValue::Undefined,
                 };
-                cx.define(ctor_o, key, Prop::data(v, PropFlags::DEFAULT));
+                if matches!(key, HeapKey::Symbol(_)) {
+                    add_priv(cx, ctor_o, key, Prop::data(v, PropFlags { writable: true, enumerable: false, configurable: false }));
+                } else {
+                    cx.define(ctor_o, key, Prop::data(v, PropFlags::DEFAULT));
+                }
             }
             ClassElementKind::StaticInit(b) => {
-                let mut child = ec.clone();
+                let mut child = mec.clone();
                 child.this = ctor.clone();
                 run_seq(cx, &mut child, &b.stmts)?;
             }
@@ -2479,20 +2534,32 @@ fn member_prop_of(k: &PropKey) -> JsResult<MemberProp> {
     }
 }
 
-fn private_atom(cx: &mut Context, a: &Atom) -> Atom {
-    let s = format!("#{}", a.as_str());
-    cx.intern(&s)
+/// Resolve `#name` to the symbol minted by the lexically nearest class
+/// evaluation that declared it (spec PrivateIdentifier resolution).
+fn priv_sym(ec: &ExecCtx, a: &Atom) -> JsResult<HeapKey> {
+    match ec.env.priv_lookup(a) {
+        Some(JSValue::Symbol(o)) => Ok(HeapKey::Symbol(o)),
+        Some(_) => unreachable!(),
+        None => Err(JsError::syntax(format!("invalid private name #{}", a.as_str()), crate::ast::Loc::UNKNOWN)),
+    }
 }
 
-/// Resolve a `#name` through the object's chain: own first, then prototypes
-/// (private methods/accessors live on the class prototype).
-fn private_lookup(cx: &Context, oo: JSObject, hk: &HeapKey) -> Option<(JSObject, Prop)> {
-    if let Some(p) = cx.heap.own_prop(oo, hk) {
+/// Private slot on the object itself (never a visible property).
+fn add_priv(cx: &mut Context, o: JSObject, k: HeapKey, p: Prop) {
+    if let Some(pr) = cx.heap.props_of_mut(o) {
+        pr.priv_add(k, p);
+    }
+}
+
+/// Resolve a private slot through the object's chain: own first, then
+/// prototypes (private methods/accessors live on the class prototype).
+fn private_lookup(cx: &Context, oo: JSObject, k: &HeapKey) -> Option<(JSObject, Prop)> {
+    if let Some(p) = cx.heap.props_of(oo).and_then(|pr| pr.priv_get(k)) {
         return Some((oo, p.clone()));
     }
     let mut cur = cx.heap.proto_of(oo).flatten();
     while let Some(po) = cur {
-        if let Some(p) = cx.heap.own_prop(po, hk) {
+        if let Some(p) = cx.heap.props_of(po).and_then(|pr| pr.priv_get(k)) {
             return Some((po, p.clone()));
         }
         cur = cx.heap.proto_of(po).flatten();
@@ -2500,10 +2567,9 @@ fn private_lookup(cx: &Context, oo: JSObject, hk: &HeapKey) -> Option<(JSObject,
     None
 }
 
-fn private_get(cx: &mut Context, base: JSValue, name: &Atom) -> JsResult<JSValue> {
+fn private_get(cx: &mut Context, ec: &ExecCtx, base: JSValue, name: &Atom) -> JsResult<JSValue> {
     let oo = cx.to_object(base)?;
-    let a = private_atom(cx, name);
-    let k = HeapKey::Atom(a);
+    let k = priv_sym(ec, name)?;
     // spec PrivateField vs PrivateMethod: fields bind OWN on the instance;
     // methods/accessors live on the (static) class prototype, found by the
     // ordinary [[Get]] chain walk (spec 13.3.4.2)
