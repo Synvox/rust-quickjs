@@ -146,6 +146,11 @@ pub struct Context {
     /// callbacks and iterator closes carry no loc and frame at `UNKNOWN`,
     /// ticking to their first statement.
     pub(crate) pending_frame: Option<(crate::ast::Loc, bool)>,
+    /// ctors currently entered through [[Construct]]: `call_obj` lets a
+    /// class constructor run ONLY when its frame was entered by
+    /// [[Construct]] (`super()` re-enters the base through [[Construct]]
+    /// too, so the stack stays matched)
+    pub(crate) ctor_pending: Vec<JSObject>,
     /// A script/module body frame was materialized by `tick_frame` and is
     /// live until `end_src` pops it (quickjs JS_Eval runs the body in its
     /// own frame).
@@ -270,6 +275,7 @@ impl Context {
             prev_files: Vec::new(),
             frames: Vec::new(),
             pending_frame: None,
+            ctor_pending: Vec::new(),
             body_frame: false,
             error_prepare_stack: JSValue::Undefined,
             error_stack_trace_limit: JSValue::from(10.0),
@@ -2434,6 +2440,13 @@ impl Context {
             Js(Rc<crate::object::FnBody>, Option<Rc<Environment>>, Option<JSValue>),
             Recurse(JSObject, JSValue, Vec<JSValue>),
         }
+        // class constructors are not plain-callable (`C.call({})`,
+        // `Function.prototype.apply.call(C, …)` — ng-pinned)
+        if matches!(self.heap.get(func), Some(ObjectData::Function { func: fd, .. }) if fd.class_ctor)
+            && self.ctor_pending.last() != Some(&func)
+        {
+            return Err(JsError::type_err("class constructors must be invoked with 'new'"));
+        }
         let d = match self.heap.get(func) {
             Some(ObjectData::Function { func: fd, .. }) => match &fd.flavor {
                 FnFlavor::Native { call, .. } => D::Native(*call),
@@ -2657,7 +2670,9 @@ impl Context {
                 _ => self.realm.object_proto,
             };
             let this_arg = self.new_object(Some(proto));
+            self.ctor_pending.push(o);
             let r = self.call_obj(o, this_arg.clone(), args);
+            self.ctor_pending.pop();
             match r {
                 Ok(ret) if ret.is_object() => {
                     // an explicit object return wins; a native-base super()

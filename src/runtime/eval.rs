@@ -1908,10 +1908,15 @@ fn eval_super_call(cx: &mut Context, ec: &mut ExecCtx, args: &[CallArg], call_lo
         Some(ObjectData::Function { func, .. }) if matches!(func.flavor, FnFlavor::Js(_))
     );
     if base_is_js {
-        // plain call: `this` stays ours, `new.target` stays visible
+        // plain call: `this` stays ours, `new.target` stays visible.
+        // `super()` IS a [[Construct]] of the base (spec InitializeThisValue:
+        // the base runs in constructor mode), so stamp the ctor marker for
+        // the duration — a class base is not otherwise plain-callable
         stage_new_target(bo, ec.new_target.clone());
         cx.pending_frame = Some((call_loc, false));
+        cx.ctor_pending.push(bo);
         let r = cx.call(base, ec.this.clone(), &argv);
+        cx.ctor_pending.pop();
         cx.pending_frame = None;
         unstage_new_target(bo);
         r?;
@@ -2188,8 +2193,27 @@ fn eval_class(cx: &mut Context, ec: &mut ExecCtx, c: &ClassDecl) -> JsResult<JSV
     let mut _cls_pin: Vec<StickyPin> = Vec::new();
     if let Some(sc) = &c.super_class {
         super_v = eval_expr(cx, ec, sc)?;
-        if !super_v.is_undefined() && !super_v.is_object() && !super_v.is_null() {
-            return Err(JsError::type_err("Class extends value is not a constructor or null"));
+        // spec 15.7.14 ClassDefinitionEvaluation: the superclass is either
+        // null or a constructor — `extends undefined`, `extends 42` and
+        // `extends {}` are TypeErrors AT EVALUATION, before any element is
+        // added; a constructor whose `.prototype` is neither object nor null
+        // (`function(){}.bind()`, `Math.abs`) is rejected too
+        if super_v.is_undefined() {
+            return Err(JsError::type_err("parent class must be constructor"));
+        }
+        if !super_v.is_null() {
+            match super_v.as_object() {
+                None => return Err(JsError::type_err("parent class must be constructor")),
+                Some(bo) => {
+                    if !cx.is_ctor(bo) {
+                        return Err(JsError::type_err("parent class must be constructor"));
+                    }
+                    let sp = cx.get(super_v.clone(), JSValue::from("prototype"))?;
+                    if !sp.is_object() && !sp.is_null() {
+                        return Err(JsError::type_err("parent prototype must be an object or null"));
+                    }
+                }
+            }
         }
     }
     let ctor_def = c
@@ -2247,6 +2271,13 @@ fn eval_class(cx: &mut Context, ec: &mut ExecCtx, c: &ClassDecl) -> JsResult<JSV
     });
     let ctor = cx.new_function_js((*body).clone(), Some(ctor_env.clone()), c.name.clone(), None);
     let ctor_o = ctor.as_object().unwrap();
+    // a class constructor is NOT plain-callable (`C.call({})`,
+    // `Function.prototype.apply.call(C, …)` → TypeError; ng-pinned).
+    // `construct()` stamps a per-call marker; `call_obj` refuses a class
+    // ctor whose frame was not entered through [[Construct]].
+    if let Some(ObjectData::Function { func: fd, .. }) = cx.heap.get_mut(ctor_o) {
+        fd.class_ctor = true;
+    }
     _cls_pin.extend(cx.sticky(&ctor));
     _cls_pin.extend(cx.sticky(&super_v));
     // the constructor's [[HomeObject]] is the class prototype: `super.X` in
