@@ -1932,7 +1932,7 @@ impl Context {
         // ToLength clamps at 2^53-1 (spec 7.1.20); it never throws — the
         // huge-length probe tests early-exit via their callbacks
         let t = crate::number::to_integer(n);
-        Ok((t.min(4503599627370495.0)) as usize)
+        Ok((t.min(9007199254740991.0)) as usize)
     }
 
     // ——— call / construct ———

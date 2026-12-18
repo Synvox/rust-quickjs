@@ -1328,8 +1328,33 @@ fn m_search(cx: &mut Context, this: JSValue, a: &[JSValue], _f: JSObject) -> JsR
     }
     // String needle: spec routes through RegExpCreate; the literal-substring
     // scan is the documented fallback for an absent engine.
-    let needle = cx.to_string(a.first().cloned().unwrap_or(JSValue::Undefined))?;
+    // spec RegExpCreate(needle) → Get(matcher, @@search) → Call(matcher).
+    // Patching RegExp.prototype@@search is observable even for a string
+    // needle (String/prototype/search/invoke-builtin-search.js).
+    // An ABSENT needle is RegExpCreate(undefined) = /(?:)/, not /undefined/.
+    let needle_v = a.first().cloned().unwrap_or(JSValue::Undefined);
+    if needle_v.is_undefined() {
+        if let Some(rxo) = regexp_from_string(cx, "(?:)", "")? {
+            let rxv = JSValue::Object(rxo);
+            let ms = cx.realm().wks.search.clone();
+            if let Some(mo) = cx.get(rxv.clone(), ms)?.as_object() {
+                if cx.is_callable(mo) {
+                    return cx.call(JSValue::Object(mo), rxv, &[JSValue::Str(sa.clone())]);
+                }
+            }
+            return search_regexp(cx, rxo, &JSValue::Str(sa.clone()));
+        }
+        return Ok(JSValue::number(if sa.is_empty() { 0.0 } else { -1.0 }));
+    }
+    let needle = cx.to_string(needle_v)?;
     if let Some(rxo) = regexp_from_string(cx, needle.as_ref(), "")? {
+        let rxv = JSValue::Object(rxo);
+        let ms = cx.realm().wks.search.clone();
+        if let Some(mo) = cx.get(rxv.clone(), ms)?.as_object() {
+            if cx.is_callable(mo) {
+                return cx.call(JSValue::Object(mo), rxv, &[JSValue::Str(sa.clone())]);
+            }
+        }
         return search_regexp(cx, rxo, &JSValue::Str(sa.clone()));
     }
     let su = units(sa.as_ref());
@@ -1350,9 +1375,22 @@ fn m_match(cx: &mut Context, this: JSValue, a: &[JSValue], _f: JSObject) -> JsRe
             return match_regexp(cx, rx_o, &JSValue::Str(sa.clone()));
         }
     }
-    // spec: RegExpCreate(needle) — engine path when available.
-    let needle = cx.to_string(a.first().cloned().unwrap_or(JSValue::Undefined))?;
+    // spec: RegExpCreate(needle) — engine path when available. An absent
+    // needle is RegExpCreate(undefined) = /(?:)/ (matches "" at pos 0).
+    let needle_v = a.first().cloned().unwrap_or(JSValue::Undefined);
+    let needle = if needle_v.is_undefined() {
+        Rc::<str>::from("(?:)")
+    } else {
+        cx.to_string(needle_v)?
+    };
     if let Some(rxo) = regexp_from_string(cx, needle.as_ref(), "")? {
+        let rxv = JSValue::Object(rxo);
+        let mm = cx.realm().wks.match_.clone();
+        if let Some(mo) = cx.get(rxv.clone(), mm)?.as_object() {
+            if cx.is_callable(mo) {
+                return cx.call(JSValue::Object(mo), rxv, &[JSValue::Str(sa.clone())]);
+            }
+        }
         return match_regexp(cx, rxo, &JSValue::Str(sa.clone()));
     }
     Err(engine_down())
@@ -1380,9 +1418,22 @@ fn m_match_all(cx: &mut Context, this: JSValue, a: &[JSValue], _f: JSObject) -> 
             return match_all_regexp(cx, rx_o, &JSValue::Str(sa.clone()));
         }
     }
-    // String needle: spec RegExpCreate(needle, "g").
-    let needle = cx.to_string(a.first().cloned().unwrap_or(JSValue::Undefined))?;
+    // String needle: spec RegExpCreate(needle, "g"). An absent needle is
+    // RegExpCreate(undefined,"g") = /(?:)/g → the empty match at every pos.
+    let needle_v = a.first().cloned().unwrap_or(JSValue::Undefined);
+    let needle = if needle_v.is_undefined() {
+        Rc::<str>::from("(?:)")
+    } else {
+        cx.to_string(needle_v)?
+    };
     if let Some(rxo) = regexp_from_string(cx, needle.as_ref(), "g")? {
+        let rxv = JSValue::Object(rxo);
+        let mam = cx.realm().wks.match_all.clone();
+        if let Some(mo) = cx.get(rxv.clone(), mam)?.as_object() {
+            if cx.is_callable(mo) {
+                return cx.call(JSValue::Object(mo), rxv, &[JSValue::Str(sa.clone())]);
+            }
+        }
         return match_all_regexp(cx, rxo, &JSValue::Str(sa.clone()));
     }
     Err(engine_down())

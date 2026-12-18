@@ -18,6 +18,7 @@ pub use engine::RegExpData;
 /// Parsed flag string (`gimsuy` + `v` recognized; others ignored).
 #[derive(Clone, Debug)]
 pub struct LreFlags {
+    pub has_indices: bool,
     pub ignore_case: bool,
     pub global: bool,
     pub multiline: bool,
@@ -30,6 +31,7 @@ pub struct LreFlags {
 impl LreFlags {
     pub fn parse(flags: &str) -> LreFlags {
         LreFlags {
+            has_indices: flags.contains('d'),
             ignore_case: flags.contains('i'),
             global: flags.contains('g'),
             multiline: flags.contains('m'),
