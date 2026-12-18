@@ -33,6 +33,69 @@ Drive the pure-Rust QuickJS port (`/Users/ryanallred/Projects/quickjs-rust-port/
 - property-escapes/generated flakes + replaceAll TIMEOUT at workers=4 = contention; arbiter serially, don't bump timeouts.
 - Full-gate cap bump idiom in src/bin/test262.rs: take(2000)/> 2000/- 2000 ↔ 9000; revert+rebuild+verify CLEAN after gates (committed state=2000).
 
+## %TypedArray% methods findLast/findLastIndex/toReversed/toSorted (UNCOMMITTED typedarray.rs; v50 gate RUNNING job 'grep' PID varies)
+- Added ta_find_last/ta_find_last_index (descending scan), ta_to_reversed,
+  ta_to_sorted (fresh-species clone, ta_sort NaN-sink semantics mirrored);
+  methods table now `[..; 31]`. ng-pinned: toSorted leaves original
+  untouched, returns new TA of same ctor; comparator NaN -> Equal.
+- Gated: TypedArray+TypedArrayConstructors dirs 432 vs 473 base = 41
+  fixed, 0 new; units 539; corpus fail=0; ng cmp matrix 12 cases parity
+  (Array.from formatting diff = print() formatting only, values match).
+- After gate: revert cap 9000->2000, rebuild, commit typedarray.rs (+
+  HANDOFF) via eval commit, push, refresh fvBASE from v50 MINUS any
+  property-escapes flakes (serial-arbitrate new names if >0).
+
+## Unicode property-escapes GENERATED flakes (baseline handling)
+- /tmp/fvBASE.txt EXCLUDES built-ins/RegExp/property-escapes/generated/*
+  (contention flakes at workers=4; serially 66/66 pass). That dir's
+  fails tracked separately: /tmp/pe_dir_fails.txt (v49: 82). Do NOT count
+  new names there as regressions without serial arbitration; the 559-file
+  dir serially takes ~10min — only arbitrate suspect NEW names, serially,
+  with harness assert.js+regExpUtils.js (buildString needs regExpUtils!).
+
+## v-mode class-set plan (engine.rs ~880-1080) — ng-PROBED semantics
+- ng ACCEPTS: `[a[b]]` (bare nested [b] union, b chars added),
+  `[-]` etc inside \q entries? NO — \q entries: alnum escapes invalid;
+  ng ERR `invalid escape '\u' in \q set` is OUR message; ng's own \q
+  multi-char works (`[\q{ab}c]` matches "ab").
+- ng op validity observed: `[a&&bc]` ERR ("invalid operation" — operand
+  `bc`? NO: intersection operand must be ClassSet, `bc` = two chars is
+  fine in CLASS... ng says ERR) — CAREFUL: `[a&&b]` OK earlier, `[a&&bc]`
+  ERRs (operand `bc` juxtaposition) => inside op operands, juxtaposed
+  multiple literals without union are INVALID (ClassSetRangesAndStrings
+  grammar: operand = ClassRanges, `bc` IS valid there... ng ERRs; re-probe
+  `[\q{bc}&&b]` before implementing intersection semantics!)
+- `[a--ab]` ERR in ng too?? earlier probe said OK `[a--b]`... `[a--ab]`
+  ERR "invalid operation" (rhs `ab` juxtaposed). => rhs of --/&& must be
+  single ClassAtom or nested class or \q.
+- `[a~~b]` `[a!!b]` ERR (reserved double punctuators — NOT ops).
+- `[a-z&&[^aeiou]]` ERR in ng?! re-probe — nested `[^aeiou]` as operand
+  ERRs "invalid class set operation" — ng quirk?? VERIFY before coding.
+- `[[a][b]--[a]]` ERR (nested juxtaposition then op — grammar:
+  ClassSetUnion without operator between `[a][b]` is OK as union... ng
+  ERRs; quirk verify).
+- Current engine.rs gaps to implement (bitmap-level, VM unchanged):
+  nested class parse + union into ranges; `&&` intersection (need NEG-aware
+  bitmap merge: intersection/difference require materializing neg classes
+  as full-range-minus-ranges), `--` difference, multi-char \q{ab|c} =>
+  string sets need alternation-in-class VM support = HARD (VM matches one
+  codepoint); skip multi-char \q (ng supports, many tests use it —
+  string-literal-* files need it: those files ALSO need VM alternation;
+  ~105 unicodeSets files largely gated on it; intersection/difference with
+  single-atom operands + nested classes = bitmap-only ~40-60 files).
+- PLAN: (1) fix unescaped `[` -> nested class UNION (parser-only, bitmap)
+  (~42 files? verify by probe which of the unescaped-[ files are union
+  tests); (2) `[x&&y]`/`[x--y]` bitmap ops incl. neg operands — VERIFY ng
+  operand validity FIRST (probes above show ng quirks contradict spec:
+  ng ERRs `[a&&bc]`/`[a-z&&[^aeiou]]` — arbiter ng binary wins);
+  (3) multi-char \q/strings-literal support in VM = separate big batch
+  (engine alternation inside classes); (4) RGI_Emoji/Emoji_Keycap_Sequence
+  property DATA tables (~21 files; data-driven, look at uni.rs table
+  structure; RGI_Emoji = sequence property -> needs strings anyway).
+- Gate: built-ins/RegExp/unicodeSets (minus property-escapes) +
+  built-ins/RegExp/prototype/unicodeSets; probe every pattern decision
+  against ng FIRST (single-line /tmp/v.js loop).
+
 ## ArrayBuffer ToIndex (UNCOMMITTED working tree: typedarray.rs+context.rs; v49 gate RUNNING as test262-20)
 - ROOT CAUSE of the 105 "Invalid ArrayBuffer length" spread: `ab_ctor`
   rejected undefined/NaN (to_number→NaN→RangeError) AND threw on FRACTIONAL

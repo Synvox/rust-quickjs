@@ -1404,6 +1404,111 @@ fn ta_find_index(cx: &mut Context, this: JSValue, args: &[JSValue], _f: JSObject
     Ok(num(-1.0))
 }
 
+fn ta_find_last(cx: &mut Context, this: JSValue, args: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
+    let cb = callback_arg(cx, args)?;
+    let o = this.as_object().ok_or_else(|| JsError::type_err("not an object"))?;
+    let len = ta_len(cx, &this)?;
+    let vals = ta_elems(cx, o, len)?;
+    for i in (0..len).rev() {
+        if Context::to_boolean(cx.call(cb.clone(), this.clone(), &[vals[i].clone(), num(i as f64), this.clone()])?) {
+            return Ok(vals[i].clone());
+        }
+    }
+    Ok(JSValue::Undefined)
+}
+
+fn ta_find_last_index(cx: &mut Context, this: JSValue, args: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
+    let cb = callback_arg(cx, args)?;
+    let o = this.as_object().ok_or_else(|| JsError::type_err("not an object"))?;
+    let len = ta_len(cx, &this)?;
+    let vals = ta_elems(cx, o, len)?;
+    for i in (0..len).rev() {
+        if Context::to_boolean(cx.call(cb.clone(), this.clone(), &[vals[i].clone(), num(i as f64), this.clone()])?) {
+            return Ok(num(i as f64));
+        }
+    }
+    Ok(num(-1.0))
+}
+
+fn ta_to_reversed(cx: &mut Context, this: JSValue, _args: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
+    let o = this.as_object().ok_or_else(|| JsError::type_err("not an object"))?;
+    let len = ta_len(cx, &this)?;
+    let elem = ta_view(cx, &this)?.3;
+    let proto = recv_proto(cx, &this);
+    let mut vals = ta_elems(cx, o, len)?;
+    vals.reverse();
+    let r = new_ta(cx, proto, elem, len);
+    fill_ta(cx, r.clone(), &vals)?;
+    Ok(r)
+}
+
+fn ta_to_sorted(cx: &mut Context, this: JSValue, args: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
+    // %TypedArray%.prototype.toSorted: same numeric/NaN-sink semantics as
+    // ta_sort but written to a fresh species-cloned TA
+    let o = this.as_object().ok_or_else(|| JsError::type_err("not an object"))?;
+    let len = ta_len(cx, &this)?;
+    let elem = ta_view(cx, &this)?.3;
+    let proto = recv_proto(cx, &this);
+    let vals: Vec<(f64, JSValue)> = ta_elems(cx, o, len)?
+        .into_iter()
+        .map(|v| (v.as_number().unwrap_or(f64::NAN), v))
+        .collect();
+    let mut items: Vec<JSValue>;
+    let cb = arg(args, 0);
+    if cb.is_undefined() {
+        let mut pairs = vals;
+        pairs.sort_by(|a, b| match (a.0.is_nan(), b.0.is_nan()) {
+            (true, true) => std::cmp::Ordering::Equal,
+            (true, false) => std::cmp::Ordering::Greater,
+            (false, true) => std::cmp::Ordering::Less,
+            (false, false) => a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal),
+        });
+        items = pairs.into_iter().map(|(_, v)| v).collect();
+    } else {
+        let cbv = callback_arg(cx, args)?;
+        // SortIndexedProperties: NaN entries never reach the comparator and
+        // sink to the end
+        let mut pairs: Vec<(f64, JSValue)> = Vec::new();
+        let mut tail: Vec<JSValue> = Vec::new();
+        for (n, v) in vals {
+            if n.is_nan() {
+                tail.push(v);
+            } else {
+                pairs.push((n, v));
+            }
+        }
+        let mut err: Option<JsError> = None;
+        pairs.sort_by(|a, b| {
+            if err.is_some() {
+                return std::cmp::Ordering::Equal;
+            }
+            match cx.call(cbv.clone(), JSValue::Undefined, &[num(a.0), num(b.0)]) {
+                Ok(r) => match cx.to_number(r) {
+                    Ok(x) if x.is_nan() => std::cmp::Ordering::Equal,
+                    Ok(x) if x < 0.0 => std::cmp::Ordering::Less,
+                    Ok(_) => std::cmp::Ordering::Greater,
+                    Err(e) => {
+                        err = Some(e);
+                        std::cmp::Ordering::Equal
+                    }
+                },
+                Err(e) => {
+                    err = Some(e);
+                    std::cmp::Ordering::Equal
+                }
+            }
+        });
+        if let Some(e) = err {
+            return Err(e);
+        }
+        items = pairs.into_iter().map(|(_, v)| v).collect();
+        items.extend(tail);
+    }
+    let r = new_ta(cx, proto, elem, len);
+    fill_ta(cx, r.clone(), &items)?;
+    Ok(r)
+}
+
 fn ta_includes(cx: &mut Context, this: JSValue, args: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
     let o = this.as_object().ok_or_else(|| JsError::type_err("not an object"))?;
     let v0 = ta_raw_view(cx, &this)?;
@@ -1833,12 +1938,14 @@ pub fn install(cx: &mut Context, realm: &mut Realm) {
     def_getter(cx, ta_proto, "length", g_length, None);
     def_getter(cx, ta_proto, "byteLength", g_byte_length, None);
     def_getter(cx, ta_proto, "BYTES_PER_ELEMENT", g_bytes_per_element, None);
-    let methods: [(&str, usize, NativeFn); 27] = [
+    let methods: [(&str, usize, NativeFn); 31] = [
         ("fill", 1, ta_fill),
         ("copyWithin", 2, ta_copy_within),
         ("set", 1, ta_set),
         ("reverse", 0, ta_reverse),
         ("sort", 1, ta_sort),
+        ("toReversed", 0, ta_to_reversed),
+        ("toSorted", 1, ta_to_sorted),
         ("slice", 2, ta_slice),
         ("subarray", 2, ta_subarray),
         ("at", 1, ta_at),
@@ -1852,6 +1959,8 @@ pub fn install(cx: &mut Context, realm: &mut Realm) {
         ("reduceRight", 1, ta_reduce_right),
         ("find", 1, ta_find),
         ("findIndex", 1, ta_find_index),
+        ("findLast", 1, ta_find_last),
+        ("findLastIndex", 1, ta_find_last_index),
         ("includes", 1, ta_includes),
         ("indexOf", 1, ta_index_of),
         ("lastIndexOf", 1, ta_last_index_of),
