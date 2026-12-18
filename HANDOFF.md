@@ -4,10 +4,17 @@
 Drive the pure-Rust QuickJS port (`/Users/ryanallred/Projects/quickjs-rust-port/rust-quickjs`) to test262 parity-or-better vs quickjs-ng (`quickjs/build-ng/qjs`). Batches: pick fail cluster → ng-arbitrate semantics → fix root cause → gate (dir → units 539 → corpus → full workers=4) → eval-commit → push.
 
 ## State NOW (verified)
-- HEAD `a6942ae` "d-flag indices + for-in var-head binding" PUSHED, tree CLEAN, compiles, cap=2000 in committed state.
-- HEAD `8669197` "spec-shaped RegExp @@-methods + ng-order exec" — the big regexp rewrite (prior session, all pushed).
-- **FULL GATE v47 CLEAN**: pass=25786 fail=3557 (+103 pass, ZERO new fails vs prior baseline; `/tmp/full_v47.log`; names `/tmp/fv47.txt` = **/tmp/fvBASE.txt now, 3595 lines**). All gates green at HEAD: units 539, corpus fail=0, ng-sweep 157/164 (residual 7 = engine-feature backlog: v-flag `\q{}` multi-char + nested sets, u-flag `\p` v-compat exec, duplicate named groups, lone-surrogate `[0]`, BigInt).
-- Working tree state: NOTHING uncommitted. All session work is pushed.
+- HEAD `12dd80c` "CoverInitializedName cover grammar" PUSHED, tree CLEAN,
+  compiles, cap=2000. Prior: `a6942ae` (d-flag indices+for-in), `8669197`
+  (RegExp rewrite) — all pushed.
+- **FULL GATE v48 CLEAN**: pass=25820 fail=3523 (+34 vs v47, ZERO new);
+  names `/tmp/fv48.txt` = **/tmp/fvBASE.txt (3561)**.
+- Remaining biggest clusters in fvBASE (grep the log
+  `/tmp/full_v48.log`): TypedArray/prototype 343, Array/prototype 342
+  (mostly `RangeError: Invalid ArrayBuffer length` = resizable-buffer ctor),
+  class dirs ~314, Iterator 136 + generators/async 219 (`unsupported`),
+  unicodeSets/generated 105 (string-literal sets = engine multi-char),
+  DataView 105, for-of residue ~70.
 
 ## Committed this session (all pushed to origin/main)
 - `8669197` spec-shaped RegExp rewrite (see prior HANDOFF notes in git log; summary in commit msg).
@@ -25,6 +32,25 @@ Drive the pure-Rust QuickJS port (`/Users/ryanallred/Projects/quickjs-rust-port/
 - test262 runner: `./target/release/test262 --workers 4 <dirs>`; parse output `^FAIL path :: msg`/`^PASS`; `^==` summary line ONLY at end of log — never declare a gate complete from a 0-byte log (this bit me: log buffered until process exit).
 - property-escapes/generated flakes + replaceAll TIMEOUT at workers=4 = contention; arbiter serially, don't bump timeouts.
 - Full-gate cap bump idiom in src/bin/test262.rs: take(2000)/> 2000/- 2000 ↔ 9000; revert+rebuild+verify CLEAN after gates (committed state=2000).
+
+## ArrayBuffer ToIndex (UNCOMMITTED working tree: typedarray.rs+context.rs; v49 gate RUNNING as test262-20)
+- ROOT CAUSE of the 105 "Invalid ArrayBuffer length" spread: `ab_ctor`
+  rejected undefined/NaN (to_number→NaN→RangeError) AND threw on FRACTIONAL
+  lengths. Spec ToIndex: undefined→0, NaN→0, truncates; ng stages errors:
+  ToIndex range first ("invalid array index", >2^32-1/negative/Infinity),
+  then ng's INT32_MAX alloc cap ("invalid array buffer length").
+  maxByteLength NaN→0 resizable; negative/>INT32_MAX/"< len" →
+  "invalid max array buffer length".
+- Also fixed cx.to_index (same NaN bug; undefined→0; truncates; only
+  negative/>2^32-1 throws; message "Invalid index").
+- Unit test array_buffer_length_and_ctor UPDATED to ng values (fractional
+  truncates; -1→"array index"; 2^31→"array buffer length"; undefined→0).
+- Gates: ab scope dirs 0 new; wide scope (Array/TypedArray/Object/Function/
+  lang) 1915 fails vs 2071 base = ~156 fixed 0 new; units 539; corpus 0.
+- After v48: fvBASE=/tmp/fvBASE.txt = fv48 (3561 names).
+- WORKING TREE also has the cap-bump churn (9000) in src/bin/test262.rs —
+  REVERT + rebuild + verify clean before commit; commit typedarray.rs +
+  context.rs only.
 
 ## Cover-init ledger (UNCOMMITTED, working tree; v48 gate RUNNING)
 - Impl: `covers: Vec<(Atom,Loc)>` ledger — shorthand `=` records + parses;

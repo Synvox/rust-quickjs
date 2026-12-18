@@ -1916,9 +1916,14 @@ impl Context {
     }
 
     pub fn to_index(&mut self, v: JSValue) -> JsResult<u32> {
+        // spec ToIndex: undefined→0; ToInteger truncates (NaN→0, -0.5→0);
+        // only negative/>2^32-1 throw
+        if v.is_undefined() {
+            return Ok(0);
+        }
         let n = self.to_number(v)?;
         let t = crate::number::to_integer(n);
-        if !(0.0..=4294967295.0).contains(&t) || t != n {
+        if !(0.0..=4294967295.0).contains(&t) {
             return Err(JsError::range_err("Invalid index"));
         }
         Ok(t as u32)

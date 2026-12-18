@@ -371,9 +371,25 @@ fn fill_ta(cx: &mut Context, ta: JSValue, vals: &[JSValue]) -> JsResult<()> {
 /// `new ArrayBuffer(byteLength, options?)`: `options.maxByteLength` makes the
 /// buffer resizable; anything else (non-object, absent, `undefined`) is fixed.
 fn ab_ctor(cx: &mut Context, this_new: JSObject, args: &[JSValue], _f: JSObject) -> JsResult<JSValue> {
-    let n = cx.to_number(arg(args, 0))?;
-    if !(0.0..=4294967295.0).contains(&n) || n.fract() != 0.0 {
-        return Err(JsError::range_err("Invalid ArrayBuffer length"));
+    // spec ToIndex(length): undefined→0, ToInteger truncates (NaN→0),
+    // negative/>cap → RangeError (ng caps at INT32_MAX: "we are currently
+    // limited to 2 GB"; fractional lengths TRUNCATE, they do not throw)
+    let n = if arg(args, 0).is_undefined() {
+        0.0
+    } else {
+        let n = cx.to_number(arg(args, 0))?;
+        if n.is_nan() {
+            0.0
+        } else {
+            crate::number::to_integer(n)
+        }
+    };
+    if !(0.0..=4294967295.0).contains(&n) {
+        return Err(JsError::range_err("invalid array index"));
+    }
+    // ng allocates at most INT32_MAX ("we are currently limited to 2 GB")
+    if n > 2147483647.0 {
+        return Err(JsError::range_err("invalid array buffer length"));
     }
     let len = n as usize;
     let mut resizable = false;
@@ -381,9 +397,21 @@ fn ab_ctor(cx: &mut Context, this_new: JSObject, args: &[JSValue], _f: JSObject)
     if let Some(op) = arg(args, 1).as_object() {
         let v = cx.get(JSValue::Object(op), JSValue::from("maxByteLength"))?;
         if !v.is_undefined() {
-            let m = crate::number::to_integer(cx.to_number(v)?);
-            if !(0.0..=4294967295.0).contains(&m) || m < len as f64 {
-                return Err(JsError::range_err("invalid array buffer max length"));
+            let m = if v.is_undefined() {
+                0.0
+            } else {
+                let mv = cx.to_number(v.clone())?;
+                if mv.is_nan() {
+                    0.0
+                } else {
+                    crate::number::to_integer(mv)
+                }
+            };
+            if !(0.0..=2147483647.0).contains(&m) {
+                return Err(JsError::range_err("invalid max array buffer length"));
+            }
+            if m < len as f64 {
+                return Err(JsError::range_err("invalid max array buffer length"));
             }
             resizable = true;
             max_byte_len = m as usize;
@@ -2120,12 +2148,19 @@ mod tests {
         assert!(same(p(&mut c, &ab, "prototype"), JSValue::Object(abp)));
         let z = buf(&mut c, 0.0);
         assert_eq!(pn(&mut c, &z, "byteLength"), 0.0);
+        // spec ToIndex: negative/>2^32-1 throw at ToIndex ("invalid array
+        // index"); fractional truncates (1.5 -> byteLength 1); above
+        // ng's 2 GB allocation cap it is "invalid array buffer length"
         let r = mk(&mut c, "ArrayBuffer", n(-1.0));
-        check(r, "RangeError", "length");
-        let r2 = mk(&mut c, "ArrayBuffer", n(1.5));
-        check(r2, "RangeError", "length");
+        check(r, "RangeError", "array index");
+        let r2 = mk(&mut c, "ArrayBuffer", JSValue::Undefined);
+        assert_eq!(pn(&mut c, &r2.unwrap(), "byteLength"), 0.0);
         let r3 = mk(&mut c, "ArrayBuffer", n(4294967296.0));
-        check(r3, "RangeError", "length");
+        check(r3, "RangeError", "array index");
+        let r4 = mk(&mut c, "ArrayBuffer", n(2147483648.0));
+        check(r4, "RangeError", "array buffer length");
+        let r5 = buf(&mut c, 1.5);
+        assert_eq!(pn(&mut c, &r5, "byteLength"), 1.0);
     }
 
     #[test]
