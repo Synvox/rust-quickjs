@@ -55,7 +55,7 @@ enum NodeKind {
     Concat(Vec<u32>),
     Alt(Vec<u32>),
     Capt { idx: u32, body: u32 },
-    Loop { body: u32, min: u32, max: u32, greedy: bool },
+    Loop { body: u32, min: u32, max: u32, greedy: bool, resets: bool },
     Backref(u32),
     Look { neg: bool, body: u32 },
 }
@@ -232,7 +232,12 @@ impl<'a> Parser<'a> {
         loop {
             match self.peek() {
                 None | Some('|') | Some(')') => break,
-                Some('(') => items.push(self.parse_group()?),
+                Some('(') => {
+                    // a group is quantifiable: `(a)+` / `(?:ab)*` — the
+                    // quantifier binds to the GROUP, not the next atom
+                    let g = self.parse_group()?;
+                    items.push(self.quantify(g)?);
+                }
                 Some('[') => {
                     let c = self.parse_class()?;
                     items.push(self.quantify(c)?);
@@ -449,9 +454,8 @@ impl<'a> Parser<'a> {
     /// `Nothing to repeat`, not a literal `{` (spec: the |{ QuantifierInputs
     /// production only rewrites a VALID quantifier when nothing precedes).
     fn quantify_with(&mut self, atom: Pid, atom_start: bool) -> Result<Pid, CompileError> {
-        if matches!(self.nodes[atom as usize].kind, NodeKind::Empty) {
-            // `()` then quantifier: still allowed as empty body
-        }
+        // an empty-body atom (`()` / `(?:)`) is quantifiable: the loop
+        // matcher guards against zero-width iterations at run time
         let kind_is_anchor = matches!(self.nodes[atom as usize].kind, NodeKind::Test(_) | NodeKind::Look { .. });
         let (min, max) = match self.peek() {
             Some('*') => {
@@ -497,13 +501,10 @@ impl<'a> Parser<'a> {
             return Err(self.err("possessive quantifiers are not supported"));
         }
         let greedy = !self.eat('?');
-        if self.peek() == Some('?') && !greedy {
-            // a third quantifier char: reject
-            if matches!(min, 0) && max == 1 {
-                // already consumed the '?' above; another quantifier here is invalid
-            }
-        }
-        Ok(self.add(NodeKind::Loop { body: atom, min, max, greedy }))
+        // the capture-clear machinery costs clones per iteration: enable it
+        // only when the quantified body actually contains capture groups
+        let resets = self.body_captures(atom);
+        Ok(self.add(NodeKind::Loop { body: atom, min, max, greedy, resets }))
     }
 
     /// Outcome of scanning `{`: a quantifier, a syntax error (`{2,1}` —
@@ -555,6 +556,17 @@ impl<'a> Parser<'a> {
             None
         } else {
             Some(v as u32)
+        }
+    }
+
+    /// does the subtree contain a (numbered) capture group?
+    fn body_captures(&self, id: u32) -> bool {
+        match &self.nodes[id as usize].kind {
+            NodeKind::Capt { idx, body } => *idx != u32::MAX || self.body_captures(*body),
+            NodeKind::Concat(v) | NodeKind::Alt(v) => v.iter().any(|&n| self.body_captures(n)),
+            NodeKind::Loop { body, .. } => self.body_captures(*body),
+            NodeKind::Look { body, .. } => self.body_captures(*body),
+            _ => false,
         }
     }
 
@@ -1366,7 +1378,7 @@ enum Rest {
 enum RestItem {
     Node(u32),
     MarkCap { slot: u32, start: usize },
-    LoopGo { id: u32, count: u32, prev_pos: usize },
+    LoopGo { id: u32, count: u32, prev_pos: usize, snap: Rc<Caps> },
 }
 
 struct Matcher<'a> {
@@ -1420,9 +1432,10 @@ impl<'a> Matcher<'a> {
                             caps[*slot as usize] = Some((*start, pos));
                             rest = next.clone();
                         }
-                        RestItem::LoopGo { id, count, prev_pos } => {
+                        RestItem::LoopGo { id, count, prev_pos, snap } => {
                             let (id, count, prev_pos) = (*id, *count, *prev_pos);
-                            return self.loop_go(id, count, prev_pos, pos, next.clone(), caps);
+                            let snap = snap.clone();
+                            return self.loop_go(id, count, prev_pos, pos, next.clone(), caps, snap);
                         }
                     }
                 }
@@ -1497,28 +1510,38 @@ impl<'a> Matcher<'a> {
                 let r = Rc::new((RestItem::MarkCap { slot: idx, start: pos }, rest));
                 self.m(body, Rest::More(r), pos, caps)
             }
-            NodeKind::Loop { body, min, max, greedy } => {
-                let (body, min, max, greedy) = (*body, *min, *max, *greedy);
-                let mk = |cnt: u32, prev: usize, exit: &Rest| {
-                    Rest::More(Rc::new((RestItem::LoopGo { id, count: cnt, prev_pos: prev }, exit.clone())))
-                };
+            NodeKind::Loop { body, min, max, greedy, resets } => {
+                let (body, min, max, greedy, resets) = (*body, *min, *max, *greedy, *resets);
+                // captures whose Capt nodes live inside the quantified body
+                // belong to the loop (ng-pinned): cleared at entry — a loop
+                // that runs zero times leaves them unset — reset again at
+                // every further iteration entry, and an iteration that ends
+                // taking nothing rolls them back to the pre-iteration state
+                // ("ab".match(/(a)(b?)*/)[1] === "b", ng / V8)
+                let mut caps0 = caps;
+                if resets {
+                    self.reset_loop_caps(body, &mut caps0);
+                }
+                let snap0 = Rc::new(caps0.clone());
                 if greedy {
                     if max >= 1 {
-                        if let Some(r) = self.m(body, mk(1, pos, &rest), pos, caps.clone()) {
+                        let mk1 = Rest::More(Rc::new((RestItem::LoopGo { id, count: 1, prev_pos: pos, snap: snap0.clone() }, rest.clone())));
+                        if let Some(r) = self.m(body, mk1, pos, caps0.clone()) {
                             return Some(r);
                         }
                     }
                     if min == 0 {
-                        return self.run(rest, pos, caps);
+                        return self.run(rest, pos, caps0);
                     }
                     None
                 } else {
                     if min == 0 {
-                        if let Some(r) = self.run(rest.clone(), pos, caps.clone()) {
+                        if let Some(r) = self.run(rest.clone(), pos, caps0.clone()) {
                             return Some(r);
                         }
                     }
-                    self.m(body, mk(1, pos, &rest), pos, caps)
+                    let mk1 = Rest::More(Rc::new((RestItem::LoopGo { id, count: 1, prev_pos: pos, snap: snap0 }, rest)));
+                    self.m(body, mk1, pos, caps0.clone())
                 }
             }
             NodeKind::Backref(raw) => {
@@ -1580,6 +1603,31 @@ impl<'a> Matcher<'a> {
         self.m(items[i], r, pos, caps)
     }
 
+    /// Unset every capture group whose `Capt` node lives inside `root`
+    /// (the quantified body of a loop). Does not descend into a nested
+    /// loop's body boundaries — V8 resets per-loop, and a nested loop's
+    /// entry clears its own captures anyway.
+    fn reset_loop_caps(&self, root: u32, caps: &mut Caps) {
+        match &self.nodes[root as usize].kind {
+            NodeKind::Capt { idx, body } => {
+                if *idx != u32::MAX && (*idx as usize) < caps.len() {
+                    caps[*idx as usize] = None;
+                }
+                self.reset_loop_caps(*body, caps);
+            }
+            NodeKind::Concat(v) | NodeKind::Alt(v) => {
+                for &n in v {
+                    self.reset_loop_caps(n, caps);
+                }
+            }
+            NodeKind::Look { body, .. } => self.reset_loop_caps(*body, caps),
+            // a nested loop owns its own entry reset; the groups around it
+            // (Capt(idx, Capt(inner))) still belong to the OUTER loop
+            NodeKind::Loop { body, .. } => self.reset_loop_caps(*body, caps),
+            _ => {}
+        }
+    }
+
     fn loop_go(
         &mut self,
         loop_id: u32,
@@ -1588,36 +1636,50 @@ impl<'a> Matcher<'a> {
         pos: usize,
         rest: Rest,
         caps: Caps,
+        snap: Rc<Caps>,
     ) -> Option<(usize, Caps)> {
         if !self.tick() {
             return None;
         }
-        let (body, min, max, greedy) = match &self.nodes[loop_id as usize].kind {
-            NodeKind::Loop { body, min, max, greedy } => (*body, *min, *max, *greedy),
+        let (body, min, max, greedy, resets) = match &self.nodes[loop_id as usize].kind {
+            NodeKind::Loop { body, min, max, greedy, resets } => (*body, *min, *max, *greedy, *resets),
             _ => unreachable!(),
         };
         let zero_width = pos == prev_pos;
         let can_more = count < max && !zero_width;
+        // an iteration that consumed nothing commits nothing: on exit its
+        // capture writes roll back to the pre-iteration snapshot
+        let exit_caps = if zero_width && resets { (*snap).clone() } else { caps.clone() };
         if greedy {
             if can_more {
-                let r = Rc::new((RestItem::LoopGo { id: loop_id, count: count + 1, prev_pos: pos }, rest.clone()));
-                if let Some(res) = self.m(body, Rest::More(r), pos, caps.clone()) {
+                let mut next_caps = caps.clone();
+                if resets {
+                    self.reset_loop_caps(body, &mut next_caps);
+                }
+                let snap = Rc::new(caps);
+                let r = Rc::new((RestItem::LoopGo { id: loop_id, count: count + 1, prev_pos: pos, snap }, rest.clone()));
+                if let Some(res) = self.m(body, Rest::More(r), pos, next_caps) {
                     return Some(res);
                 }
             }
             if count >= min {
-                return self.run(rest, pos, caps);
+                return self.run(rest, pos, exit_caps);
             }
             None
         } else {
             if count >= min {
-                if let Some(res) = self.run(rest.clone(), pos, caps.clone()) {
+                if let Some(res) = self.run(rest.clone(), pos, exit_caps.clone()) {
                     return Some(res);
                 }
             }
             if can_more {
-                let r = Rc::new((RestItem::LoopGo { id: loop_id, count: count + 1, prev_pos: pos }, rest));
-                return self.m(body, Rest::More(r), pos, caps);
+                let mut next_caps = caps.clone();
+                if resets {
+                    self.reset_loop_caps(body, &mut next_caps);
+                }
+                let snap = Rc::new(caps);
+                let r = Rc::new((RestItem::LoopGo { id: loop_id, count: count + 1, prev_pos: pos, snap }, rest));
+                return self.m(body, Rest::More(r), pos, next_caps);
             }
             None
         }
