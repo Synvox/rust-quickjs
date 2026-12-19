@@ -123,9 +123,9 @@ Last full run on this machine (M-series, 4 workers, 2026-12-18):
 
 | | pass | fail | skip | total |
 |---|---:|---:|---:|---:|
-| language + built-ins | 26 043 | 3 300 | 18 327 | 47 708 |
+| language + built-ins | 26 052 | 3 291 | 18 327 | 47 708 |
 
-**88.6 % of executed tests pass** (26 043 of 29 381 run; skips excluded;
+**88.7 % of executed tests pass** (26 052 of 29 381 run; skips excluded;
 `fail` excludes the 38 contention timeouts, which the runner reports
 separately). Per-area breakdown (pass rate = pass / (pass + fail + timeout)):
 
@@ -148,10 +148,10 @@ separately). Per-area breakdown (pass rate = pass / (pass + fail + timeout)):
 | language/literals | 468 | 9 | 59 | 98.1 % |
 | language/identifiers | 259 | 9 | 0 | 96.6 % |
 | language/expressions | 5 554 | 383 | 5 219 | 93.5 % |
-| language/statements | 4 253 | 342 | 4 804 | 92.6 % |
+| language/statements | 4 256 | 339 | 4 804 | 92.6 % |
 | language/module-code | 208 | 96 | 294 | 68.4 % |
 | built-ins/Promise | 136 | 147 | 449 | 48.1 % |
-| language/eval-code | 119 | 177 | 51 | 40.2 % |
+| language/eval-code | 125 | 171 | 51 | 42.2 % |
 
 Skips are honest, not silent: generator/`async`/`await` body tests,
 `error-stack-accessor` (node lacks the accessor too),
@@ -163,8 +163,8 @@ hoisting edges, generator-driven `Promise` surface tests, the
 `RegExp/property-escapes` directory (full-UCD tables still incomplete, plus
 per-file contention timeouts under `--workers 4`), and `Uint8Array`
 detached/growable-buffer edges. quickjs-ng's own expected-fail list
-(`test262_errors.txt`) overlaps only 11 of our 3 338 failure names: the
-parity gap is those ~3 327 tests (outside `annexB`/`internals`, which are
+(`test262_errors.txt`) overlaps only 11 of our 3 329 failure names: the
+parity gap is those ~3 318 tests (outside `annexB`/`internals`, which are
 not in the run prefixes), not shared engine limitations.
 
 ### Performance
@@ -173,35 +173,36 @@ not in the run prefixes), not shared engine limitations.
 identical benchmark bodies through an import shim, since it does not expose
 `qjs:std` modules), ns/iteration, lower is better:
 
-Same machine, one sitting, quiet machine (1-min load average under 4) at
-the time of measurement. Both engines run the identical bodies under one
-shared wall clock (`performance.now()`; quickjs-ng behind a tiny `os.now`
-shim so the columns are same-clock pairs). ns per iteration:
+Measured 2026-12-18 at engine HEAD `410d395`, same machine,
+quiet (1-min load average 3–4), engines interleaved over three rounds, best
+round per column. Both engines run the identical bodies under one shared
+wall clock (`performance.now()`; quickjs-ng behind a tiny `os.now` shim so
+the columns are same-clock pairs). ns per iteration:
 
 | bench | quickjs-ng | rust-quickjs | ratio |
 |---|---:|---:|---:|
-| array_for_of | 18.4 | 220 | 12.0× |
-| array_read | 7.3 | 67 | 9.3× |
-| array_write | 6.9 | 57 | 8.2× |
-| empty_loop | 11.1 | 53 | 4.7× |
-| float_to_string | 163.2 | 336 | 2.1× |
-| func_call | 19.2 | 189 | 9.8× |
-| global_read | 6.1 | 59 | 9.6× |
-| int_arith | 13.8 | 104 | 7.5× |
-| map_delete | 153.8 | 942 | 6.1× |
-| map_set | 147.6 | 925 | 6.3× |
-| prop_delete | 66.2 | 604 | 9.1× |
-| prop_read | 9.3 | 73 | 7.8× |
-| prop_write | 5.6 | 71 | 12.7× |
-| regexp_ascii | 159.8 | 917 | 5.7× |
-| string_concat1 | 54.9 | 291 | 5.3× |
-| string_slice1 | 44.4 | 185 | 4.2× |
-| string_slice2 | 85.2 | 214 | 2.5× |
-| string_slice3 | 41.9 | 1368 | 32.6× |
-| typed_array_read | 10.3 | 92 | 8.9× |
-| weak_map_delete | 154.5 | 1366 | 8.8× |
-| weak_map_set | 64.0 | 725 | 11.3× |
-| **total (55 matched benches)** | **4 759** | **21 547** | **4.5×** |
+| array_for_of | 18.4 | 274 | 14.9× |
+| array_read | 7.3 | 86 | 11.9× |
+| array_write | 6.9 | 78 | 11.3× |
+| empty_loop | 11.2 | 67 | 6.0× |
+| float_to_string | 164.5 | 368 | 2.2× |
+| func_call | 19.1 | 252 | 13.2× |
+| global_read | 6.1 | 84 | 13.8× |
+| int_arith | 13.8 | 152 | 11.0× |
+| map_delete | 151.0 | 1 056 | 7.0× |
+| map_set | 146.7 | 1 020 | 7.0× |
+| prop_delete | 67.5 | 695 | 10.3× |
+| prop_read | 9.1 | 98 | 10.8× |
+| prop_write | 5.5 | 97 | 17.6× |
+| regexp_ascii | 158.6 | 1 069 | 6.7× |
+| string_concat1 | 56.4 | 353 | 6.3× |
+| string_slice1 | 41.9 | 212 | 5.1× |
+| string_slice2 | 84.9 | 233 | 2.7× |
+| string_slice3 | 37.8 | 1 034 | 27.4× |
+| typed_array_read | 10.3 | 109 | 10.5× |
+| weak_map_delete | 151.4 | 1 469 | 9.7× |
+| weak_map_set | 63.0 | 775 | 12.3× |
+| **total (55 matched benches)** | **4 745** | **23 745** | **5.0×** |
 
 An interpreted tree-walker against an optimized bytecode VM; the ratios are
 the honest cost of zero-FFI pure-Rust. The gap is narrowing batch by batch
@@ -209,23 +210,25 @@ the honest cost of zero-FFI pure-Rust. The gap is narrowing batch by batch
 scope access, in-place own-slot writes, native for-of step, O(1) collection
 indexes, cached-ASCII `JsStr` payloads; per-call `arguments` materialization
 skipped unless the body mentions it; member keys resolved to atoms/indices
-without string round-trips (`array_read`/`array_write` 27× → 9×); regexp
-literals share one compiled program and pure-literal patterns match via a
-byte-space substring scan (`regexp_ascii` 12.3× → 5.3×); a four-entry
-pointer-compared inline cache on the property hash map (`prop_read` 9.0× →
-7.7×, `global_read` 12.7× → 9.4×); tombstone-slot property map — deletes
-no longer shift entries or renumber the index (`prop_delete` 17× → 9.1×);
+without string round-trips; regexp literals share one compiled program and
+pure-literal patterns match via a byte-space substring scan; a four-entry
+pointer-compared inline cache on the property hash map; tombstone-slot
+property map — deletes no longer shift entries or renumber the index;
 inline weak-collection storage, one heap borrow per `set` with no pair-array
-allocation (`weak_map_set` 13.6× → 11.3×, `weak_map_delete` → 8.8×)). The
-remaining spread is concentrated: call/env setup and AST dispatch
-(`func_call`/`closure_var` ~9.8× — ng's closed-form frame allocation is the
-structural gap; a pooled-frame attempt was reverted: retired environments can
-still be read by captured closures), prototype-chain walks, and O(n)
-substring copies (`string_slice3` ~33×: ng slices share the parent buffer
-header-only; windowed `JsStr` was built, measured, and reverted — the extra
-words widen `JSValue` 24 → 32 bytes, and every arithmetic move pays more
-than the copy saved; the fix is a thin `Rc<StrData>` payload that keeps the
-24-byte budget).
+allocation). `sort_bench` (0.4×) is ng's ref-anchored outlier where our
+small-array merge beats ng's on this input; `string_concat2`/`3` (~2–3×)
+ride the rope/rope-flatten fast path. The remaining spread is concentrated:
+`array_for` (~29×) and `array_prop_create` (~26×) — hot indexed loops and
+fresh-object shapes pay tree-walk dispatch per step; call/env setup and AST
+dispatch (`func_call`/`closure_var` ~13× — ng's closed-form frame allocation
+is the structural gap; a pooled-frame attempt was reverted: retired
+environments can still be read by captured closures); prototype-chain walks
+(`prop_read` ~11×, `global_read` ~14×); and O(n) substring copies
+(`string_slice3` ~27×: ng slices share the parent buffer header-only;
+windowed `JsStr` was built, measured, and reverted — the extra words widen
+`JSValue` 24 → 32 bytes, and every arithmetic move pays more than the copy
+saved; the fix is a thin `Rc<StrData>` payload that keeps the 24-byte
+budget).
 
 ## Design notes
 

@@ -46,7 +46,8 @@ use crate::runtime::destructure::{
     BindMode, MemberKey,
 };
 use crate::runtime::{
-    hoist_var_scope, make_function, Environment, ExecCtx, Flow, PreferredType, SlotKind, VarSlot,
+    bind_names, hoist_var_scope, make_function, nested_var_hoist, Environment, ExecCtx, Flow,
+    PreferredType, SlotKind, VarSlot,
 };
 use crate::value::{JsStr,Atom, JSValue};
 use std::cell::Cell;
@@ -1917,6 +1918,66 @@ fn direct_eval_inner(cx: &mut Context, ec: &mut ExecCtx, src: &str) -> JsResult<
     };
     if strict {
         hoist_var_scope(cx, &program.stmts, &eval_env);
+    } else {
+        // sloppy: pre-instantiate on the caller's var scope (spec
+        // EvalDeclarationInstantiation 19.2.1.3: with a non-strict caller,
+        // var bindings and function declarations land IN the caller's
+        // variable environment — `eval("x = 1; var x")` must see its own
+        // hoisted `x`, and `eval("function f(){}")` must leave `f` behind
+        // for the caller). Function closures still close over eval_env so
+        // they observe eval-local `let`s.
+        let vscope = var_scope(&ec.env);
+        // spec step 8/14 split, ng-observed: function declarations are
+        // processed in REVERSE source order; hitting a global name that
+        // cannot be redeclared (non-configurable own property, e.g. NaN)
+        // aborts the whole initialization pass — silently (ng), and none of
+        // the functions get created.
+        let mut fns: Vec<&crate::ast::FunctionDef> = Vec::new();
+        let mut vars: Vec<&VarDeclarator> = Vec::new();
+        for st in &program.stmts {
+            match st {
+                Stmt::Var { decls, kind: VarKind::Var, .. } => vars.extend(decls.iter()),
+                Stmt::FunctionDef(f) => fns.push(f),
+                _ => nested_var_hoist(cx, st, &vscope),
+            }
+        }
+        for d in &vars {
+            for n in bind_names(&d.target) {
+                vscope.ensure_binding(cx, &n, false, JSValue::Undefined);
+            }
+        }
+        if !vscope.is_global || {
+            let mut ok = true;
+            for f in fns.iter().rev() {
+                if let Some(n) = &f.name {
+                    let gk = crate::object::PropKey::from_atom(n.clone());
+                    // CanDeclareGlobalFunction (spec 18.2.1.5): an existing
+                    // own non-configurable property blocks creation unless
+                    // it is writable DATA (then the value updates and the
+                    // attributes stay). Accessors and frozen data throw.
+                    let blocked = cx
+                        .find_own(cx.realm().global, &gk)
+                        .map(|(_, p)| {
+                            let f = p.flags();
+                            !f.configurable
+                                && !(f.writable && matches!(p, crate::object::Prop::Data { .. }))
+                        })
+                        .unwrap_or(false);
+                    if blocked {
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+            ok
+        } {
+            for f in &fns {
+                if let Some(n) = &f.name {
+                    let fv = make_function(cx, f, eval_env.clone());
+                    vscope.ensure_binding(cx, n, true, fv);
+                }
+            }
+        }
     }
     let mut ec2 = ExecCtx::new(eval_env, ec.this.clone());
     ec2.in_strict = strict;

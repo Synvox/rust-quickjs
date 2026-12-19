@@ -1022,7 +1022,7 @@ pub fn hoist_var_scope(cx: &mut Context, stmts: &[Stmt], env: &Rc<Environment>) 
     }
 }
 
-fn nested_var_hoist(cx: &mut Context, st: &Stmt, env: &Rc<Environment>) {
+pub(crate) fn nested_var_hoist(cx: &mut Context, st: &Stmt, env: &Rc<Environment>) {
     match st {
         Stmt::Block(b) => hoist_var_scope(cx, &b.stmts, env),
         Stmt::If { then, els, .. } => {

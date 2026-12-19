@@ -72,7 +72,25 @@ Drive the pure-Rust QuickJS port (`/Users/ryanallred/Projects/quickjs-rust-port/
   commit (+HANDOFF), push, refresh fvBASE from v51 minus pe dir
   (pe tracked in /tmp/pe_dir_fails.txt, re-track from v51).
 
-## EVAL fd-FLAG MODEL (UNCOMMITTED: ast.rs object.rs parser.rs runtime/{eval,mod}.rs builtins/function.rs; dir gate v-evg2 RUNNING)
+## SLOPPY DIRECT-EVAL PRE-INSTANTIATION (UNCOMMITTED: runtime/eval.rs, mod.rs
+  nested_var_hoist pub(crate); eval-code dir +6 fixed NEW=0; v58 RUNNING)
+- sloppy direct eval now DOES EvalDeclarationInstantiation on the caller's
+  var scope: var names pre-ensured (fixes `eval("x=1; var x")` reaching
+  past its own hoisted binding - 6 var-env-* tests fixed), then function
+  decls in REVERSE order CanDeclareGlobalFunction-checked: a blocked global
+  (non-configurable non-writable-data own prop, e.g. NaN) ABORTS the whole
+  fn-init pass SILENTLY (ng-observed; spec says TypeError; non-definable-
+  function-with-function pinned this at ng). Writable-data globals pass the
+  check and keep attrs (var-env-func-init-global-update-non-configurable).
+- test262 canon (var-env-func-non-strict): function decls DO leak to caller
+  varEnv; ng says undefined - ng DEVIATES here, we follow test262.
+- perf table RE-MEASURED 2026-12-18 @410d395: 55 matched, ng 4 745 vs ours
+  23 745 = 5.0x (was 4.5x; ours regressed ~10% on array/prop loops,
+  ng stable; interleaved 3 rounds, min-of-runs; stability median dev 2%).
+- README compliance table committed in 410d395; PERF table edit is
+  UNCOMMITTED working-tree (land it with the eval-hoist batch).
+
+ (UNCOMMITTED: ast.rs object.rs parser.rs runtime/{eval,mod}.rs builtins/function.rs; dir gate v-evg2 RUNNING)
 - ng's direct-eval seeds = CALLER FD flags (quickjs.c ~38674 direct eval
   copies super_call/super/arguments/new_target from the caller function-def).
   Field-init fd: arguments=false super_call=false super=true home=base,
