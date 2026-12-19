@@ -557,6 +557,10 @@ pub struct FnBody {
     /// the `func_call` profile). Over-true is safe; under-true would break
     /// code, and the whole-body Debug render cannot miss a mention.
     pub needs_arguments: bool,
+    /// captured at DEFINITION time (ng arrows copy the parent fd): TRUE for
+    /// arrows defined inside a field initializer / static block — direct eval
+    /// called from the invoked body then seeds `arguments`/`super()` closed
+    pub in_field: bool,
 }
 
 /// Function payload flavors.

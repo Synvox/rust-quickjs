@@ -660,7 +660,7 @@ struct WorkerHandle {
     join: Option<std::thread::JoinHandle<()>>,
 }
 
-fn parent_main(root: PathBuf, prefixes: Vec<String>, limit: usize, nworkers: usize) {
+fn parent_main(root: PathBuf, prefixes: Vec<String>, limit: usize, nworkers: usize, by_area: bool) {
     let conf = Arc::new(load_conf_features(&root));
     let t0 = Instant::now();
     let all = collect_tests(&root, &prefixes);
@@ -675,6 +675,8 @@ fn parent_main(root: PathBuf, prefixes: Vec<String>, limit: usize, nworkers: usi
     let timeouts = Arc::new(AtomicUsize::new(0));
     let failures: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
     let skips: Arc<Mutex<HashMap<String, usize>>> = Arc::new(Mutex::new(HashMap::new()));
+    // per-area [pass, fail, timeout] tallies (--by-area report rows)
+    let areas: Arc<Mutex<HashMap<String, [usize; 4]>>> = Arc::new(Mutex::new(HashMap::new()));
     let alive = Arc::new(AtomicBool::new(true));
     let me = std::env::current_exe().expect("current_exe");
     let root_s = root.to_string_lossy().to_string();
@@ -690,6 +692,7 @@ fn parent_main(root: PathBuf, prefixes: Vec<String>, limit: usize, nworkers: usi
         let timeouts = timeouts.clone();
         let failures = failures.clone();
         let skips = skips.clone();
+        let areas = areas.clone();
         let tests = tests.clone();
         let alive = alive.clone();
         let me = me.clone();
@@ -774,12 +777,15 @@ fn parent_main(root: PathBuf, prefixes: Vec<String>, limit: usize, nworkers: usi
                             let rest = p.next().unwrap_or("FAIL ?");
                             if rest == "PASS" {
                                 pass.fetch_add(1, Ordering::Relaxed);
+                                bump_area(&areas, &rel, 0);
                             } else if let Some(reason) = rest.strip_prefix("SKIP ") {
                                 skipn.fetch_add(1, Ordering::Relaxed);
+                                bump_area(&areas, &rel, 3);
                                 let key = reason.split_whitespace().next().unwrap_or(reason).to_string();
                                 *skips.lock().unwrap().entry(key).or_default() += 1;
                             } else {
                                 failn.fetch_add(1, Ordering::Relaxed);
+                                bump_area(&areas, &rel, 1);
                                 let detail = rest.strip_prefix("FAIL ").unwrap_or(rest);
                                 failures.lock().unwrap().push(format!("{} :: {}", rel, detail));
                             }
@@ -801,6 +807,7 @@ fn parent_main(root: PathBuf, prefixes: Vec<String>, limit: usize, nworkers: usi
                 if died {
                     if let Some(rel) = stuck {
                         timeouts.fetch_add(1, Ordering::Relaxed);
+                        bump_area(&areas, &rel, 2);
                         failures.lock().unwrap().push(format!("{} :: TIMEOUT", rel));
                     }
                     killed_this = true;
@@ -844,6 +851,17 @@ fn parent_main(root: PathBuf, prefixes: Vec<String>, limit: usize, nworkers: usi
         total_found,
         secs
     );
+    if by_area {
+        let mut rows: Vec<_> = areas.lock().unwrap().iter().map(|(k, v)| (k.clone(), *v)).collect();
+        rows.sort();
+        for (k, v) in rows {
+            let run = v[0] + v[1] + v[2];
+            if run == 0 {
+                continue;
+            }
+            println!("AREA {} {} {} {} {} {:.1}", k, v[0], v[1], v[2], v[3], (v[0] as f64) * 100.0 / run as f64);
+        }
+    }
     let mut sk: Vec<_> = skips.lock().unwrap().iter().map(|(k, v)| (v.clone(), k.clone())).collect();
     sk.sort_by_key(|x| std::cmp::Reverse(x.0));
     for (c, k) in sk.iter().take(20) {
@@ -905,11 +923,22 @@ fn worker_main(root: PathBuf) {
 
 // ————————————————————————— main —————————————————————————
 
+/// tally a test result into its area bucket (first two path segments).
+fn bump_area(areas: &std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, [usize; 4]>>>, rel: &str, slot: usize) {
+    let mut it = rel.split('/');
+    let a = it.next().unwrap_or("");
+    let b = it.next().unwrap_or("");
+    let key = if b.is_empty() { a.to_string() } else { format!("{}/{}", a, b) };
+    let mut g = areas.lock().unwrap();
+    g.entry(key).or_insert([0, 0, 0, 0])[slot] += 1;
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut prefixes: Vec<String> = Vec::new();
     let mut limit = 0usize;
     let mut workers = 0usize;
+    let mut by_area = false;
     let mut worker = false;
     let mut i = 0;
     while i < args.len() {
@@ -923,6 +952,7 @@ fn main() {
                 i += 1;
                 workers = args.get(i).and_then(|s| s.parse().ok()).unwrap_or(0);
             }
+            "--by-area" => by_area = true,
             other => prefixes.push(other.to_string()),
         }
         i += 1;
@@ -948,6 +978,6 @@ fn main() {
             .expect("spawn worker thread");
         let _ = h.join();
     } else {
-        parent_main(root, prefixes, limit, workers);
+        parent_main(root, prefixes, limit, workers, by_area);
     }
 }

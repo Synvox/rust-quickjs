@@ -57,6 +57,10 @@ pub enum Expr {
     /// everywhere else.
     Assign { target: Box<AssignTarget>, op: AssignOp, value: Box<Expr>, loc: Loc, lhs_paren: bool },
     Cond { cond: Box<Expr>, cons: Box<Expr>, alt: Box<Expr>, loc: Loc },
+    /// class FIELD INITIALIZER value (parser-wrapped): the evaluator runs
+    /// the initializer in ng's field function-def context — `new.target`
+    /// reads undefined, direct eval seeds `arguments`/`super()` as closed
+    FieldInit { init: Box<Expr>, loc: Loc },
     Call { callee: Box<Expr>, args: Vec<CallArg>, optional: bool, loc: Loc },
     New { callee: Box<Expr>, args: Vec<CallArg>, loc: Loc },
     Member { obj: Box<Expr>, prop: MemberProp, computed: bool, optional: bool, loc: Loc },

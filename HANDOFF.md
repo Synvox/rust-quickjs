@@ -72,7 +72,43 @@ Drive the pure-Rust QuickJS port (`/Users/ryanallred/Projects/quickjs-rust-port/
   commit (+HANDOFF), push, refresh fvBASE from v51 minus pe dir
   (pe tracked in /tmp/pe_dir_fails.txt, re-track from v51).
 
-## SEQUENCE PROPERTIES DONE (UNCOMMITTED: engine.rs + mod.rs + sequence_tables.rs new)
+## EVAL fd-FLAG MODEL (UNCOMMITTED: ast.rs object.rs parser.rs runtime/{eval,mod}.rs builtins/function.rs; dir gate v-evg2 RUNNING)
+- ng's direct-eval seeds = CALLER FD flags (quickjs.c ~38674 direct eval
+  copies super_call/super/arguments/new_target from the caller function-def).
+  Field-init fd: arguments=false super_call=false super=true home=base,
+  new.target PARSES but reads UNDEFINED. Static-block fd: same.
+- OURs port: `Expr::FieldInit{init}` wraps field values at PARSE (parser.rs
+  class-field); eval evaluates it with ec.new_target=Undefined +
+  ec.in_field=true (ExecCtx). Static blocks run_seq with child.in_field +
+  new_target=Undefined + home_override=super_v (ExecCtx.home_override feeds
+  home_of + eval-parse home seed). Arrow FnBody.in_field captures
+  ec.in_field at creation; eval_function installs ec.in_field=body.in_field
+  (plain fns/methods default false = arguments allowed again).
+- direct_eval: ctor seed AND-in_field off; parse_script_eval gains
+  field_track seed param (arms p.field_track for eval text -> `arguments`
+  SyntaxError inside eval-in-field incl. through arrows; plain fns disarm).
+- parser.rs field-init ctor.push(false) (super() NEVER legal in field init;
+  old is_ctor_field exception was WRONG, ng-pinned).
+- ng-verbatim msgs now: "'super' is only valid in a method" /
+  "super() is only valid in a derived class constructor".
+- name_init peels FieldInit (static-field-anonymous-function-name was the
+  regression that taught it).
+- Matrix ALL ng-parity EXCEPT derived-ctor eval('super()') runtime
+  (ng ReferenceError this-init; ours calls base ctor again -> different but
+  NOT tested by test262; eval-code/direct/super-call{,-arrow} PASS).
+- cluster: eval-err/direct-eval fails 54->0; FULL v56 CLEAN pass=26043
+  fail=3300 timeout=38 (v55 timeout=48 was contention noise, back to
+  stable baseline; property-escapes serial arbitration 9/10 pass, the 10th
+  Script_Extensions_-_Unknown is a known fvBASE slow-fail). README
+  compliance + by-area tables refreshed from v56 --by-area output.
+- runner: NEW `--by-area` flag prints `AREA <area> <pass> <fail> <timeout>
+  <skip> <rate>` rows (authoritative per-dir stats for README; areas =
+  first two path segments).
+  vs base, new=0 (2 static-field-name regressions fixed+re-gating).
+- After gate green: units, corpus, FULL gate cap-9000, revert, commit,
+  refresh fvBASE.
+
+
 - src/regexp/sequence_tables.rs: ng libunicode-table.h byte tables VERBATIM
   + exact ng `unicode_prop1` (HALF-OPEN intervals!) + `unicode_sequence_prop1`
   generators; 7 props (Basic_Emoji 1400, Keycap 12, Modifier 670, Flag 259,

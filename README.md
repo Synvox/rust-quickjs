@@ -119,44 +119,53 @@ unsupported `features:` tokens (per the Known-gaps list) skip by name. The
 runner's `--limit N` truncates the discovered list (use with care when
 diffing failure sets).
 
-Last full run on this machine (M-series, 8 workers):
+Last full run on this machine (M-series, 4 workers, 2026-12-18):
 
 | | pass | fail | skip | total |
 |---|---:|---:|---:|---:|
-| language + built-ins | 23 522 | 5 815 | 18 327 | 47 708 |
+| language + built-ins | 26 043 | 3 300 | 18 327 | 47 708 |
 
-**80.1 % of executed tests pass** (23 522 of 29 381 run; skips excluded).
-Per-area breakdown (pass rate = pass / (pass + fail + timeout)):
+**88.6 % of executed tests pass** (26 043 of 29 381 run; skips excluded;
+`fail` excludes the 38 contention timeouts, which the runner reports
+separately). Per-area breakdown (pass rate = pass / (pass + fail + timeout)):
 
 | area | pass | fail | skip | pass rate |
 |---|---:|---:|---:|---:|
+| built-ins/Proxy | 273 | 0 | 38 | 100.0 % |
 | built-ins/Math | 303 | 9 | 15 | 97.1 % |
-| built-ins/Date | 571 | 28 | 11 | 95.3 % |
-| language/literals | 452 | 25 | 59 | 94.8 % |
-| built-ins/Object | 3 102 | 293 | 16 | 91.4 % |
-| language/expressions | 5 401 | 536 | 5 219 | 91.0 % |
-| built-ins/Set | 334 | 45 | 3 | 88.1 % |
-| language/statements | 3 789 | 804 | 4 804 | 82.5 % |
+| built-ins/Date | 573 | 26 | 11 | 95.7 % |
+| built-ins/RegExp | 1 770 | 94 | 12 | 95.0 % |
+| built-ins/String | 1 145 | 72 | 6 | 94.1 % |
+| built-ins/Object | 3 103 | 292 | 16 | 91.4 % |
+| built-ins/Set | 349 | 31 | 3 | 91.8 % |
+| built-ins/Array | 2 599 | 372 | 110 | 87.5 % |
 | built-ins/Number | 273 | 64 | 3 | 81.0 % |
-| built-ins/Array | 2 367 | 587 | 110 | 80.1 % |
-| built-ins/Function | 376 | 97 | 36 | 79.5 % |
+| built-ins/Function | 378 | 95 | 36 | 79.9 % |
 | built-ins/Iterator | 492 | 151 | 41 | 76.5 % |
-| built-ins/String | 904 | 311 | 6 | 74.4 % |
-| built-ins/DataView | 306 | 109 | 145 | 73.7 % |
-| built-ins/RegExp | 969 | 892 | 12 | 52.1 % |
-| built-ins/TypedArray | 296 | 664 | 493 | 30.8 % |
+| built-ins/DataView | 307 | 108 | 145 | 74.0 % |
+| built-ins/TypedArrayConstructors | 276 | 98 | 364 | 73.8 % |
+| built-ins/TypedArray | 626 | 334 | 493 | 65.2 % |
+| language/literals | 468 | 9 | 59 | 98.1 % |
+| language/identifiers | 259 | 9 | 0 | 96.6 % |
+| language/expressions | 5 554 | 383 | 5 219 | 93.5 % |
+| language/statements | 4 253 | 342 | 4 804 | 92.6 % |
+| language/module-code | 208 | 96 | 294 | 68.4 % |
+| built-ins/Promise | 136 | 147 | 449 | 48.1 % |
+| language/eval-code | 119 | 177 | 51 | 40.2 % |
 
 Skips are honest, not silent: generator/`async`/`await` body tests,
 `error-stack-accessor` (node lacks the accessor too),
 `explicit-resource-management` statements, BigInt, shadow realms, and every
 `features:` token the engine does not implement are skipped by name, never
-counted as passes. Remaining failures cluster in the same documented gaps
-(`v`-mode set operators, `RegExp` lookbehind, generator/`async` bodies,
-Unicode property escapes — the 452-test `RegExp/property-escapes` directory
-needs the full UCD tables) plus spec-edge descriptor-ordering tests still
-under triage. quickjs-ng's own expected-fail list (`test262_errors.txt`)
-overlaps only 16 of our 5 815 failures: the parity gap is those 5 799
-tests plus `annexB`/`internals` (393/659), not shared engine limitations.
+counted as passes. The remaining failures cluster in the documented gaps:
+generator/`async` bodies, `language/eval-code` indirect-eval var/function
+hoisting edges, generator-driven `Promise` surface tests, the
+`RegExp/property-escapes` directory (full-UCD tables still incomplete, plus
+per-file contention timeouts under `--workers 4`), and `Uint8Array`
+detached/growable-buffer edges. quickjs-ng's own expected-fail list
+(`test262_errors.txt`) overlaps only 11 of our 3 338 failure names: the
+parity gap is those ~3 327 tests (outside `annexB`/`internals`, which are
+not in the run prefixes), not shared engine limitations.
 
 ### Performance
 

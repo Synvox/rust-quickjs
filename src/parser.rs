@@ -102,7 +102,7 @@ impl Drop for DepthGuard {
 
 /// Parse a whole script (sloppy unless a `"use strict"` prologue appears).
 pub fn parse_script(cx: &mut Context, src: &str) -> JsResult<Program> {
-    parse_script_seeded(cx, src, false, false, false, false, &[])
+    parse_script_seeded(cx, src, false, false, false, false, &[], false)
 }
 
 /// Direct-eval parse: the code runs inside the CALLER's function frame, so
@@ -112,11 +112,11 @@ pub fn parse_script(cx: &mut Context, src: &str) -> JsResult<Program> {
 /// stacks are pre-seeded with the caller's actual permission: `home` = the
 /// caller has a [[HomeObject]] (method / field initializer / static block),
 /// `ctor` = the caller is a derived constructor body.
-pub fn parse_script_eval(cx: &mut Context, src: &str, home: bool, ctor: bool, nt: bool, inherit_strict: bool, priv_seed: &[Atom]) -> JsResult<Program> {
-    parse_script_seeded(cx, src, home, ctor, nt, inherit_strict, priv_seed)
+pub fn parse_script_eval(cx: &mut Context, src: &str, home: bool, ctor: bool, nt: bool, inherit_strict: bool, priv_seed: &[Atom], field_track: bool) -> JsResult<Program> {
+    parse_script_seeded(cx, src, home, ctor, nt, inherit_strict, priv_seed, field_track)
 }
 
-fn parse_script_seeded(cx: &mut Context, src: &str, home: bool, ctor: bool, nt: bool, inherit_strict: bool, priv_seed: &[Atom]) -> JsResult<Program> {
+fn parse_script_seeded(cx: &mut Context, src: &str, home: bool, ctor: bool, nt: bool, inherit_strict: bool, priv_seed: &[Atom], field_track: bool) -> JsResult<Program> {
     let toks = tokenize(src)?;
     let cx_strict = cx.strict;
     let mut p = Parser::new(cx, toks);
@@ -124,6 +124,10 @@ fn parse_script_seeded(cx: &mut Context, src: &str, home: bool, ctor: bool, nt: 
     p.home.push(home);
     p.ctor.push(ctor);
     p.nt_ok = nt;
+    // eval text inside a field initializer / static block: ng's field fd
+    // closes `arguments` (and arrows inherit it) — arm the early-error
+    // analysis for the whole eval text; plain functions below disarm
+    p.field_track = field_track;
     // eval/script goal: a top-level `return` is an early SyntaxError (ng:
     // "return not in a function"); function-like bodies clear the flag
     p.no_return = true;
@@ -2905,7 +2909,7 @@ impl<'a> Parser<'a> {
     fn require_super_member(&self, loc: Loc) -> JsResult<()> {
         match self.home.last() {
             Some(true) => Ok(()),
-            _ => Err(self.syn_at("'super' is only valid in a method or field initializer", loc)),
+            _ => Err(self.syn_at("'super' is only valid in a method", loc)),
         }
     }
 
@@ -2914,7 +2918,7 @@ impl<'a> Parser<'a> {
     fn require_super_call(&self, loc: Loc) -> JsResult<()> {
         match self.ctor.last() {
             Some(true) => Ok(()),
-            _ => Err(self.syn_at("'super(...)' is only valid in a derived constructor", loc)),
+            _ => Err(self.syn_at("super() is only valid in a derived class constructor", loc)),
         }
     }
 
@@ -3398,8 +3402,10 @@ impl<'a> Parser<'a> {
         // [[HomeObject]] (spec FieldDefinition): `super.x` reads the base
         // class (node-pinned), `super()` is permitted only in a DERIVED
         // constructor's fields, plain functions below it close both.
+        // ng field fd: `super()` is NEVER legal in a field initializer
+        // (the `is_ctor_field` exception was wrong; ng-pinned)
         self.home.push(true);
-        self.ctor.push(is_ctor_field && self.cur_derived);
+        self.ctor.push(false);
         // arm the field-initializer early-error analysis while parsing the
         // init expression (bare `arguments` is a SyntaxError there; a
         // nested plain function disarms, a nested class re-arms)
@@ -3410,6 +3416,10 @@ impl<'a> Parser<'a> {
         self.field_track = saved_ft;
         self.home.pop();
         self.ctor.pop();
+        // wrap the value in a FieldInit marker: the EVALUATOR runs it in
+        // ng's field function-def context (`new.target` undefined, direct
+        // eval seeds `arguments`/`super()` closed)
+        let init = init.map(|e| Expr::FieldInit { init: Box::new(e), loc });
         if let Some(e) = &init {
             // Early errors for FieldDefinition (spec 15.7.7 + 10.2.1.3):
             // field initializers are anonymous functions that may not contain
@@ -3570,6 +3580,7 @@ fn mentions_forbidden_field(e: &Expr, in_fn: bool) -> bool {
         // stays illegal inside it
         Expr::Arrow(f, _) => fn_forbidden(f, in_fn),
         Expr::Function(f, _) => fn_forbidden(f, true),
+        Expr::FieldInit { init, .. } => mentions_forbidden_field(init, false),
         // a nested class has its own element scoping: not descended (deep)
         Expr::Class(_, _) => false,
         // brand check: only the object operand can mention forbidden names
@@ -3620,7 +3631,7 @@ fn assign_target_forbidden(t: &AssignTarget, in_fn: bool) -> bool {
 fn first_loc(e: &Expr) -> Loc {
     match e {
         Expr::Bool(_, l) | Expr::Number(_, l) | Expr::Str(_, l) | Expr::Null(l) | Expr::Ident(_, l) | Expr::This(l) | Expr::Super(l) | Expr::NewTarget(l) => *l,
-        Expr::Array { loc, .. } | Expr::Object { loc, .. } | Expr::Seq(_, loc) | Expr::Unary { loc, .. } | Expr::Update { loc, .. } | Expr::Binary { loc, .. } | Expr::Logical { loc, .. } | Expr::Assign { loc, .. } | Expr::Cond { loc, .. } | Expr::Call { loc, .. } | Expr::New { loc, .. } | Expr::Member { loc, .. } | Expr::Template { loc, .. } | Expr::RegExp { loc, .. } | Expr::Arrow(_, loc) | Expr::Function(_, loc) | Expr::Class(_, loc) | Expr::Yield { loc, .. } | Expr::Await(_, loc) | Expr::ImportCall(_, _, loc) | Expr::BrandCheck(_, _, loc) => *loc,
+        Expr::Array { loc, .. } | Expr::Object { loc, .. } | Expr::Seq(_, loc) | Expr::Unary { loc, .. } | Expr::Update { loc, .. } | Expr::Binary { loc, .. } | Expr::Logical { loc, .. } | Expr::Assign { loc, .. } | Expr::Cond { loc, .. } | Expr::FieldInit { loc, .. } | Expr::Call { loc, .. } | Expr::New { loc, .. } | Expr::Member { loc, .. } | Expr::Template { loc, .. } | Expr::RegExp { loc, .. } | Expr::Arrow(_, loc) | Expr::Function(_, loc) | Expr::Class(_, loc) | Expr::Yield { loc, .. } | Expr::Await(_, loc) | Expr::ImportCall(_, _, loc) | Expr::BrandCheck(_, _, loc) => *loc,
     }
 }
 
@@ -4417,6 +4428,7 @@ impl DeclCheck {
                     self.expr(x, stack);
                 }
             }
+            Expr::FieldInit { init, .. } => self.expr(init, stack),
             Expr::Call { callee, args, .. } | Expr::New { callee, args, .. } => {
                 self.expr(callee, stack);
                 for a in args {

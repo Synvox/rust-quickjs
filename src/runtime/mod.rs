@@ -434,6 +434,14 @@ pub struct ExecCtx {
     pub is_async: bool,
     /// active labeled loops (innermost last)
     pub labels: Vec<Option<Atom>>,
+    /// [[HomeObject]] override for static-block bodies (no enclosing method
+    /// frame exists; the block's `super.x` reads the class's base)
+    pub home_override: Option<JSObject>,
+    /// inside a class field initializer / static block evaluation: ng's
+    /// field/static function-def context — `new.target` reads undefined and
+    /// direct eval seeds `arguments`/`super()` as closed (plain function
+    /// invocations open a fresh frame where this is false again)
+    pub in_field: bool,
     /// shared completion-value slot (quickjs `eval_ret`, one per function
     /// frame): expression statements write it; `if`/loop/`switch`/`with`
     /// heads reset it to undefined; loops/switch/labeled blocks complete
@@ -444,7 +452,7 @@ pub struct ExecCtx {
 
 impl ExecCtx {
     pub fn new(env: Rc<Environment>, this: JSValue) -> ExecCtx {
-        ExecCtx { env, this, new_target: JSValue::Undefined, cur_func: None, in_strict: false, is_generator: false, is_async: false, labels: Vec::new(), eval_ret: Rc::new(RefCell::new(JSValue::Undefined)) }
+        ExecCtx { env, this, new_target: JSValue::Undefined, cur_func: None, in_strict: false, is_generator: false, is_async: false, labels: Vec::new(), home_override: None, in_field: false, eval_ret: Rc::new(RefCell::new(JSValue::Undefined)) }
     }
 }
 
@@ -1121,6 +1129,8 @@ fn key_atom(k: &crate::ast::PropKey) -> Option<&Atom> {
 pub fn make_function(cx: &mut Context, def: &crate::ast::FunctionDef, env: Rc<Environment>) -> JSValue {
     let body = FnBody {
         needs_arguments: def.needs_arguments,
+        // a plain function opens a fresh fd (arguments allowed)
+        in_field: false,
         params: def.params.clone(),
         body: def.body.clone(),
         is_arrow: def.is_arrow,

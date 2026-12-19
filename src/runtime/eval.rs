@@ -399,6 +399,12 @@ fn eval_var(cx: &mut Context, ec: &mut ExecCtx, decls: &[VarDeclarator], kind: V
 /// created elsewhere or the node is opaque) — pinned by test262's `xCover`
 /// assertions. Non-functions and already-named functions are untouched.
 pub(crate) fn name_init(cx: &mut Context, init: &Expr, v: &JSValue, name: &str) {
+    // peek through the FieldInit marker (field values name like any other
+    // NamedEvaluation target)
+    let init = match init {
+        Expr::FieldInit { init, .. } => init.as_ref(),
+        other => other,
+    };
     let nameable = match init {
         Expr::Function(f, _) => f.name.is_none(),
         Expr::Arrow(f, _) => f.name.is_none(),
@@ -916,6 +922,16 @@ fn eval_expr_link_inner(cx: &mut Context, ec: &mut ExecCtx, e: &Expr) -> JsResul
         // bare `super`: the base constructor bound in derived-class ctor envs
         Expr::Super(_) => ec.env.get(cx, &Atom::from("super")),
         Expr::NewTarget(_) => Ok(ec.new_target.clone()),
+        Expr::FieldInit { init, .. } => {
+            // ng field-init fd: `new.target` parses but reads undefined;
+            // direct eval inside seeds `arguments`/`super()` closed
+            let saved_nt = std::mem::replace(&mut ec.new_target, JSValue::Undefined);
+            let saved_f = std::mem::replace(&mut ec.in_field, true);
+            let r = eval_expr(cx, ec, init);
+            ec.new_target = saved_nt;
+            ec.in_field = saved_f;
+            r
+        }
         Expr::Array { items, .. } => eval_array_literal(cx, ec, items),
         Expr::Object { props, .. } => eval_object_literal(cx, ec, props),
         Expr::Seq(v, _) => {
@@ -1061,6 +1077,9 @@ fn eval_expr_link_inner(cx: &mut Context, ec: &mut ExecCtx, e: &Expr) -> JsResul
 fn new_arrow(cx: &mut Context, ec: &ExecCtx, def: &crate::ast::FunctionDef) -> JSValue {
     let body = FnBody {
         needs_arguments: false,
+        // ng: an arrow's fd copies the defining scope (a field-init arrow
+        // keeps `arguments` closed for direct eval called from its body)
+        in_field: ec.in_field,
         params: def.params.clone(),
         body: def.body.clone(),
         is_arrow: true,
@@ -1861,11 +1880,17 @@ fn direct_eval_inner(cx: &mut Context, ec: &mut ExecCtx, src: &str) -> JsResult<
     // direct eval inherits the caller's function context: `super.x` is legal
     // when the caller has a [[HomeObject]], `super()` when the caller is a
     // derived constructor (its env binds the `super` const)
-    let home = ec.cur_func.and_then(|f| match cx.heap.get(f) {
-        Some(ObjectData::Function { func, .. }) => func.home,
-        _ => None,
-    }).is_some();
-    let ctor = ec.env.has(cx, &Atom::from("super"));
+    let home = ec.home_override.is_some()
+        || ec.cur_func.and_then(|f| match cx.heap.get(f) {
+            Some(ObjectData::Function { func, .. }) => func.home,
+            _ => None,
+        }).is_some();
+    // ng copies the CALLER fd flags into the eval compile; a field
+    // initializer / static block runs in an fd WITHOUT super()/arguments
+    // permission, so eval text there rejects both as SyntaxError before it
+    // executes, and `new.target` reads undefined
+    let in_field = ec.in_field;
+    let ctor = ec.env.has(cx, &Atom::from("super")) && !in_field;
     // direct eval inherits the caller's strictness (spec 19.2.1.1): a
     // zero-led octal in the eval'd source is a SyntaxError there already
     let inherit = ec.in_strict || cx.strict;
@@ -1878,7 +1903,10 @@ fn direct_eval_inner(cx: &mut Context, ec: &mut ExecCtx, src: &str) -> JsResult<
     // name NO enclosing class declared stays a SyntaxError)
     let mut priv_seed: Vec<Atom> = Vec::new();
     ec.env.priv_seed(&mut priv_seed);
-    let program = crate::parser::parse_script_eval(cx, src, home, ctor, ec.env.nt_ok.get(), inherit, &priv_seed)?;
+    // field/static-block eval: `new.target` PARSES (ng field fd
+    // new_target_allowed=true) and reads undefined — the static-block frame
+    // has no nt_ok env flag, so seed it from in_field
+    let program = crate::parser::parse_script_eval(cx, src, home, ctor, ec.env.nt_ok.get() || in_field, inherit, &priv_seed, in_field)?;
     let strict = program.strict || ec.in_strict;
     // sloppy: child of caller, non-var-scope so `var` finds the caller scope;
     // strict: isolated fresh var scope
@@ -1893,6 +1921,7 @@ fn direct_eval_inner(cx: &mut Context, ec: &mut ExecCtx, src: &str) -> JsResult<
     let mut ec2 = ExecCtx::new(eval_env, ec.this.clone());
     ec2.in_strict = strict;
     ec2.new_target = ec.new_target.clone();
+    ec2.in_field = in_field;
     // eval'd code runs in the *caller's* function frame (quickjs): `home`
     // (`super`), strictness and the frame-name for stack rows carry over.
     ec2.cur_func = ec.cur_func.clone();
@@ -1978,6 +2007,9 @@ fn eval_super_call(cx: &mut Context, ec: &mut ExecCtx, args: &[CallArg], call_lo
 }
 
 fn home_of(cx: &Context, ec: &ExecCtx) -> JsResult<JSObject> {
+    if let Some(h) = ec.home_override {
+        return Ok(h);
+    }
     ec.cur_func
         .and_then(|f| match cx.heap.get(f) {
             Some(ObjectData::Function { func, .. }) => func.home,
@@ -2312,6 +2344,7 @@ fn eval_class(cx: &mut Context, ec: &mut ExecCtx, c: &ClassDecl) -> JsResult<JSV
     let needs_args = crate::parser::needs_arguments_block(&ctor_body_blk);
     let body = Rc::new(FnBody {
         needs_arguments: needs_args,
+        in_field: false,
         params,
         body: ctor_body_blk,
         is_arrow: false,
@@ -2437,6 +2470,9 @@ fn eval_class(cx: &mut Context, ec: &mut ExecCtx, c: &ClassDecl) -> JsResult<JSV
             ClassElementKind::StaticInit(b) => {
                 let mut child = mec.clone();
                 child.this = ctor.clone();
+                child.in_field = true;
+                child.new_target = JSValue::Undefined;
+                child.home_override = super_v.as_object();
                 run_seq(cx, &mut child, &b.stmts)?;
             }
         }
@@ -2479,6 +2515,9 @@ fn eval_class(cx: &mut Context, ec: &mut ExecCtx, c: &ClassDecl) -> JsResult<JSV
             ClassElementKind::StaticInit(b) => {
                 let mut child = mec.clone();
                 child.this = ctor.clone();
+                child.in_field = true;
+                child.new_target = JSValue::Undefined;
+                child.home_override = super_v.as_object();
                 run_seq(cx, &mut child, &b.stmts)?;
             }
             _ => {}
@@ -2674,6 +2713,9 @@ pub fn eval_function(
     let mut ec = ExecCtx::new(var_env, this.clone());
     ec.in_strict = strict;
     ec.cur_func = Some(func);
+    // arrows defined in a field/static block keep the closed context
+    // (plain functions and methods opened a fresh frame: false)
+    ec.in_field = body.in_field;
     // the staged entry was already taken before the parameters bound; the
     // body sees the same `new.target` as the defaults did
     ec.new_target = nt.clone();
