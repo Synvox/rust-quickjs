@@ -41,6 +41,10 @@ fn regexp_flags_ok(f: &str) -> bool {
         }
         seen |= bit;
     }
+    // `u` and `v` are mutually exclusive (ng rejects the combination)
+    if seen & (1 << 5) != 0 && seen & (1 << 6) != 0 {
+        return false;
+    }
     true
 }
 

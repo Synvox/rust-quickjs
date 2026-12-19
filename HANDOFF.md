@@ -33,6 +33,65 @@ Drive the pure-Rust QuickJS port (`/Users/ryanallred/Projects/quickjs-rust-port/
 - property-escapes/generated flakes + replaceAll TIMEOUT at workers=4 = contention; arbiter serially, don't bump timeouts.
 - Full-gate cap bump idiom in src/bin/test262.rs: take(2000)/> 2000/- 2000 ↔ 9000; revert+rebuild+verify CLEAN after gates (committed state=2000).
 
+## v-mode class-set engine (UNCOMMITTED: engine.rs, mod.rs, parser.rs; clean full gate v51 RUNNING as test262-23, binary = current/final, cap-9000)
+- FULL REWRITE of v-mode classes in src/regexp/engine.rs:
+  - parse_class dispatches parse_class_v when flags.unicode_sets; ng
+    `re_parse_nested_class` port: operand loop, first-element-only `&&`/`--`
+    chains (range LHS kills ops — ng quirk, arbiter-accepted), operands =
+    nested|\d\w\s\p escape|single atom (never \q, never range); bare
+    `[` = nested union; nested neg materialized at body end (complement);
+    neg-with-strings error after body (ng message verbatim incl
+    "debugger eval code").
+  - \q{…} entries: ng get_class_atom parity — `\u{} \xHH \cX \n…` +
+    ANY non-alnum escaped punct legal (\- \& \[ \|); bare syntax chars
+    and alnum escapes invalid; single-cp strings fold into ranges
+    (re_string_add), multi-cp -> ClassSet.strings; `[\q{}]` legal.
+  - VM: ClassSet.strings matched longest-first BEFORE ranges (ng
+    re_match_string_set), ci folds both sides (match_str_at).
+  - mod.rs LreFlags.parse: unicode = u||v (v implies full-unicode: astral
+    cp pairing, fold, atom syntax-char rejects); parser.rs regexp_flags_ok:
+    u+v = invalid flags (ng).
+  - helpers: intersect_ranges/subtract_ranges in engine.rs; ClassBuilder
+    gets strings + union_with/inter/sub (merge before ops; retain-filter
+    strings per ng re_string_list_op).
+- FLAG ARCHITECTURE (regression caught in v51): LreFlags.parse stores RAW
+  bits (u/v separate); engine internal checks all call
+  `flags.full_unicode()` (u||v) — 29 sites in engine.rs;
+  builtins `.flags`/`.unicode` accessors read raw bits via internal_flag,
+  so /./v.flags === "v" (test262 this-val-regexp pinned the bug when
+  parse conflated them). DO NOT re-conflate parse-time again.
+- Gates so far: ng-pinned 44-case matrix parity EXCEPT msg-text diffs
+  (none test-relevant — tests check type) + seq-property data (39 files:
+  \p{Emoji_Keycap_Sequence} ~33, \p{RGI_Emoji} ~6 — need REAL sequence
+  data + VM, see backlog note below); unicodeSets+proto/unicodeSets dirs
+  112/39 (was 105+); RegExp dir test262-22 pass=1723 nonpe_new=0; units
+  539; corpus 0 incl bug1598; uv-reject parity.
+- v51 MUST BE CLEAN: poisoned attempt killed mid-flight once (rebuilt
+  during gate — never again); after v51: revert cap 9000->2000, rebuild,
+  git status must show only engine.rs mod.rs parser.rs, commit via eval
+  commit (+HANDOFF), push, refresh fvBASE from v51 minus pe dir
+  (pe tracked in /tmp/pe_dir_fails.txt, re-track from v51).
+
+## SEQUENCE-PROPERTY BACKLOG (the remaining 39 unicodeSets files + more)
+- ng has REAL properties-of-strings: ported generator ALREADY VALIDATED
+  (/tmp/seqdata.json from ng headers via Python port of ng CDB decoder +
+  generators: basic=16021 mod=4810 flag=329 kc=7 tag=3 zwj=1614) —
+  decode VALIDATED against ng live behavior for keycap union tests.
+- Engine needs: \p{seq-name} inside class parse -> CP::Set with strings
+  (names: Basic_Emoji, Emoji_Keycap_Sequence, RGI_Emoji_{Modifier,Flag,
+  Tag,ZWJ}_Sequence, RGI_Emoji = union prev; \P{seq} = ng: "unknown
+  unicode property name"). Union semantics = string-set members (keycap
+  tests match "#\uFE0F\u20E3"); ops inter/sub filter strings by
+  membership (already implemented). Data size ~40KB generated tables in
+  rust — add to property_tables.rs (keep generated header style) or new
+  sequence_tables.rs; sort desc shared with \q strings in finish().
+- \p{seq} AT ATOM level (outside class, `\p{RGI_Emoji}` as atom):
+  ng = full string-set alternation — NOT required by these 39 tests
+  (all class-level); if needed later: engine CP::Set at atom parse ->
+  expand to Alt of Concat[char] node list.
+- after v-mode commit: this is the next batch; gate unicodeSets dir ->
+  expect 39 fixed, full gate, commit.
+
 ## %TypedArray% methods findLast/findLastIndex/toReversed/toSorted (UNCOMMITTED typedarray.rs; v50 gate RUNNING job 'grep' PID varies)
 - Added ta_find_last/ta_find_last_index (descending scan), ta_to_reversed,
   ta_to_sorted (fresh-species clone, ta_sort NaN-sink semantics mirrored);

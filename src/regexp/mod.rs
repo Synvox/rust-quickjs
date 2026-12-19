@@ -29,6 +29,15 @@ pub struct LreFlags {
 }
 
 impl LreFlags {
+    /// full-unicode semantics: `v` implies everything `u` does (ng
+    /// `is_unicode = u || v`); the STORED bits stay raw so `.unicode` and
+    /// `.flags` observe the literal flag list
+    pub fn full_unicode(&self) -> bool {
+        self.unicode || self.unicode_sets
+    }
+}
+
+impl LreFlags {
     pub fn parse(flags: &str) -> LreFlags {
         LreFlags {
             has_indices: flags.contains('d'),

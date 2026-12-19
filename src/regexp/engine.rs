@@ -46,7 +46,9 @@ struct Node {
 enum NodeKind {
     Empty,
     Char(u32),
-    /// folded at parse: `ClassBuilder::finish` saw the live flags
+    /// folded at parse: `ClassBuilder::finish` saw the live flags; v-mode
+    /// string sets ride along in `ClassSet::strings` (ng parity: strings
+    /// matched longest-first before the char ranges)
     Class(Rc<ClassSet>),
     /// `.` with the dotAll bit baked at parse
     Any(bool),
@@ -66,6 +68,12 @@ const CI_FLAG: u32 = 1 << 24;
 /// multiline bit baked into `^`/`$` Test payloads
 const ML_FLAG: u8 = 4;
 
+/// a parsed v-mode escape atom: a single code point or a set expansion
+enum CP {
+    Pt(u32),
+    Set(ClassBuilder),
+}
+
 #[derive(Debug)]
 struct ClassSet {
     /// inclusive, sorted, merged code-point ranges
@@ -77,12 +85,60 @@ struct ClassSet {
     /// them because they are singletons of a DIFFERENT letter). Scoped by
     /// the parse-time bit so `(?-i:[a-z])/i` stays strict.
     ci: bool,
+    /// multi-code-point strings of a v-mode `\q{}` set surviving the set
+    /// algebra (ng `REStringList`; single-code-point entries live in
+    /// `ranges`); the empty string is a legal member (`[\q{}]`)
+    strings: Vec<Box<[u32]>>,
 }
 
 impl ClassSet {
     fn has(&self, c: u32) -> bool {
         uni::in_ranges(&self.ranges, c)
     }
+    /// ng `re_match_string_set`: strings first, LONGEST first (a `|`-less
+    /// choice order); `ci` folds both sides
+    fn has_str(&self, at: usize, input: &[u16], ic: bool) -> Option<usize> {
+        let mut best: Option<usize> = None;
+        for s in self.strings.iter() {
+            if s.is_empty() {
+                best = Some(0);
+                continue;
+            }
+            let w = match_str_at(input, at, s, ic, self.ci);
+            if w > 0 && best.map_or(true, |b| w > b) {
+                best = Some(w);
+            }
+        }
+        best
+    }
+}
+
+/// width (in UTF-16 units) of the code-point sequence `s` matched at `at`,
+/// or 0. `input` stores BMP chars as 1 unit and astral code points as their
+/// surrogate pair; `ci` folds each code point on both sides.
+fn match_str_at(input: &[u16], at: usize, s: &[u32], ic0: bool, ic1: bool) -> usize {
+    let ic = ic0 || ic1;
+    let mut i = at;
+    for &cp in s.iter() {
+        let need = if cp > 0xFFFF { 2usize } else { 1usize };
+        if i + need > input.len() {
+            return 0;
+        }
+        let cur = if need == 2 {
+            if !(0xD800..0xDC00).contains(&input[i]) || !(0xDC00..0xDFFF).contains(&input[i + 1]) {
+                return 0;
+            }
+            (((input[i] as u32) - 0xD800) << 10) + ((input[i + 1] as u32) - 0xDC00) + 0x10000
+        } else {
+            input[i] as u32
+        };
+        let ok = cur == cp || (ic && uni::canonicalize(cur, true) == uni::canonicalize(cp, true));
+        if !ok {
+            return 0;
+        }
+        i += need;
+    }
+    i - at
 }
 
 // ————————————————————— parser —————————————————————
@@ -402,7 +458,7 @@ impl<'a> Parser<'a> {
 
     fn parse_name(&mut self) -> Result<String, CompileError> {
         let start = self.i;
-        let uni = self.flags.unicode || self.flags.unicode_sets;
+        let uni = self.flags.full_unicode();
         // RegExpIdentifierStart: ID_Start, `$`, `_`, or (in u/v) a
         // UnicodeEscapeSequence. A leading digit — astral digits included,
         // they are not ID_Start — is an early SyntaxError (`(?<42a>…)`).
@@ -484,7 +540,7 @@ impl<'a> Parser<'a> {
                     }
                     BraceScan::NotQuantifier => {
                         self.i = save;
-                        if self.flags.unicode {
+                        if self.flags.full_unicode() {
                             return Err(self.err("lone '{' in unicode pattern"));
                         }
                         return Ok(atom);
@@ -580,7 +636,7 @@ impl<'a> Parser<'a> {
                     return Err(self.err("nothing to repeat"))
                 }
                 BraceScan::NotQuantifier => {
-                    if self.flags.unicode {
+                    if self.flags.full_unicode() {
                         return Err(self.err("lone '{' in unicode pattern"));
                     }
                 }
@@ -596,7 +652,14 @@ impl<'a> Parser<'a> {
             '$' => Ok(self.add(NodeKind::Test(1 | self.ml()))),
             '\\' => self.parse_escape(),
             '(' | ')' | '[' | ']' | '{' | '}' | '*' | '+' | '?' | '|' => {
-                if self.flags.unicode {
+                // v-mode (v only — `unicode` is false there): every bare
+                // SyntaxCharacter is invalid at atom level (ng
+                // get_class_atom reserved punctuators); `[` dispatches to
+                // `parse_class` before reaching here
+                if self.flags.unicode_sets && c == ']' {
+                    return Err(self.err("invalid character in class in regular expression"));
+                }
+                if self.flags.full_unicode() {
                     Err(self.err(&format!("invalid unescaped '{c}' in unicode pattern")))
                 } else if c == ')' {
                     Err(self.err("unmatched ')'"))
@@ -665,7 +728,7 @@ impl<'a> Parser<'a> {
                 let cc = self.bump().ok_or_else(|| self.err("\\c at end of pattern"))?;
                 // ControlEscape is `\c` + ASCII letter only; `\c0`, `\c_` are
                 // SyntaxError in u/v (ng parity)
-                if !cc.is_ascii_alphabetic() && (self.flags.unicode || self.flags.unicode_sets) {
+                if !cc.is_ascii_alphabetic() && (self.flags.full_unicode()) {
                     return Err(self.err("invalid escape sequence in regular expression"));
                 }
                 Ok(self.add(NodeKind::Char((cc.to_ascii_uppercase() as u32) & 0x1F | self.ci())))
@@ -677,7 +740,7 @@ impl<'a> Parser<'a> {
                 // `\-` likewise, and alphanumerics too (Annex B allows them
                 // only in sloppy patterns); everything else is a plain
                 // identity escape.
-                let uni = self.flags.unicode || self.flags.unicode_sets;
+                let uni = self.flags.full_unicode();
                 if uni && "-&!#%,:;<=>@`~".contains(c) {
                     Err(self.err(&format!("invalid escape '\\{c}' in unicode pattern")))
                 } else if uni && c.is_alphanumeric() {
@@ -722,7 +785,7 @@ impl<'a> Parser<'a> {
 
     fn parse_backref_or_octal(&mut self, first: char) -> Result<Pid, CompileError> {
         let d = first as u32 - '0' as u32;
-        if self.flags.unicode || self.flags.unicode_sets {
+        if self.flags.full_unicode() {
             // UnicodeMode DecimalEscape: `\0` alone is NUL but `\00`/`\08`
             // are SyntaxError (Annex B octal is sloppy-mode only); a
             // non-zero digit run is greedy (`\11` never truncates to `\1`).
@@ -768,7 +831,7 @@ impl<'a> Parser<'a> {
             }
             return Ok(self.add(NodeKind::Backref(num as u32 | self.ci())));
         }
-        if d == 0 && self.flags.unicode {
+        if d == 0 && self.flags.full_unicode() {
             return Ok(self.add(NodeKind::Char(0 | self.ci())));
         }
         // legacy octal (Annex B)
@@ -831,7 +894,7 @@ impl<'a> Parser<'a> {
     fn parse_u_joined(&mut self) -> Result<u32, CompileError> {
         let braced = self.peek() == Some('{');
         let v = self.parse_u()?;
-        if !(self.flags.unicode || self.flags.unicode_sets) || braced {
+        if !(self.flags.full_unicode()) || braced {
             return Ok(v);
         }
         if !(0xD800..=0xDBFF).contains(&v) {
@@ -875,6 +938,9 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_class(&mut self) -> Result<Pid, CompileError> {
+        if self.flags.unicode_sets {
+            return self.parse_class_v();
+        }
         self.i += 1; // [
         let neg = self.eat('^');
         let mut cs = ClassBuilder::new(neg);
@@ -890,59 +956,6 @@ impl<'a> Parser<'a> {
             };
             first = false;
             self.i += 1;
-            if self.flags.unicode_sets {
-                // `\q{a|bc}` — the string set; single-codepoint strings are
-                // unioned into the class, multi-codepoint ones are a
-                // documented engine limit (the VM matches single chars).
-                if c == '\\' && self.peek() == Some('q') && self.peek_at(1) == Some('{') {
-                    self.i += 2; // 'q' '{'
-                    let mut entry: Vec<u32> = Vec::new();
-                    let mut entries: Vec<Vec<u32>> = Vec::new();
-                    loop {
-                        match self.bump() {
-                            None => return Err(self.err("unterminated \\q set")),
-                            Some('}') => {
-                                entries.push(std::mem::take(&mut entry));
-                                break;
-                            }
-                            Some('|') => {
-                                entries.push(std::mem::take(&mut entry));
-                            }
-                            Some('\\') => {
-                                let e = self.bump().ok_or_else(|| self.err("\\ at end of \\q set"))?;
-                                if e.is_alphanumeric() {
-                                    return Err(self.err(&format!("invalid escape '\\{e}' in \\q set")));
-                                }
-                                entry.push(e as u32);
-                            }
-                            Some(ch) => entry.push(ch as u32),
-                        }
-                    }
-                    if entries.iter().all(|e| e.is_empty()) {
-                        return Err(self.err("empty \\q set"));
-                    }
-                    for e in entries {
-                        if e.len() == 1 {
-                            cs.push_range(e[0], e[0]);
-                        } else {
-                            return Err(self.err("string sets in classes are not supported"));
-                        }
-                    }
-                    continue;
-                }
-                // ClassSetSyntaxCharacter: must be escaped in v-mode
-                if matches!(c, '(' | ')' | '[' | ']' | '{' | '}' | '/') {
-                    return Err(self.err(&format!("unescaped '{c}' in v-mode class")));
-                }
-                // reserved double punctuators (`&&`, `--`, `~~`, `!!`, …)
-                // are set operators or reserved pairs — not supported
-                if uni::is_double_punctuator(c) && self.peek() == Some(c) {
-                    return Err(self.err("double punctuators are not supported in v-mode"));
-                }
-                if c == '[' && self.peek() == Some(':') {
-                    return Err(self.err("nested classes are not supported"));
-                }
-            }
             let lo: u32;
             if c == '\\' {
                 let esc = self.bump().ok_or_else(|| self.err("\\ at end of class"))?;
@@ -950,7 +963,7 @@ impl<'a> Parser<'a> {
                     'd' | 'D' | 'w' | 'W' | 's' | 'S' => {
                         // a ClassEscape may not be the start of a ClassRange
                         // in u/v (`[\d-a]`, `[\s-\d]` — ng "invalid class range")
-                        if (self.flags.unicode || self.flags.unicode_sets)
+                        if (self.flags.full_unicode())
                             && self.peek() == Some('-')
                             && !matches!(self.peek_at(1), None | Some(']'))
                         {
@@ -964,7 +977,7 @@ impl<'a> Parser<'a> {
                         self.expect('{')?;
                         let name = self.parse_prop_name()?;
                         self.expect('}')?;
-                        if (self.flags.unicode || self.flags.unicode_sets)
+                        if (self.flags.full_unicode())
                             && self.peek() == Some('-')
                             && !matches!(self.peek_at(1), None | Some(']'))
                         {
@@ -983,7 +996,7 @@ impl<'a> Parser<'a> {
                     'u' => lo = self.parse_u_joined()?,
                     'c' => {
                         let cc = self.bump().ok_or_else(|| self.err("\\c at end of class"))?;
-                        if !cc.is_ascii_alphabetic() && (self.flags.unicode || self.flags.unicode_sets) {
+                        if !cc.is_ascii_alphabetic() && (self.flags.full_unicode()) {
                             return Err(self.err("invalid escape sequence in regular expression"));
                         }
                         lo = (cc.to_ascii_uppercase() as u32) & 0x1F;
@@ -1012,10 +1025,10 @@ impl<'a> Parser<'a> {
                         // quickjs: inside a class the reserved punctuators may
                         // be escaped ONLY in v-mode; in `u` they are invalid
                         // (`[\&]`/u), and alphanumerics are invalid in both.
-                        if esc.is_alphanumeric() && (self.flags.unicode || self.flags.unicode_sets) {
+                        if esc.is_alphanumeric() && (self.flags.full_unicode()) {
                             return Err(self.err(&format!("invalid escape '\\{esc}' in class")));
                         }
-                        if self.flags.unicode && !self.flags.unicode_sets && "-&!#%,:;<=>@`~".contains(esc) {
+                        if self.flags.full_unicode() && !self.flags.unicode_sets && "-&!#%,:;<=>@`~".contains(esc) {
                             return Err(self.err(&format!("invalid escape '\\{esc}' in class")));
                         }
                         lo = esc as u32;
@@ -1041,7 +1054,7 @@ impl<'a> Parser<'a> {
                         'b' => {
                             // `\b` is an acceptable range start only
                             // (`[\b-x]` ok, `[\x-\b]` invalid — ng parity)
-                            if self.flags.unicode || self.flags.unicode_sets {
+                            if self.flags.full_unicode() {
                                 return Err(self.err("invalid class range"));
                             }
                             0x08
@@ -1049,13 +1062,13 @@ impl<'a> Parser<'a> {
                         '\\' => 0x5C,
                         'c' => {
                             let cc = self.bump().ok_or_else(|| self.err("\\c at end of class"))?;
-                            if !cc.is_ascii_alphabetic() && (self.flags.unicode || self.flags.unicode_sets) {
+                            if !cc.is_ascii_alphabetic() && (self.flags.full_unicode()) {
                                 return Err(self.err("invalid escape sequence in regular expression"));
                             }
                             (cc.to_ascii_uppercase() as u32) & 0x1F
                         }
                         _ => {
-                            if esc2.is_alphanumeric() && self.flags.unicode {
+                            if esc2.is_alphanumeric() && self.flags.full_unicode() {
                                 return Err(self.err(&format!("invalid escape '\\{esc2}' in class range")));
                             }
                             esc2 as u32
@@ -1075,18 +1088,394 @@ impl<'a> Parser<'a> {
         let set = cs.finish(&self.flags);
         Ok(self.add(NodeKind::Class(Rc::new(set))))
     }
+
+    /// v-mode escape atom (`\\` already consumed). `Set` for the set-forming
+    /// escapes (`\\d`, `\\p{…}`, `\\q{…}` — `\\q` legal at any class element
+    /// position, ng `inclass`), `Pt` for a single code point.
+    fn parse_v_escape(&mut self) -> Result<CP, CompileError> {
+        let esc = self
+            .bump()
+            .ok_or_else(|| self.err("invalid escape sequence in regular expression"))?;
+        match esc {
+            'd' | 'D' | 'w' | 'W' | 's' | 'S' => {
+                let mut cs = ClassBuilder::new(false);
+                cs.push_escape_simple(esc, &self.flags);
+                Ok(CP::Set(cs))
+            }
+            'p' | 'P' => {
+                let pneg = esc == 'P';
+                self.expect('{')?;
+                let name = self.parse_prop_name()?;
+                self.expect('}')?;
+                let table = uni::unicode_property(&name)
+                    .ok_or_else(|| self.err(&format!("unknown unicode property '{name}'")))?;
+                let mut cs = ClassBuilder::new(pneg);
+                cs.push_ranges(table);
+                Ok(CP::Set(cs))
+            }
+            'q' => {
+                self.expect('{')?;
+                let mut cs = ClassBuilder::new(false);
+                let mut entry: Vec<u32> = Vec::new();
+                loop {
+                    match self.bump() {
+                        None => {
+                            return Err(self.err("invalid escape sequence in regular expression"))
+                        }
+                        Some('}') => {
+                            cs.push_string(std::mem::take(&mut entry));
+                            break;
+                        }
+                        Some('|') => cs.push_string(std::mem::take(&mut entry)),
+                        Some('\\') => {
+                            let inner = self
+                                .bump()
+                                .ok_or_else(|| {
+                                    self.err("invalid escape sequence in regular expression")
+                                })?;
+                            let cp: u32 = match inner {
+                                'u' => self.parse_u_joined()?,
+                                'x' => self.parse_hex(2)?,
+                                'c' => {
+                                    let cc = self.bump().ok_or_else(|| {
+                                        self.err(
+                                            "invalid escape sequence in regular expression",
+                                        )
+                                    })?;
+                                    if !cc.is_ascii_alphanumeric() {
+                                        return Err(self.err(
+                                            "invalid escape sequence in regular expression",
+                                        ));
+                                    }
+                                    (cc.to_ascii_lowercase() as u32) & 0x1F
+                                }
+                                'n' => '\n' as u32,
+                                'r' => '\r' as u32,
+                                't' => '\t' as u32,
+                                'v' => 0x0B,
+                                'f' => 0x0C,
+                                'b' => 0x08,
+                                // any non-alphanumeric escape is a literal
+                                // inside `\q{}` (ng get_class_atom default
+                                // escape: `\-`, `\&`, `\[`, `\~` …)
+                                c if !c.is_alphanumeric() => c as u32,
+                                _ => {
+                                    return Err(self.err(
+                                        "invalid escape sequence in regular expression",
+                                    ))
+                                }
+                            };
+                            entry.push(cp);
+                        }
+                        Some(c) => {
+                            // `|` separates entries; `-`, `]`, and the syntax
+                            // characters are reserved inside `\q{…}`
+                            if matches!(c, '(' | ')' | '[' | ']' | '{' | '}' | '/' | '-') {
+                                return Err(self.err(
+                                    "invalid character in class in regular expression",
+                                ));
+                            }
+                            entry.push(c as u32);
+                        }
+                    }
+                }
+                Ok(CP::Set(cs))
+            }
+            'b' => Ok(CP::Pt(0x08)),
+            'n' => Ok(CP::Pt('\n' as u32)),
+            'r' => Ok(CP::Pt('\r' as u32)),
+            't' => Ok(CP::Pt('\t' as u32)),
+            'v' => Ok(CP::Pt(0x0B)),
+            'f' => Ok(CP::Pt(0x0C)),
+            'x' => Ok(CP::Pt(self.parse_hex(2)?)),
+            'u' => Ok(CP::Pt(self.parse_u_joined()?)),
+            'c' => {
+                let cc = self
+                    .bump()
+                    .ok_or_else(|| self.err("invalid escape sequence in regular expression"))?;
+                if !cc.is_ascii_alphanumeric() {
+                    return Err(self.err("invalid escape sequence in regular expression"));
+                }
+                Ok(CP::Pt((cc.to_ascii_lowercase() as u32) & 0x1F))
+            }
+            '0' => Ok(CP::Pt(0)),
+            c if !c.is_alphanumeric() => Ok(CP::Pt(c as u32)),
+            _ => Err(self.err("invalid escape sequence in regular expression")),
+        }
+    }
+
+    /// one v-mode operand of `&&`/`--` (ng `re_parse_class_set_operand`):
+    /// nested class, set escape, or single atom — never `\q`, never a range
+    fn parse_v_operand(&mut self) -> Result<ClassBuilder, CompileError> {
+        let c = self
+            .bump()
+            .ok_or_else(|| self.err("invalid character in class in regular expression"))?;
+        if c == '[' {
+            return self.parse_v_class_body();
+        }
+        let mut cs = ClassBuilder::new(false);
+        if c == '\\' {
+            match self.parse_v_escape()? {
+                CP::Set(set) => return Ok(set),
+                CP::Pt(p) => cs.push_range(p, p),
+            }
+        } else {
+            if matches!(c, '(' | ')' | '[' | ']' | '{' | '}' | '/' | '-' | '|') {
+                return Err(self.err("invalid character in class in regular expression"));
+            }
+            if uni::is_double_punctuator(c) && self.peek() == Some(c) {
+                return Err(self.err("invalid class set operation in regular expression"));
+            }
+            cs.push_range(c as u32, c as u32);
+        }
+        Ok(cs)
+    }
+
+    /// the guts of a v-mode class (`[` consumed): ng `re_parse_nested_class`
+    /// — union accumulator, first-element-only operator chains, ranges
+    /// disabled while an op token is pending, negation materialized at the
+    /// end of each (nested) class body
+    fn parse_v_class_body(&mut self) -> Result<ClassBuilder, CompileError> {
+        let neg = self.eat('^');
+        let mut cs = ClassBuilder::new(false);
+        let mut first = true;
+        loop {
+            match self.peek() {
+                Some(']') => {
+                    self.i += 1;
+                    break;
+                }
+                None => return Err(self.err("unexpected end")),
+                Some(_) => {}
+            }
+            let c = self.bump().unwrap();
+            // ng: `*p == '-' && p[1] != ']'` opens a range, EXCEPT the
+            // first element followed by `--` (the difference operator)
+            let range_dash = self.peek() == Some('-') && self.peek_at(1) != Some(']');
+            let ddash_op =
+                self.peek() == Some('-') && self.peek_at(1) == Some('-') && first;
+            let range_ok = range_dash && !ddash_op;
+            if c == '[' {
+                let mut sub = self.parse_v_class_body()?;
+                cs.union_with(&mut sub);
+            } else if c == '\\' {
+                match self.parse_v_escape()? {
+                    CP::Set(mut set) => {
+                        // a lone dash after a set atom cannot form a range
+                        // (ng); a first-element `--` stays the op token
+                        if range_dash && !(first && self.peek_at(1) == Some('-')) {
+                            return Err(self.err("invalid character class range"));
+                        }
+                        cs.union_with(&mut set);
+                    }
+                    CP::Pt(lo) => {
+                        if range_ok
+                            && self.peek() == Some('-')
+                            && !matches!(self.peek_at(1), None | Some(']'))
+                        {
+                            self.i += 1;
+                            let hi = self.parse_v_range_end(lo)?;
+                            cs.push_range(lo, hi);
+                            first = false;
+                            continue;
+                        }
+                        cs.push_range(lo, lo);
+                    }
+                }
+            } else {
+                // ClassSetSyntaxCharacter must be escaped (`|` too — ng
+                // get_class_atom)
+                if matches!(c, '(' | ')' | '[' | ']' | '{' | '}' | '/' | '-' | '|') {
+                    return Err(self.err("invalid character in class in regular expression"));
+                }
+                if uni::is_double_punctuator(c) && self.peek() == Some(c) {
+                    return Err(self.err("invalid class set operation in regular expression"));
+                }
+                if range_ok
+                    && self.peek() == Some('-')
+                    && !matches!(self.peek_at(1), None | Some(']'))
+                {
+                    self.i += 1;
+                    let hi = self.parse_v_range_end(c as u32)?;
+                    cs.push_range(c as u32, hi);
+                    first = false;
+                    continue;
+                }
+                cs.push_range(c as u32, c as u32);
+            }
+            // operator chains bind ONLY to a first element that is not a
+            // range; `&&&` does not open a chain (next element reads `&&`
+            // as a reserved double punctuator -> error)
+            if first
+                && self.peek() == Some('&')
+                && self.peek_at(1) == Some('&')
+                && self.peek_at(2) != Some('&')
+            {
+                loop {
+                    if self.peek() == Some(']') {
+                        break;
+                    } else if self.peek() == Some('&')
+                        && self.peek_at(1) == Some('&')
+                        && self.peek_at(2) != Some('&')
+                    {
+                        self.i += 2;
+                    } else {
+                        return Err(self.err("invalid operation in regular expression"));
+                    }
+                    let mut op = self.parse_v_operand()?;
+                    cs.inter(&mut op);
+                }
+            } else if first
+                && self.peek() == Some('-')
+                && self.peek_at(1) == Some('-')
+            {
+                loop {
+                    if self.peek() == Some(']') {
+                        break;
+                    } else if self.peek() == Some('-') && self.peek_at(1) == Some('-') {
+                        self.i += 2;
+                    } else {
+                        return Err(self.err("invalid operation in regular expression"));
+                    }
+                    let mut op = self.parse_v_operand()?;
+                    cs.sub(&mut op);
+                }
+            }
+            first = false;
+        }
+        if neg {
+            if !cs.strings.is_empty() {
+                return Err(self.err(
+                    "negated character class with strings in regular expression debugger eval code",
+                ));
+            }
+            // materialize the complement (ng inverts the nested cr before
+            // handing the operand to the outer op)
+            cs.ranges = uni::complement(&cs.ranges, 0x10FFFF);
+        }
+        Ok(cs)
+    }
+
+    /// the end of a v-mode ClassSetRange (`-` consumed, `lo` parsed): a
+    /// single atom or escaped char, never a set (ng parity)
+    fn parse_v_range_end(&mut self, lo: u32) -> Result<u32, CompileError> {
+        let c2 = self
+            .bump()
+            .ok_or_else(|| self.err("invalid character class range"))?;
+        let hi = if c2 == '\\' {
+            match self.parse_v_escape()? {
+                CP::Pt(v) => v,
+                CP::Set(_) => return Err(self.err("invalid character class range")),
+            }
+        } else {
+            if matches!(c2, '(' | ')' | '[' | ']' | '{' | '}' | '/' | '-' | '|') {
+                return Err(self.err("invalid character in class in regular expression"));
+            }
+            if uni::is_double_punctuator(c2) && self.peek() == Some(c2) {
+                return Err(self.err("invalid class set operation in regular expression"));
+            }
+            c2 as u32
+        };
+        if hi < lo {
+            return Err(self.err("invalid character class range"));
+        }
+        Ok(hi)
+    }
+
+    fn parse_class_v(&mut self) -> Result<Pid, CompileError> {
+        self.i += 1; // [
+        let mut cs = self.parse_v_class_body()?;
+        let set = cs.finish(&self.flags);
+        Ok(self.add(NodeKind::Class(Rc::new(set))))
+    }
 }
+
 
 /// Accumulates class code-point ranges; materializes `\d \w \s \p{...}` to
 /// ranges and applies simple case folding when `i`.
 struct ClassBuilder {
     ranges: Vec<(u32, u32)>,
     neg: bool,
+    /// multi-code-point strings of a v-mode `\q{}` set (single-code-point
+    /// entries live in `ranges`, ng `re_string_add` parity); the empty
+    /// string is a legal member (`[\q{}]` matches empty input)
+    strings: Vec<Vec<u32>>,
+}
+
+/// intersect two merged sorted inclusive range lists
+fn intersect_ranges(a: &[(u32, u32)], b: &[(u32, u32)]) -> Vec<(u32, u32)> {
+    let mut out = Vec::new();
+    let (mut i, mut j) = (0usize, 0usize);
+    while i < a.len() && j < b.len() {
+        let lo = a[i].0.max(b[j].0);
+        let hi = a[i].1.min(b[j].1);
+        if lo <= hi {
+            out.push((lo, hi));
+        }
+        if a[i].1 < b[j].1 {
+            i += 1;
+        } else {
+            j += 1;
+        }
+    }
+    out
+}
+
+/// `a \ b` on merged sorted inclusive range lists
+fn subtract_ranges(a: &[(u32, u32)], b: &[(u32, u32)]) -> Vec<(u32, u32)> {
+    let mut out = Vec::new();
+    for &(lo, hi) in a.iter() {
+        let mut cur = lo;
+        for &(blo, bhi) in b.iter() {
+            if bhi < cur {
+                continue;
+            }
+            if blo > hi {
+                break;
+            }
+            if blo > cur {
+                out.push((cur, blo - 1));
+            }
+            cur = bhi.saturating_add(1);
+            if cur > hi {
+                break;
+            }
+        }
+        if cur <= hi {
+            out.push((cur, hi));
+        }
+    }
+    out
 }
 
 impl ClassBuilder {
     fn new(neg: bool) -> ClassBuilder {
-        ClassBuilder { ranges: Vec::new(), neg }
+        ClassBuilder { ranges: Vec::new(), neg, strings: Vec::new() }
+    }
+    /// ng `re_string_add`: single-code-point strings fold into ranges
+    fn push_string(&mut self, entry: Vec<u32>) {
+        if entry.len() == 1 {
+            self.ranges.push((entry[0], entry[0]));
+        } else {
+            self.strings.push(entry);
+        }
+    }
+    fn union_with(&mut self, o: &mut ClassBuilder) {
+        self.push_ranges(&o.ranges);
+        self.strings.append(&mut o.strings);
+        uni::merge_ranges(&mut self.ranges);
+    }
+    fn inter(&mut self, o: &mut ClassBuilder) {
+        uni::merge_ranges(&mut self.ranges);
+        uni::merge_ranges(&mut o.ranges);
+        self.ranges = intersect_ranges(&self.ranges, &o.ranges);
+        self.strings.retain(|s| o.strings.iter().any(|t| t == s));
+    }
+    fn sub(&mut self, o: &mut ClassBuilder) {
+        uni::merge_ranges(&mut self.ranges);
+        uni::merge_ranges(&mut o.ranges);
+        self.ranges = subtract_ranges(&self.ranges, &o.ranges);
+        self.strings.retain(|s| !o.strings.iter().any(|t| t == s));
     }
     fn push_range(&mut self, lo: u32, hi: u32) {
         self.ranges.push((lo, hi));
@@ -1097,14 +1486,14 @@ impl ClassBuilder {
     fn push_escape_simple(&mut self, esc: char, flags: &LreFlags) {
         match esc {
             'd' => {
-                if flags.unicode {
+                if flags.full_unicode() {
                     self.push_ranges(uni::unicode_property("Nd").unwrap_or(&[]));
                 } else {
                     self.push_range('0' as u32, '9' as u32);
                 }
             }
             'D' => {
-                if flags.unicode {
+                if flags.full_unicode() {
                     self.push_ranges(uni::unicode_property("Nd").unwrap_or(&[]));
                 } else {
                     self.push_range('0' as u32, '9' as u32);
@@ -1112,7 +1501,7 @@ impl ClassBuilder {
                 self.neg ^= true;
             }
             'w' => {
-                if flags.unicode {
+                if flags.full_unicode() {
                     self.push_ranges(uni::word_ranges());
                 } else {
                     self.push_range('0' as u32, '9' as u32);
@@ -1126,7 +1515,7 @@ impl ClassBuilder {
                 self.neg ^= true;
             }
             's' => {
-                if flags.unicode {
+                if flags.full_unicode() {
                     self.push_ranges(uni::unicode_property("White_Space").unwrap_or(&[]));
                 } else {
                     self.push_range(0x09, 0x0D);
@@ -1161,7 +1550,7 @@ impl ClassBuilder {
     fn finish(mut self, flags: &LreFlags) -> ClassSet {
         uni::merge_ranges(&mut self.ranges);
         if flags.ignore_case {
-            uni::canon_fold_ranges(&mut self.ranges, flags.unicode);
+            uni::canon_fold_ranges(&mut self.ranges, flags.full_unicode());
             uni::merge_ranges(&mut self.ranges);
         }
         let ranges = if self.neg {
@@ -1169,7 +1558,18 @@ impl ClassBuilder {
         } else {
             self.ranges
         };
-        ClassSet { ranges, neg: false, ci: flags.ignore_case }
+        let mut strings: Vec<Box<[u32]>> =
+            self.strings.into_iter().map(|v| v.into_boxed_slice()).collect();
+        if flags.ignore_case {
+            for s in strings.iter_mut() {
+                for cp in s.iter_mut() {
+                    *cp = uni::canonicalize(*cp, flags.full_unicode());
+                }
+            }
+        }
+        // ng `re_match_string_set`: LONGEST string first
+        strings.sort_by(|a, b| b.len().cmp(&a.len()));
+        ClassSet { ranges, neg: false, ci: flags.ignore_case, strings }
     }
 }
 
@@ -1295,7 +1695,7 @@ impl RegExpData {
                     return None;
                 }
                 pos += 1;
-                if self.flags.unicode && pos < input.len() {
+                if self.flags.full_unicode() && pos < input.len() {
                     let prev = input[pos - 1];
                     if (0xD800..=0xDBFF).contains(&prev) && (0xDC00..=0xDFFF).contains(&input[pos]) {
                         pos += 1;
@@ -1400,7 +1800,7 @@ impl<'a> Matcher<'a> {
 
     fn cp_at(&self, pos: usize) -> Option<(u32, usize)> {
         let u = *self.input.get(pos)?;
-        if self.flags.unicode && (0xD800..=0xDBFF).contains(&u) {
+        if self.flags.full_unicode() && (0xD800..=0xDBFF).contains(&u) {
             if let Some(&l) = self.input.get(pos + 1) {
                 if (0xDC00..=0xDFFF).contains(&l) {
                     let cp = 0x10000 + ((u as u32 - 0xD800) << 10) + (l as u32 - 0xDC00);
@@ -1459,6 +1859,13 @@ impl<'a> Matcher<'a> {
                 }
             }
             NodeKind::Class(cs) => {
+                // v-mode string sets: matched before the char ranges,
+                // LONGEST first (ng `re_match_string_set`)
+                if !cs.strings.is_empty() {
+                    if let Some(w) = cs.has_str(pos, self.input, self.flags.ignore_case) {
+                        return self.run(rest, pos + w, caps);
+                    }
+                }
                 // the set was folded by `ClassBuilder::finish` at PARSE time
                 // with the live modifier state — reading the global `i` flag
                 // here would leak case folding into `(?-i:…)` groups
@@ -1467,7 +1874,7 @@ impl<'a> Matcher<'a> {
                 // folds hit (`\u017F` -> `s` in `[a-z]/i`, ng parity); the
                 // baked bit keeps `(?-i:[a-z])/i` strict
                 let hit = cs.has(cp)
-                    || (cs.ci && cs.has(uni::canonicalize(cp, self.flags.unicode)));
+                    || (cs.ci && cs.has(uni::canonicalize(cp, self.flags.full_unicode())));
                 if hit {
                     self.run(rest, pos + w, caps)
                 } else {
@@ -1686,7 +2093,7 @@ impl<'a> Matcher<'a> {
     }
 
     fn ch_eq(&self, a: u32, b: u32, ic: bool) -> bool {
-        a == b || (ic && uni::canonicalize(a, self.flags.unicode) == uni::canonicalize(b, self.flags.unicode))
+        a == b || (ic && uni::canonicalize(a, self.flags.full_unicode()) == uni::canonicalize(b, self.flags.full_unicode()))
     }
 
     fn slice_eq(&self, s: usize, at: usize, w: usize, ic: bool) -> bool {
@@ -1696,7 +2103,7 @@ impl<'a> Matcher<'a> {
         for j in 0..w {
             let a = self.input[s + j] as u32;
             let b = self.input[at + j] as u32;
-            if a != b && !(ic && uni::canonicalize(a, self.flags.unicode) == uni::canonicalize(b, self.flags.unicode)) {
+            if a != b && !(ic && uni::canonicalize(a, self.flags.full_unicode()) == uni::canonicalize(b, self.flags.full_unicode())) {
                 return false;
             }
         }
@@ -1719,7 +2126,7 @@ impl<'a> Matcher<'a> {
     fn is_word_at(&self, pos: usize) -> bool {
         pos < self.input.len() && {
             let cp = self.input[pos] as u32;
-            if self.flags.unicode {
+            if self.flags.full_unicode() {
                 uni::is_word_unicode(cp)
             } else {
                 uni::is_word_ascii(cp)
