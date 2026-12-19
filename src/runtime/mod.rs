@@ -442,6 +442,13 @@ pub struct ExecCtx {
     /// direct eval seeds `arguments`/`super()` as closed (plain function
     /// invocations open a fresh frame where this is false again)
     pub in_field: bool,
+    /// the current frame OWNS an `arguments` binding: plain function/method
+    /// frames (and field/static-block fds, covered by `in_field`) do,
+    /// arrows and top-level scripts do not. Seeds the direct-eval
+    /// restricted-name ban (spec 19.2.1.3 step 2: declaring eval/arguments
+    /// in direct eval is a SyntaxError iff the caller's var environment
+    /// already has an `arguments` binding)
+    pub has_arguments: bool,
     /// shared completion-value slot (quickjs `eval_ret`, one per function
     /// frame): expression statements write it; `if`/loop/`switch`/`with`
     /// heads reset it to undefined; loops/switch/labeled blocks complete
@@ -452,7 +459,7 @@ pub struct ExecCtx {
 
 impl ExecCtx {
     pub fn new(env: Rc<Environment>, this: JSValue) -> ExecCtx {
-        ExecCtx { env, this, new_target: JSValue::Undefined, cur_func: None, in_strict: false, is_generator: false, is_async: false, labels: Vec::new(), home_override: None, in_field: false, eval_ret: Rc::new(RefCell::new(JSValue::Undefined)) }
+        ExecCtx { env, this, new_target: JSValue::Undefined, cur_func: None, in_strict: false, is_generator: false, is_async: false, labels: Vec::new(), home_override: None, in_field: false, has_arguments: false, eval_ret: Rc::new(RefCell::new(JSValue::Undefined)) }
     }
 }
 

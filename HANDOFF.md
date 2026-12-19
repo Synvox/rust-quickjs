@@ -72,7 +72,31 @@ Drive the pure-Rust QuickJS port (`/Users/ryanallred/Projects/quickjs-rust-port/
   commit (+HANDOFF), push, refresh fvBASE from v51 minus pe dir
   (pe tracked in /tmp/pe_dir_fails.txt, re-track from v51).
 
-## SLOPPY DIRECT-EVAL PRE-INSTANTIATION (UNCOMMITTED: runtime/eval.rs, mod.rs
+## DECLARE-ARGUMENTS CLUSTER (ABANDONED THIS BATCH — context-blind ban
+  reverted; 40 fixes were real but NEW=5 arrow-default regressions. tree
+  back at 2f7435d clean)
+- eval("var arguments") SyntaxError rule lives in spec 19.2.1.3
+  EvalDeclarationInstantiation and DEPENDS ON THE CALLER ENV AT CALL TIME:
+  banned iff caller varEnv owns an `arguments` binding (plain fn/method
+  body or params: yes; arrow: no — no arguments at all; script top-level:
+  no). eval in an ARROW parameter default is ALLOWED (varEnv walks to
+  global) — the 5 arrow-fn-*declare-arguments* canon tests need this.
+- ng quirk (arbiter caution): ng passes `(p=eval("var arguments"))=>{ var
+  arguments="local"; }` but throws on identical eval text when the arrow
+  body does NOT declare arguments (dbg3/dbg4) — it keys the ban on the
+  caller BYTECODE var list, not the live env. ng CI passes all 139
+  canon declare-* tests, so ng's real-runner behavior is canon-clean; my
+  cat-harness probes had `this`=undefined artifacts on ng (script-vs-module).
+- Next attempt: arm the ban at RUNTIME — direct_eval checks whether
+  var_scope(ec.env) has an own `arguments` binding (or ec.in_field) before
+  arming p.eval_track. Parser eval_track plumbing already reverted; redo
+  from git history e26f078..: eval_text_name + eval_track/param_track
+  fields + arrow_params disarm live in commit 410d395-era edits (see this
+  HANDOFF text; re-derive fresh, ~40 LOC).
+- ng source: quickjs.c:38653 direct eval takes b->is_strict_mode from the
+  CALLER BYTECODE; 26801/37791 are the message sites.
+
+ (UNCOMMITTED: runtime/eval.rs, mod.rs
   nested_var_hoist pub(crate); eval-code dir +6 fixed NEW=0; v58 RUNNING)
 - sloppy direct eval now DOES EvalDeclarationInstantiation on the caller's
   var scope: var names pre-ensured (fixes `eval("x=1; var x")` reaching
