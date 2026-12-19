@@ -132,12 +132,16 @@ separately). Per-area breakdown (pass rate = pass / (pass + fail + timeout)):
 | area | pass | fail | skip | pass rate |
 |---|---:|---:|---:|---:|
 | built-ins/Proxy | 273 | 0 | 38 | 100.0 % |
+| language/literals | 468 | 9 | 59 | 98.1 % |
 | built-ins/Math | 303 | 9 | 15 | 97.1 % |
+| language/identifiers | 259 | 9 | 0 | 96.6 % |
 | built-ins/Date | 573 | 26 | 11 | 95.7 % |
 | built-ins/RegExp | 1 770 | 94 | 12 | 95.0 % |
 | built-ins/String | 1 145 | 72 | 6 | 94.1 % |
-| built-ins/Object | 3 103 | 292 | 16 | 91.4 % |
+| language/expressions | 5 554 | 383 | 5 219 | 93.5 % |
+| language/statements | 4 256 | 339 | 4 804 | 92.6 % |
 | built-ins/Set | 349 | 31 | 3 | 91.8 % |
+| built-ins/Object | 3 103 | 292 | 16 | 91.4 % |
 | built-ins/Array | 2 599 | 372 | 110 | 87.5 % |
 | built-ins/Number | 273 | 64 | 3 | 81.0 % |
 | built-ins/Function | 378 | 95 | 36 | 79.9 % |
@@ -145,10 +149,6 @@ separately). Per-area breakdown (pass rate = pass / (pass + fail + timeout)):
 | built-ins/DataView | 307 | 108 | 145 | 74.0 % |
 | built-ins/TypedArrayConstructors | 276 | 98 | 364 | 73.8 % |
 | built-ins/TypedArray | 626 | 334 | 493 | 65.2 % |
-| language/literals | 468 | 9 | 59 | 98.1 % |
-| language/identifiers | 259 | 9 | 0 | 96.6 % |
-| language/expressions | 5 554 | 383 | 5 219 | 93.5 % |
-| language/statements | 4 256 | 339 | 4 804 | 92.6 % |
 | language/module-code | 208 | 96 | 294 | 68.4 % |
 | built-ins/Promise | 136 | 147 | 449 | 48.1 % |
 | language/eval-code | 125 | 171 | 51 | 42.2 % |
