@@ -9,6 +9,7 @@
 //! `k` = group `k`, `None` when the group did not participate.
 
 mod engine;
+mod sequence_tables;
 mod unicode;
 
 use std::fmt;

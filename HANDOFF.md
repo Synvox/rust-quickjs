@@ -72,7 +72,30 @@ Drive the pure-Rust QuickJS port (`/Users/ryanallred/Projects/quickjs-rust-port/
   commit (+HANDOFF), push, refresh fvBASE from v51 minus pe dir
   (pe tracked in /tmp/pe_dir_fails.txt, re-track from v51).
 
-## SEQUENCE-PROPERTY BACKLOG (the remaining 39 unicodeSets files + more)
+## SEQUENCE PROPERTIES DONE (UNCOMMITTED: engine.rs + mod.rs + sequence_tables.rs new)
+- src/regexp/sequence_tables.rs: ng libunicode-table.h byte tables VERBATIM
+  + exact ng `unicode_prop1` (HALF-OPEN intervals!) + `unicode_sequence_prop1`
+  generators; 7 props (Basic_Emoji 1400, Keycap 12, Modifier 670, Flag 259,
+  Tag 3, ZWJ 440 recs -> 1614 variants, RGI_Emoji union). Validated 112/112
+  samples vs ng live + all 4 test262 rgi-emoji-* version files pass.
+- engine: `\p{seq}` routes at CLASS (parse_v_escape) AND ATOM (parse_escape)
+  to ClassBuilder strings (v-only, positive-only; `\P{seq}` = unknown prop).
+- CRITICAL SURROGATE BUG FIXED (engine.rs match_str_at): low-surrogate
+  accept-range was `0xDC00..0xDFFF` (exclusive) -> every codepoint ending in
+  low surrogate 0xDFFF (U+1F3FF dark tones etc.) failed string-set match.
+  MUST be `0xDC00..=0xDFFF`. Audit: grep -n '0xDC00..' src → all inclusive
+  except that one site now fixed.
+- Gates: unicodeSets+proto dirs 151/0 COMPLETE; RegExp dir 1770 pass (+47),
+  non-pe new=0, pe new=0; full v54 RUNNING on cap-9000 binary (as of last
+  session step; do NOT rebuild until it ends). After gate: revert cap->2000,
+  rebuild, units 539, corpus, commit(engine.rs mod.rs sequence_tables.rs
+  test262.rs reverted HANDOFF), refresh fvBASE from v54-log minus pe.
+- SLOPPY identity-escape divergence noted (out of scope, NOT fixed):
+  /\p{X}/ (no u/v) — ng: SyntaxError; ours: identity 'p{X}' literal? NO —
+  ours ALSO errors "unknown unicode property" but at DIFFERENT offsets; both
+  reject `\p{RGI_Emoji}` w/o v. Only sloppy `\q`/misc identity differs;
+  revisit only if a corpus test demands.
+ (the remaining 39 unicodeSets files + more)
 - ng has REAL properties-of-strings: ported generator ALREADY VALIDATED
   (/tmp/seqdata.json from ng headers via Python port of ng CDB decoder +
   generators: basic=16021 mod=4810 flag=329 kc=7 tag=3 zwj=1614) —

@@ -25,6 +25,7 @@
 //!   multi-thousand-character runs of one quantified group can hit the host
 //!   stack. Documented limit.
 
+use super::sequence_tables;
 use super::unicode as uni;
 use super::{Capture, CompileError, LreFlags, MatchInfo};
 use std::rc::Rc;
@@ -125,7 +126,7 @@ fn match_str_at(input: &[u16], at: usize, s: &[u32], ic0: bool, ic1: bool) -> us
             return 0;
         }
         let cur = if need == 2 {
-            if !(0xD800..0xDC00).contains(&input[i]) || !(0xDC00..0xDFFF).contains(&input[i + 1]) {
+            if !(0xD800..0xDC00).contains(&input[i]) || !(0xDC00..=0xDFFF).contains(&input[i + 1]) {
                 return 0;
             }
             (((input[i] as u32) - 0xD800) << 10) + ((input[i + 1] as u32) - 0xDC00) + 0x10000
@@ -702,6 +703,19 @@ impl<'a> Parser<'a> {
                 self.expect('{')?;
                 let name = self.parse_prop_name()?;
                 self.expect('}')?;
+                // atom-level properties-of-strings (v only, positive only —
+                // ng): a Class node matches the strings longest-first and
+                // the single chars, exactly like ng's alternation emission
+                if !neg && self.flags.unicode_sets && sequence_tables::is_sequence_property(&name) {
+                    let mut cs = ClassBuilder::new(false);
+                    if let Some(seqs) = sequence_tables::sequences(&name) {
+                        for s in seqs {
+                            cs.push_string(s);
+                        }
+                    }
+                    let set = cs.finish(&self.flags);
+                    return Ok(self.add(NodeKind::Class(Rc::new(set))));
+                }
                 let table = uni::unicode_property(&name).ok_or_else(|| self.err(&format!("unknown unicode property '{name}'")))?;
                 let mut cs = ClassBuilder::new(neg);
                 cs.push_ranges(table);
@@ -1107,6 +1121,18 @@ impl<'a> Parser<'a> {
                 self.expect('{')?;
                 let name = self.parse_prop_name()?;
                 self.expect('}')?;
+                // properties-of-strings (`\p{RGI_Emoji}` …) exist only under
+                // v, only positive (`\P` is unknown — ng parity); they add
+                // multi-code-point strings to the class
+                if !pneg && self.flags.unicode_sets && sequence_tables::is_sequence_property(&name) {
+                    let mut cs = ClassBuilder::new(false);
+                    if let Some(seqs) = sequence_tables::sequences(&name) {
+                        for s in seqs {
+                            cs.push_string(s);
+                        }
+                    }
+                    return Ok(CP::Set(cs));
+                }
                 let table = uni::unicode_property(&name)
                     .ok_or_else(|| self.err(&format!("unknown unicode property '{name}'")))?;
                 let mut cs = ClassBuilder::new(pneg);
